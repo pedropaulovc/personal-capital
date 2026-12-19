@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import functools
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -246,8 +247,16 @@ def create_mcp_server(
                 try:
                     yield client
                 finally:
-                    with contextlib.suppress(OSError):
+                    try:
                         client.auth.persist_if_rotated()
+                    except OSError as exc:
+                        shared_telemetry.rpc_requests.add(
+                            1,
+                            attributes={"pc.outcome": "session_persist_error"},
+                        )
+                        sys.stderr.write(
+                            f"Warning: failed persisting MCP session: {redact_text(str(exc))}\n"
+                        )
 
     @_register_tool
     def list_cataloged_routes(domain: str = "") -> list[dict[str, str]]:

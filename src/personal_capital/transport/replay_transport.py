@@ -100,7 +100,7 @@ class ReplayTransport:
                         headers=dict(cached.response_headers),
                         text=cached.response_body,
                         url=cached.url,
-                        origin=ResponseOrigin.CASSETTE_REPLAY,
+                        origin=ResponseOrigin.OFFLINE_REPLAY,
                     )
             raise CassetteMissError(
                 f"No offline cassette or stub matched {request.method.value} "
@@ -130,7 +130,7 @@ class ReplayTransport:
                     headers=dict(cached.response_headers),
                     text=cached.response_body,
                     url=cached.url,
-                    origin=ResponseOrigin.CASSETTE_REPLAY,
+                    origin=ResponseOrigin.RECORD_CACHE_HIT,
                 )
 
         if before_live_send is not None:

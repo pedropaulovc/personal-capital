@@ -411,7 +411,6 @@ class RpcClient:
                 span_attrs=span_attrs,
             )
             self._telemetry.rpc_requests.add(1, attributes={**span_attrs, "pc.outcome": "ok"})
-            self._last_response_origin = response.origin
         return response
 
     def _span_attrs(self, route: RouteSpec) -> dict[str, str]:
@@ -639,7 +638,7 @@ class RpcClient:
         header_dict: dict[str, Any] = dict(raw_header) if is_str_dict(raw_header) else {}
         header = parse_sp_header(header_dict)
 
-        if response_origin == ResponseOrigin.LIVE_NETWORK:
+        if response_origin != ResponseOrigin.RECORD_CACHE_HIT:
             if header.csrf and header.csrf != self._csrf:
                 self._csrf = header.csrf
                 self._telemetry.csrf_rotations.add(1, attributes={"pc.endpoint": route.path})

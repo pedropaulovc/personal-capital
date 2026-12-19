@@ -194,16 +194,20 @@ def _collect_scannable_files(
     max_file_bytes: int,
     max_files: int,
     max_total_bytes: int,
+    max_visited_entries: int,
 ) -> list[Path]:
     if not paths:
         raise EmpowerConfigurationError("At least one file or directory path is required.")
     _require_positive_limit(max_file_bytes, field_name="max_file_bytes")
     _require_positive_limit(max_files, field_name="max_files")
     _require_positive_limit(max_total_bytes, field_name="max_total_bytes")
+    _require_positive_limit(max_visited_entries, field_name="max_visited_entries")
 
     collected: list[Path] = []
     seen_resolved: set[Path] = set()
+    seen_dirs: set[Path] = set()
     total_bytes = 0
+    visited_entries = 0
 
     def _register_file(candidate: Path, *, resolved: Path, size: int) -> None:
         nonlocal total_bytes
@@ -252,14 +256,20 @@ def _collect_scannable_files(
             raise EmpowerConfigurationError(
                 f"Bundle scan target is neither a regular file nor a directory: {expanded}"
             )
+        try:
+            resolved_dir = expanded.resolve()
+        except OSError as exc:
+            raise EmpowerConfigurationError(f"Failed inspecting {expanded}: {exc}") from exc
+        if resolved_dir in seen_dirs:
+            continue
+        seen_dirs.add(resolved_dir)
 
-        visited_entries = 0
         for root_str, dirnames, filenames in os.walk(expanded, onerror=_raise_walk_error):
             visited_entries += 1 + len(dirnames) + len(filenames)
-            if visited_entries > _DEFAULT_MAX_VISITED_ENTRIES:
+            if visited_entries > max_visited_entries:
                 raise EmpowerConfigurationError(
                     f"Bundle scan exceeded directory traversal limit "
-                    f"({_DEFAULT_MAX_VISITED_ENTRIES} entries); narrow the target directory."
+                    f"({max_visited_entries} entries); narrow the target directory."
                 )
             dirnames.sort()
             filenames.sort()
@@ -286,6 +296,7 @@ def scan_bundle_paths(
     max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
     max_files: int = _DEFAULT_MAX_FILES,
     max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
+    max_visited_entries: int = _DEFAULT_MAX_VISITED_ENTRIES,
 ) -> RouteDiscoveryReport:
     """Scan local JS/HTML/HAR files or directories and diff routes against `ROUTE_CATALOG`."""
     active_catalog = catalog if catalog is not None else ROUTE_CATALOG
@@ -301,6 +312,7 @@ def scan_bundle_paths(
         max_file_bytes=max_file_bytes,
         max_files=max_files,
         max_total_bytes=max_total_bytes,
+        max_visited_entries=max_visited_entries,
     )
     sources_by_route: dict[str, set[str]] = {}
 

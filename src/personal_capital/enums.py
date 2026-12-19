@@ -354,7 +354,8 @@ class RouteCatalogMatch(StrEnum):
 
 
 class ResponseOrigin(StrEnum):
-    """Distinguishes live network HTTP responses from scrubbed VCR cassette hits."""
+    """Distinguishes live HTTP responses, offline replay, and RECORD_ONCE cache hits."""
 
     LIVE_NETWORK = "live_network"
-    CASSETTE_REPLAY = "cassette_replay"
+    OFFLINE_REPLAY = "offline_replay"
+    RECORD_CACHE_HIT = "record_cache_hit"

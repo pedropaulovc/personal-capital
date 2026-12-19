@@ -34,7 +34,6 @@ from personal_capital.exceptions import (
     TwoFactorRequiredError,
 )
 from personal_capital.routes import lookup_route
-from personal_capital.scrubber import SYNTHETIC_REDACTED_TOKEN
 from personal_capital.session import (
     ALLOWED_BASE_URLS,
     SessionState,
@@ -227,7 +226,7 @@ class AuthService:
         """Snapshot current transport cookies + RPC CSRF/change-id to disk."""
         if (
             self._store.persistence == SessionPersistence.DISK
-            and self._rpc.last_response_origin == ResponseOrigin.CASSETTE_REPLAY
+            and self._rpc.last_response_origin == ResponseOrigin.RECORD_CACHE_HIT
         ):
             if self._last_persisted_session is not None:
                 return self._last_persisted_session
@@ -259,16 +258,7 @@ class AuthService:
     def persist_if_rotated(self) -> SessionState | None:
         """Persist runtime session state only if live traffic rotated CSRF, cookies, or version."""
         current_csrf = self._rpc.csrf
-        is_disk_replay = (
-            self._store.persistence == SessionPersistence.DISK
-            and self._rpc.last_response_origin == ResponseOrigin.CASSETTE_REPLAY
-        )
-        if not current_csrf or is_disk_replay:
-            return None
-        if (
-            self._store.persistence == SessionPersistence.DISK
-            and current_csrf == SYNTHETIC_REDACTED_TOKEN
-        ):
+        if not current_csrf:
             return None
 
         clean_base = self._rpc.base_url.rstrip("/")
@@ -292,7 +282,15 @@ class AuthService:
                 and self._username_hint == baseline.username_hint
             ):
                 return None
-        return self.persist_current_session()
+        return self._store.snapshot_from_runtime(
+            transport=self._rpc.transport,
+            csrf=current_csrf,
+            last_server_change_id=self._rpc.last_server_change_id,
+            base_url=self._rpc.base_url,
+            user_agent=self._user_agent,
+            device_fingerprint=self._device_fingerprint,
+            username_hint=self._username_hint,
+        )
 
     def _expire_or_reset_state(self) -> None:
         if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
@@ -329,22 +327,23 @@ class AuthService:
                 username=env.header.username,
             )
 
-        is_disk_replay = (
-            self._store.persistence == SessionPersistence.DISK
-            and self._rpc.last_response_origin == ResponseOrigin.CASSETTE_REPLAY
-        )
-        if env.header.username and not is_disk_replay:
+        is_record_hit = self._rpc.last_response_origin == ResponseOrigin.RECORD_CACHE_HIT
+        if env.header.username and not is_record_hit:
             self._username_hint = env.header.username
         if self._state.phase == AuthPhase.REJECTED:
             self._state.reset()
         if self._state.phase != AuthPhase.SESSION_AUTHENTICATED:
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
-        self.persist_if_rotated()
+        saved = self.persist_if_rotated()
+        if saved is not None:
+            self._device_fingerprint = saved.device_fingerprint
+            self._last_persisted_session = saved
+        reported_user = (self._username_hint or None) if is_record_hit else env.header.username
         return SessionHealth(
             phase=AuthPhase.SESSION_AUTHENTICATED,
             auth_level=env.header.auth_level,
             server_change_id=self._rpc.last_server_change_id,
-            username=env.header.username,
+            username=reported_user,
         )
 
     def keepalive(self) -> RpcEnvelope:

@@ -267,6 +267,8 @@ def test_static_spa_route_discovery_and_serialization(tmp_path: Path) -> None:
     with pytest.raises(EmpowerConfigurationError, match="max_files"):
         scan_bundle_paths([bundle_dir], max_files=1)
     (bundle_dir / "second.js").unlink()
+    with pytest.raises(EmpowerConfigurationError, match="directory traversal limit"):
+        scan_bundle_paths([bundle_dir], max_visited_entries=1)
     with pytest.raises(EmpowerConfigurationError, match="Unsupported bundle file extension"):
         scan_bundle_paths([bundle_dir / "logo.png"])
     with _stub_client_factory(MutationPolicy.READ_ONLY) as cl:
@@ -497,6 +499,7 @@ def test_cli_full_domain_coverage_dry_run_live_write_and_vcr_replay(
     )
     status_vcr = json.loads(capsys.readouterr().out)
     assert status_vcr["verified_auth_level"] == "SESSION_AUTHENTICATED"
+    assert status_vcr["last_server_change_id"] == 88
     assert status_vcr["session_path"] == "<memory:replay>"
     assert isinstance(status_vcr["saved_at_epoch"], float)
 
@@ -966,10 +969,47 @@ def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
     loaded_before = disk_store.load()
     assert loaded_before is not None
     rec_svc.apply_session_state(loaded_before)
-    rec_svc.query_session()
+    rec_health = rec_svc.query_session()
+    assert rec_health.username == "real.owner@domain.io"
     rec_svc.persist_current_session()
     loaded_after = disk_store.load()
     assert loaded_after is not None
     assert loaded_after.csrf == "real-live-csrf-777"
     assert loaded_after.username_hint == "real.owner@domain.io"
     assert loaded_after.last_server_change_id == 10
+
+    # Prior live CSRF rotation followed by a RECORD_CACHE_HIT still persists the live rotation!
+    mixed_inner = ReplayTransport(
+        stub_handler=lambda req: HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=json.dumps(
+                {
+                    "spHeader": {
+                        "success": True,
+                        "authLevel": "SESSION_AUTHENTICATED",
+                        "csrf": "freshly-rotated-live-csrf",
+                        "SP_HEADER_VERSION": 12,
+                    },
+                    "spData": {"tags": []},
+                }
+            ),
+            url=req.url,
+        )
+    )
+    mixed_rec_tr = ReplayTransport(
+        mode=CassetteMode.RECORD_ONCE,
+        store=rec_cassettes,
+        inner=mixed_inner,
+    )
+    mixed_rpc = RpcClient(mixed_rec_tr)
+    mixed_svc = AuthService(mixed_rpc, session_store=disk_store)
+    mixed_svc.apply_session_state(loaded_after)
+    # 1) Cache miss -> live send rotates CSRF to freshly-rotated-live-csrf
+    mixed_rpc.call("/transactiontag/getTags")
+    # 2) Cache hit -> RECORD_CACHE_HIT on /login/querySession
+    mixed_svc.query_session()
+    mixed_after = disk_store.load()
+    assert mixed_after is not None
+    assert mixed_after.csrf == "freshly-rotated-live-csrf"
+    assert mixed_after.last_server_change_id == 12
