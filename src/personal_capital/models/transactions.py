@@ -270,7 +270,7 @@ def parse_tags(sp_data: dict[str, Any] | list[Any]) -> tuple[TransactionTag, ...
     results = [
         TransactionTag(
             tag_id=to_int(first_present(item, "tagId", "id")),
-            name=clean_text(first_present(item, "name", "tag", "value")),
+            name=clean_text(first_present(item, "name", "tagName", "tag", "value")),
             raw=dict(item),
         )
         for item in rows

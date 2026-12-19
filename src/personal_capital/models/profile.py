@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from personal_capital._typing import empty_any_dict
+from personal_capital._typing import empty_any_dict, is_str_dict
 from personal_capital.enums import MessageReadStatus
 from personal_capital.models.common import (
+    as_dict_list,
     clean_text,
     first_dict_list,
     first_present,
@@ -77,14 +78,52 @@ class ElectronicDocument:
     raw: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
-def parse_user_profile(sp_data: dict[str, Any]) -> UserProfile:
-    """Parse `/profile/getUserProfile` spData."""
+def _extract_contact_value(
+    contacts: list[dict[str, Any]],
+    contact_types: tuple[str, ...],
+) -> str:
+    targets = {t.upper() for t in contact_types}
+    fallback = ""
+    for item in contacts:
+        if clean_text(item.get("type")).upper() not in targets:
+            continue
+        val = clean_text(item.get("value")) or to_id_str(item, "value")
+        if not val:
+            continue
+        if item.get("primary") is True:
+            return val
+        if not fallback:
+            fallback = val
+    return fallback
+
+
+def parse_user_profile(
+    sp_data: dict[str, Any],
+    *,
+    header_user_guid: str | None = None,
+) -> UserProfile:
+    """Parse `/profile/getUserProfile` spData (including nested `realName` and `contacts`)."""
+    raw_real_name = sp_data.get("realName")
+    real_name = raw_real_name if is_str_dict(raw_real_name) else {}
+    contacts = as_dict_list(sp_data.get("contacts"))
+
+    user_guid = to_id_str(sp_data, "userGuid", "guid") or clean_text(header_user_guid)
+    email = (
+        clean_text(sp_data.get("email"))
+        or _extract_contact_value(contacts, ("EMAIL",))
+        or clean_text(sp_data.get("username"))
+    )
+    first_name = clean_text(sp_data.get("firstName")) or clean_text(real_name.get("firstName"))
+    last_name = clean_text(sp_data.get("lastName")) or clean_text(real_name.get("lastName"))
+    phone = clean_text(first_present(sp_data, "phone", "phoneNumber")) or _extract_contact_value(
+        contacts, ("PHONE", "MOBILE", "SMS")
+    )
     return UserProfile(
-        user_guid=to_id_str(sp_data, "userGuid", "guid"),
-        email=clean_text(first_present(sp_data, "email", "username")),
-        first_name=clean_text(sp_data.get("firstName")),
-        last_name=clean_text(sp_data.get("lastName")),
-        phone=clean_text(first_present(sp_data, "phone", "phoneNumber")),
+        user_guid=user_guid,
+        email=email,
+        first_name=first_name,
+        last_name=last_name,
+        phone=phone,
         raw=dict(sp_data),
     )
 
@@ -107,14 +146,22 @@ def parse_household_persons(sp_data: dict[str, Any]) -> tuple[HouseholdPerson, .
     )
 
 
+def _first_valid_datetime(item: dict[str, Any], *keys: str) -> datetime | None:
+    for key in keys:
+        parsed = to_optional_datetime(item.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def parse_bound_devices(sp_data: dict[str, Any]) -> tuple[BoundDevice, ...]:
-    """Parse `/profile/getBoundDevices` spData."""
+    """Parse `/profile/getBoundDevices` or `/profile/getUserProfile` device entries."""
     rows = first_dict_list(sp_data, "devices", "boundDevices")
     return tuple(
         BoundDevice(
             device_id=to_id_str(item, "deviceId", "id"),
             device_name=clean_text(first_present(item, "deviceName", "name")),
-            last_used_at=to_optional_datetime(first_present(item, "lastLoginDate", "lastUsed")),
+            last_used_at=_first_valid_datetime(item, "lastLoginDate", "lastLogin", "lastUsed"),
             raw=dict(item),
         )
         for item in rows

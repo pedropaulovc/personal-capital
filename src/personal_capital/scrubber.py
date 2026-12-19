@@ -35,13 +35,14 @@ _SECRET_TOKEN_FIELDS: frozenset[str] = NORMALIZED_SENSITIVE_KEYS - frozenset(
 
 _ID_FIELDS_ACCOUNT: frozenset[str] = frozenset({"useraccountid", "accountid", "usersiteid"})
 _ID_FIELDS_TRANSACTION: frozenset[str] = frozenset({"usertransactionid"})
-_ID_FIELDS_PERSON: frozenset[str] = frozenset({"personid", "userguid", "guid"})
+_ID_FIELDS_PERSON: frozenset[str] = frozenset({"personid", "userguid", "guid", "deviceid"})
 
 _TEXT_PII_FIELDS: dict[str, str] = {
     "username": "user@example.test",
     "email": "user@example.test",
     "firstname": "Alex",
     "lastname": "Rivera",
+    "middlename": "M.",
     "fullname": "Alex Rivera",
     "phone": "(555) 010-0100",
     "phonenumber": "(555) 010-0100",
@@ -102,7 +103,7 @@ class FixtureScrubber:
             return value
 
         if norm_field in _SECRET_TOKEN_FIELDS:
-            return "synthetic-redacted-token"
+            return SYNTHETIC_REDACTED_TOKEN
 
         if (
             norm_field == "code"
@@ -110,7 +111,7 @@ class FixtureScrubber:
             and parent_field != "errors"
             and isinstance(value, (int, str))
         ):
-            return "synthetic-redacted-token"
+            return SYNTHETIC_REDACTED_TOKEN
 
         if norm_field in _TEXT_PII_FIELDS and isinstance(value, str):
             return _TEXT_PII_FIELDS[norm_field]
@@ -268,6 +269,29 @@ class FixtureScrubber:
                 return ",".join(self._resolve_person_id(part, id_mode=id_mode) for part in parts)
         return self._resolve_person_id(stripped, id_mode=id_mode)
 
+    def _scrub_contact_value(self, raw_val: Any, *, raw_type: object) -> Any:
+        if raw_val is None or isinstance(raw_val, bool):
+            return raw_val
+        if isinstance(raw_val, str) and not raw_val.strip():
+            return raw_val
+        contact_type = str(raw_type or "").strip().upper()
+        if contact_type == "EMAIL" or (
+            not contact_type and isinstance(raw_val, str) and "@" in raw_val
+        ):
+            return _TEXT_PII_FIELDS["email"]
+        if contact_type in ("PHONE", "SMS", "MOBILE"):
+            return _TEXT_PII_FIELDS["phone"]
+        if not contact_type and isinstance(raw_val, (str, int, float)):
+            return _TEXT_PII_FIELDS["phone"]
+        return SYNTHETIC_REDACTED_TOKEN
+
+    @staticmethod
+    def _lookup_ci(mapping: dict[str, Any], target_norm: str) -> object:
+        for k, v in mapping.items():
+            if normalize_field_key(str(k)) == target_norm:
+                return v
+        return None
+
     def _scrub_dict(
         self,
         mapping: dict[str, Any],
@@ -279,6 +303,12 @@ class FixtureScrubber:
         result: dict[str, Any] = {}
         for raw_key, raw_val in mapping.items():
             key_str = str(raw_key)
+            if parent_field == "contacts" and normalize_field_key(key_str) == "value":
+                result[key_str] = self._scrub_contact_value(
+                    raw_val,
+                    raw_type=self._lookup_ci(mapping, "type"),
+                )
+                continue
             if parent_field == "balances" and id_mode != IdMappingMode.PRESERVE_IDS:
                 mapped_key = self._scrub_balance_map_key(key_str, id_mode=id_mode)
                 result[mapped_key] = self.scrub_value(
@@ -378,17 +408,16 @@ class FixtureScrubber:
         return (str(mapped) if isinstance(value, str) else mapped), next_id
 
     def _resolve_person_id(self, clean_id: str, *, id_mode: IdMappingMode) -> str:
-        if id_mode == IdMappingMode.PRESERVE_IDS:
+        if not clean_id or id_mode == IdMappingMode.PRESERVE_IDS:
             return clean_id
         if id_mode == IdMappingMode.REGISTER_LOADED_IDS:
-            if clean_id:
-                self._assigned_person_ids.add(clean_id)
-                if clean_id.startswith("person-"):
-                    suffix = clean_id[len("person-") :]
-                    if _is_ascii_digits(suffix):
-                        seq = int(suffix)
-                        if seq >= self._next_person_seq:
-                            self._next_person_seq = seq + 1
+            self._assigned_person_ids.add(clean_id)
+            if clean_id.startswith("person-"):
+                suffix = clean_id[len("person-") :]
+                if _is_ascii_digits(suffix):
+                    seq = int(suffix)
+                    if seq >= self._next_person_seq:
+                        self._next_person_seq = seq + 1
             return clean_id
         if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
             return self._person_id_map.get(clean_id, clean_id)

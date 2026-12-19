@@ -329,6 +329,30 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
         scrubber=custom_scrubber,
     )
 
+    # Scrubbing nested /profile/getUserProfile realName, contacts[].value, and devices[].deviceId
+    scrubbed_prof = custom_scrubber.scrub_value(
+        {
+            "realName": {"firstName": "Jane", "middleName": "Marie", "lastName": "Doe"},
+            "contacts": [
+                {"type": "EMAIL", "value": "jane.doe@realcorp.org"},
+                {"type": "PHONE", "value": 2065550144},
+                {"type": "PHONE", "value": ""},
+                {"Type": "ZIP", "value": 98109},
+            ],
+            "devices": [
+                {"deviceId": "real-dev-uuid-1234", "deviceName": "Jane MacBook"},
+                {"deviceId": "", "deviceName": "Blank"},
+            ],
+        }
+    )
+    assert scrubbed_prof["realName"]["middleName"] == "M."
+    assert scrubbed_prof["contacts"][0]["value"] == "user@example.test"
+    assert scrubbed_prof["contacts"][1]["value"] == "(555) 010-0100"
+    assert scrubbed_prof["contacts"][2]["value"] == ""
+    assert scrubbed_prof["contacts"][3]["value"] == "synthetic-redacted-token"
+    assert scrubbed_prof["devices"][0]["deviceId"] == "person-001"
+    assert scrubbed_prof["devices"][1]["deviceId"] == ""
+
     # Non-recording modes are rejected by CassetteStore.save
     for invalid_mode in (CassetteMode.REPLAY_ONLY, CassetteMode.PASSTHROUGH):
         with pytest.raises(EmpowerConfigurationError, match="RECORD_ONCE or RECORD_OVERWRITE"):

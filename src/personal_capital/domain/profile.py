@@ -12,6 +12,7 @@ from personal_capital.domain._validation import (
     require_non_empty_text,
 )
 from personal_capital.enums import MessageReadStatus
+from personal_capital.models.common import to_id_str
 from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
 from personal_capital.models.profile import (
     BoundDevice,
@@ -42,7 +43,8 @@ class ProfileService:
     def get_user_profile(self) -> UserProfile:
         """Fetch primary user profile (`/profile/getUserProfile`)."""
         env = self._rpc.call("/profile/getUserProfile")
-        return parse_user_profile(env.data)
+        hdr_guid = to_id_str(env.header.raw, "userGuid") or None
+        return parse_user_profile(env.data, header_user_guid=hdr_guid)
 
     def update_user_profile(self, fields: Mapping[str, Any]) -> MutationReceipt:
         """Update user profile attributes (`/profile/updateUserProfile`)."""

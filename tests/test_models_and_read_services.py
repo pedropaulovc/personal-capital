@@ -1163,8 +1163,63 @@ def test_empower_client_factories_and_validation(
     ) as direct_rec_client:
         assert direct_rec_client.auth.session_store.persistence == SessionPersistence.MEMORY
 
-    # List-shaped tags spData and lowercase "you" in dict-shaped quotes histories
+    # List-shaped tags spData (including live "tagName"), live nested realName/contacts profile,
+    # spHeader.userGuid fallback, and lowercase "you" in dict-shaped quotes histories
     assert parse_tags([{"tagId": 99, "name": "list-tag"}])[0].tag_id == 99
+    live_tags = parse_tags([{"tagId": 401, "tagName": "live-wire-tag"}])
+    assert live_tags[0].tag_id == 401 and live_tags[0].name == "live-wire-tag"
+
+    from personal_capital.models import parse_bound_devices, parse_user_profile
+
+    live_prof = parse_user_profile(
+        {
+            "username": "legacy-login-id",
+            "realName": {"firstName": "Alex", "lastName": "Rivera", "middleName": "J"},
+            "contacts": [
+                {"id": 1, "type": "MOBILE", "primary": False, "value": 2065550144},
+                {"id": 2, "type": "EMAIL", "primary": True, "value": "user@example.test"},
+            ],
+        },
+        header_user_guid="guid-from-spheader",
+    )
+    assert live_prof.user_guid == "guid-from-spheader"
+    assert live_prof.first_name == "Alex"
+    assert live_prof.last_name == "Rivera"
+    assert live_prof.phone == "2065550144"
+    assert live_prof.email == "user@example.test"
+
+    # ProfileService.get_user_profile reads spHeader.userGuid end-to-end
+    hdr_prof_tr = ReplayTransport(
+        stub_handler=lambda req: HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=json.dumps(
+                {
+                    "spHeader": {"success": True, "userGuid": "hdr-guid-99"},
+                    "spData": {"realName": {"firstName": "Sam"}},
+                }
+            ),
+            url=req.url,
+        )
+    )
+    with EmpowerClient(hdr_prof_tr) as hdr_prof_client:
+        svc_prof = hdr_prof_client.profile.get_user_profile()
+        assert svc_prof.user_guid == "hdr-guid-99"
+        assert svc_prof.first_name == "Sam"
+
+    live_devs = parse_bound_devices(
+        {
+            "devices": [
+                {
+                    "deviceId": "d-9",
+                    "deviceName": "Laptop",
+                    "lastLoginDate": 0,
+                    "lastLogin": 1734566400000,
+                }
+            ]
+        }
+    )
+    assert live_devs[0].last_used_at == datetime(2024, 12, 19, tzinfo=UTC)
     lc_quotes = parse_quotes_snapshot(
         {"histories": {"you": [{"date": "2026-12-19", "percentChange": "2.5"}]}}
     )
