@@ -61,6 +61,11 @@ from personal_capital.models.investments import (
     parse_quotes_snapshot,
     parse_security_matches,
 )
+from personal_capital.models.mutations import (
+    MutationReceipt,
+    TransactionSplitSpec,
+    build_mutation_receipt,
+)
 from personal_capital.models.planners import (
     FinancialPlannerOverview,
     RetirementGoal,
@@ -112,6 +117,7 @@ __all__ = [
     "HoldingsSnapshot",
     "HouseholdPerson",
     "MarketQuote",
+    "MutationReceipt",
     "NetWorthHistoryResult",
     "NetWorthPoint",
     "PerformancePoint",
@@ -125,6 +131,7 @@ __all__ = [
     "SpendingPeriodSummary",
     "Transaction",
     "TransactionCategory",
+    "TransactionSplitSpec",
     "TransactionTag",
     "TransactionsSnapshot",
     "TransactionsSummary",
@@ -132,6 +139,7 @@ __all__ = [
     "UserMessage",
     "UserProfile",
     "as_dict_list",
+    "build_mutation_receipt",
     "classify_account_group",
     "clean_text",
     "first_dict_list",

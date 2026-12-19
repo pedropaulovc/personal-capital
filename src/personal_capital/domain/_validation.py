@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from personal_capital.exceptions import EmpowerConfigurationError
@@ -36,9 +37,9 @@ def validate_date_range(start_date: date, end_date: date) -> tuple[str, str]:
     return start_iso, end_iso
 
 
-def _require_positive_int_obj(raw_id: object) -> int:
+def _require_positive_int_obj(raw_id: object, *, field_name: str = "Account ID") -> int:
     if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
-        raise EmpowerConfigurationError(f"Account ID must be a positive integer, got {raw_id!r}.")
+        raise EmpowerConfigurationError(f"{field_name} must be a positive integer, got {raw_id!r}.")
     return raw_id
 
 
@@ -85,6 +86,36 @@ def require_calendar_year(value: int) -> int:
     return _require_calendar_year_obj(value)
 
 
+def require_positive_int(value: int, *, field_name: str) -> int:
+    """Validate that `value` is a strictly positive integer (rejecting booleans and floats)."""
+    return _require_positive_int_obj(value, field_name=field_name)
+
+
+def _require_non_empty_text_obj(raw: object, *, field_name: str) -> str:
+    if not isinstance(raw, str):
+        raise EmpowerConfigurationError(f"{field_name} must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise EmpowerConfigurationError(f"{field_name} must not be empty.")
+    return cleaned
+
+
+def require_non_empty_text(value: str, *, field_name: str) -> str:
+    """Validate that `value` contains non-whitespace characters and return stripped text."""
+    return _require_non_empty_text_obj(value, field_name=field_name)
+
+
+def _format_finite_decimal_obj(raw: object, *, field_name: str) -> str:
+    if not isinstance(raw, Decimal) or not raw.is_finite():
+        raise EmpowerConfigurationError(f"{field_name} must be a finite Decimal, got {raw!r}.")
+    return format(raw, "f")
+
+
+def format_finite_decimal(value: Decimal, *, field_name: str) -> str:
+    """Validate that a Decimal is finite (no NaN/Infinity) and format cleanly for wire transport."""
+    return _format_finite_decimal_obj(value, field_name=field_name)
+
+
 def encode_account_ids(account_ids: Sequence[int] | None) -> str:
     """Encode an optional sequence of integer userAccountIds to Empower's JSON array string."""
     if not account_ids:
@@ -98,4 +129,12 @@ def encode_required_account_ids(account_ids: Sequence[int]) -> str:
     if not account_ids:
         raise EmpowerConfigurationError("account_ids must contain at least one account ID.")
     validated = [_require_positive_int_obj(raw_id) for raw_id in account_ids]
+    return json.dumps(validated, separators=(",", ":"))
+
+
+def encode_positive_ids(ids: Sequence[int], *, field_name: str) -> str:
+    """Require a non-empty sequence of positive integers and encode as compact JSON array."""
+    if not ids:
+        raise EmpowerConfigurationError(f"{field_name} must not be empty.")
+    validated = [_require_positive_int_obj(item, field_name=field_name) for item in ids]
     return json.dumps(validated, separators=(",", ":"))

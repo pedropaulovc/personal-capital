@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from personal_capital.domain._validation import (
     encode_account_ids,
     encode_required_account_ids,
+    format_finite_decimal,
+    require_non_empty_text,
+    require_positive_int,
     validate_date_range,
 )
 from personal_capital.enums import ConsolidationMode
+from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.models.investments import (
     EquityGrant,
     HoldingsSnapshot,
@@ -22,9 +27,10 @@ from personal_capital.models.investments import (
     parse_quotes_snapshot,
     parse_security_matches,
 )
+from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import date
 
     from personal_capital.rpc import RpcClient
@@ -81,16 +87,18 @@ class InvestmentsService:
 
     def get_asset_classification(self, ticker: str) -> dict[str, Any]:
         """Fetch asset classification for a ticker (`/invest/getAssetClassification`)."""
+        clean_ticker = require_non_empty_text(ticker, field_name="ticker").upper()
         return self._rpc.call(
             "/invest/getAssetClassification",
-            {"ticker": ticker.strip().upper()},
+            {"ticker": clean_ticker},
         ).data
 
     def search_securities(self, query: str) -> tuple[SecurityMatch, ...]:
         """Search tickers, mutual funds, and CUSIPs (`/invest/searchSecurity`)."""
+        clean_q = require_non_empty_text(query, field_name="query")
         env = self._rpc.call(
             "/invest/searchSecurity",
-            {"searchTerm": query.strip()},
+            {"searchTerm": clean_q},
         )
         return parse_security_matches(env.data)
 
@@ -168,3 +176,160 @@ class InvestmentsService:
     def list_grant_companies(self) -> dict[str, Any]:
         """Fetch companies associated with stock option grants (`/esog/getCompanies`)."""
         return self._rpc.call("/esog/getCompanies").data
+
+    def add_manual_holding(
+        self,
+        *,
+        user_account_id: int,
+        ticker: str,
+        description: str,
+        quantity: Decimal,
+        price: Decimal,
+        value: Decimal | None = None,
+        cost_basis: Decimal | None = None,
+        cusip: str = "",
+        source_asset_id: str = "",
+    ) -> MutationReceipt:
+        """Add a manual holding position to a manual portfolio (`/account/addHolding`)."""
+        valid_acct = require_positive_int(user_account_id, field_name="user_account_id")
+        clean_ticker = require_non_empty_text(ticker, field_name="ticker")
+        clean_desc = require_non_empty_text(description, field_name="description")
+        qty_str = format_finite_decimal(quantity, field_name="quantity")
+        price_str = format_finite_decimal(price, field_name="price")
+        resolved_val = value if value is not None else (quantity * price)
+        val_str = format_finite_decimal(resolved_val, field_name="value")
+
+        payload: dict[str, str] = {
+            "userAccountId": str(valid_acct),
+            "ticker": clean_ticker,
+            "description": clean_desc,
+            "quantity": qty_str,
+            "price": price_str,
+            "value": val_str,
+            "source": "USER",
+        }
+        if cost_basis is not None:
+            payload["costBasis"] = format_finite_decimal(cost_basis, field_name="cost_basis")
+        if cusip.strip():
+            payload["cusip"] = cusip.strip()
+        if source_asset_id.strip():
+            payload["sourceAssetId"] = source_asset_id.strip()
+        env = self._rpc.call("/account/addHolding", payload)
+        return build_mutation_receipt(env)
+
+    def update_manual_holding(
+        self,
+        *,
+        user_account_id: int,
+        ticker: str,
+        quantity: Decimal,
+        price: Decimal,
+        value: Decimal | None = None,
+        cost_basis: Decimal | None = None,
+        holding_id: str = "",
+        description: str = "",
+        source_asset_id: str = "",
+    ) -> MutationReceipt:
+        """Update share quantity, price, or cost basis on a manual holding."""
+        valid_acct = require_positive_int(user_account_id, field_name="user_account_id")
+        clean_ticker = require_non_empty_text(ticker, field_name="ticker")
+        qty_str = format_finite_decimal(quantity, field_name="quantity")
+        price_str = format_finite_decimal(price, field_name="price")
+        resolved_val = value if value is not None else (quantity * price)
+        val_str = format_finite_decimal(resolved_val, field_name="value")
+
+        payload: dict[str, str] = {
+            "userAccountId": str(valid_acct),
+            "ticker": clean_ticker,
+            "quantity": qty_str,
+            "price": price_str,
+            "value": val_str,
+            "source": "USER",
+        }
+        if holding_id.strip():
+            payload["holdingId"] = holding_id.strip()
+        if description.strip():
+            payload["description"] = description.strip()
+        if cost_basis is not None:
+            payload["costBasis"] = format_finite_decimal(cost_basis, field_name="cost_basis")
+        if source_asset_id.strip():
+            payload["sourceAssetId"] = source_asset_id.strip()
+        env = self._rpc.call("/account/updateHolding", payload)
+        return build_mutation_receipt(env)
+
+    def update_manual_cash_balance(
+        self,
+        *,
+        user_account_id: int,
+        cash_amount: Decimal,
+    ) -> MutationReceipt:
+        """Update cash position inside a manual investment portfolio (`USER_DESCR_Cash`)."""
+        return self.update_manual_holding(
+            user_account_id=user_account_id,
+            ticker="Cash",
+            description="Cash",
+            quantity=cash_amount,
+            price=Decimal("1.00"),
+            value=cash_amount,
+            source_asset_id="USER_DESCR_Cash",
+        )
+
+    def remove_manual_holding(
+        self,
+        *,
+        user_account_id: int,
+        holding_id: str = "",
+        ticker: str = "",
+        source_asset_id: str = "",
+    ) -> MutationReceipt:
+        """Remove a manual holding from a manual portfolio (`/account/removeHolding`)."""
+        valid_acct = require_positive_int(user_account_id, field_name="user_account_id")
+        if not holding_id.strip() and not ticker.strip() and not source_asset_id.strip():
+            raise EmpowerConfigurationError(
+                "remove_manual_holding requires at least one of holding_id, ticker, "
+                "or source_asset_id."
+            )
+        payload: dict[str, str] = {"userAccountId": str(valid_acct)}
+        if holding_id.strip():
+            payload["holdingId"] = holding_id.strip()
+        if ticker.strip():
+            payload["ticker"] = ticker.strip()
+        if source_asset_id.strip():
+            payload["sourceAssetId"] = source_asset_id.strip()
+        env = self._rpc.call("/account/removeHolding", payload)
+        return build_mutation_receipt(env)
+
+    def update_asset_classification(
+        self,
+        *,
+        ticker: str,
+        classifications: Mapping[str, Any],
+    ) -> MutationReceipt:
+        """Override asset allocation classification for a security."""
+        clean_ticker = require_non_empty_text(ticker, field_name="ticker").upper()
+        if not classifications:
+            raise EmpowerConfigurationError("classifications must not be empty.")
+        payload: dict[str, Any] = {**dict(classifications), "ticker": clean_ticker}
+        env = self._rpc.call("/invest/updateAssetClassification", payload)
+        return build_mutation_receipt(env)
+
+    def add_equity_grant(self, payload: Mapping[str, Any]) -> MutationReceipt:
+        """Add an employee stock option or RSU grant (`/esog/addGrant`)."""
+        if not payload:
+            raise EmpowerConfigurationError("Grant payload must not be empty.")
+        env = self._rpc.call("/esog/addGrant", dict(payload))
+        return build_mutation_receipt(env)
+
+    def update_equity_grant(self, grant_id: str, payload: Mapping[str, Any]) -> MutationReceipt:
+        """Update an employee stock option or RSU grant (`/esog/updateGrant`)."""
+        clean_id = require_non_empty_text(grant_id, field_name="grant_id")
+        if not payload:
+            raise EmpowerConfigurationError("Grant payload must not be empty.")
+        env = self._rpc.call("/esog/updateGrant", {**dict(payload), "grantId": clean_id})
+        return build_mutation_receipt(env)
+
+    def remove_equity_grant(self, grant_id: str) -> MutationReceipt:
+        """Remove an employee stock option or RSU grant (`/esog/removeGrant`)."""
+        clean_id = require_non_empty_text(grant_id, field_name="grant_id")
+        env = self._rpc.call("/esog/removeGrant", {"grantId": clean_id})
+        return build_mutation_receipt(env)

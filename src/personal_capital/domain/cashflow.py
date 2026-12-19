@@ -5,8 +5,13 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from personal_capital.domain._validation import require_calendar_year, validate_date_range
+from personal_capital.domain._validation import (
+    format_finite_decimal,
+    require_calendar_year,
+    validate_date_range,
+)
 from personal_capital.enums import SpendingInterval
+from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.models.cashflow import (
     SavingsTargetSummary,
     SpendingPeriodSummary,
@@ -15,10 +20,12 @@ from personal_capital.models.cashflow import (
     parse_spending_summaries,
     parse_transfers,
 )
+from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import date
+    from decimal import Decimal
 
     from personal_capital.rpc import RpcClient
 
@@ -51,10 +58,33 @@ class CashflowService:
         env = self._rpc.call("/account/getUserSpending", payload)
         return parse_spending_summaries(env.data)
 
+    def set_target_spending(
+        self,
+        target_amount: Decimal,
+        *,
+        interval: SpendingInterval = SpendingInterval.MONTH,
+    ) -> MutationReceipt:
+        """Configure spending budget target (`/account/setTargetSpending`)."""
+        amt_str = format_finite_decimal(target_amount, field_name="target_amount")
+        env = self._rpc.call(
+            "/account/setTargetSpending",
+            {"amount": amt_str, "target": amt_str, "intervalType": interval.value},
+        )
+        return build_mutation_receipt(env)
+
     def get_savings_target(self) -> SavingsTargetSummary:
         """Fetch configured annual/monthly savings target (`/account/getTargetSaving`)."""
         env = self._rpc.call("/account/getTargetSaving")
         return parse_savings_target(env.data)
+
+    def set_target_saving(self, target_amount: Decimal) -> MutationReceipt:
+        """Configure annual/monthly savings target (`/account/setTargetSaving`)."""
+        amt_str = format_finite_decimal(target_amount, field_name="target_amount")
+        env = self._rpc.call(
+            "/account/setTargetSaving",
+            {"targetSaving": amt_str, "amount": amt_str},
+        )
+        return build_mutation_receipt(env)
 
     def get_annual_cashflow(self, *, year: int | None = None) -> dict[str, Any]:
         """Fetch annual cashflow breakdown (`/account/getAnnualCashFlow`)."""
@@ -70,6 +100,20 @@ class CashflowService:
     def get_retirement_cashflow(self) -> dict[str, Any]:
         """Fetch retirement cashflow projections (`/account/getRetirementCashFlow`)."""
         return self._rpc.call("/account/getRetirementCashFlow").data
+
+    def set_retirement_cashflow(self, payload: Mapping[str, Any]) -> MutationReceipt:
+        """Save retirement cashflow assumptions (`/account/setRetirementCashFlow`)."""
+        if not payload:
+            raise EmpowerConfigurationError("payload must not be empty.")
+        env = self._rpc.call("/account/setRetirementCashFlow", dict(payload))
+        return build_mutation_receipt(env)
+
+    def update_retirement_cashflow(self, payload: Mapping[str, Any]) -> MutationReceipt:
+        """Update retirement cashflow assumptions (`/account/updateRetirementCashFlow`)."""
+        if not payload:
+            raise EmpowerConfigurationError("payload must not be empty.")
+        env = self._rpc.call("/account/updateRetirementCashFlow", dict(payload))
+        return build_mutation_receipt(env)
 
     def list_transfers(self) -> tuple[TransferSummary, ...]:
         """Fetch read-only transfer records (`/transfer/getTransfers`)."""

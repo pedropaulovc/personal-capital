@@ -310,6 +310,20 @@ class MessageReadStatus(StrEnum):
     VIEWED = "viewed"
 
 
+class RefreshDetailMode(StrEnum):
+    """Controls standard vs extended institution refresh details."""
+
+    STANDARD = "standard"
+    EXTENDED = "extended"
+
+
+class DuplicateHandling(StrEnum):
+    """Controls whether a transaction is flagged as a duplicate."""
+
+    KEEP_NORMAL = "keep_normal"
+    MARK_DUPLICATE = "mark_duplicate"
+
+
 class OutputFormat(StrEnum):
     """CLI serialization format."""
 
