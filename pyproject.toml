@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling>=1.26.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "personal-capital"
+version = "0.1.0"
+description = "Anti-bot-aware read/write Python client, CLI, and MCP server for Empower Personal Dashboard (ira.empower-retirement.com)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+authors = [
+    { name = "Pedro Paulo Vezza Campos", email = "pedro@vezza.com.br" },
+]
+dependencies = [
+    "curl-cffi>=0.7.0",
+    "opentelemetry-api>=1.25.0",
+]
+
+[project.optional-dependencies]
+browser = [
+    "playwright>=1.48.0",
+]
+mcp = [
+    "mcp>=2.0.0",
+]
+otel = [
+    "opentelemetry-sdk>=1.25.0",
+]
+
+[project.scripts]
+pc = "personal_capital.cli:main"
+personal-capital-mcp = "personal_capital.mcp_server:main"
+
+[dependency-groups]
+dev = [
+    "mcp>=2.0.0",
+    "opentelemetry-sdk>=1.25.0",
+    "pyright>=1.1.389",
+    "pytest>=8.3.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/personal_capital"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "N",
+    "UP",
+    "B",
+    "A",
+    "C4",
+    "SIM",
+    "TCH",
+    "RUF",
+    "RET",
+]
+ignore = [
+    "RET505", # flat early-return style is enforced intentionally
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["N802", "N803"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+reportMissingTypeStubs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "live: deliberately paced tests against live Empower endpoints (disabled by default)",
+]

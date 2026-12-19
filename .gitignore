@@ -17,17 +17,26 @@ build/
 coverage.xml
 htmlcov/
 
-# Local secrets, sessions, circuit-breaker state, un-scrubbed captures
-.env
-.env.*
-!.env.example
-*session*.json
-*cookies*.json
-*cookies*.pkl
-*circuit*.json
+# Local artifacts & browser captures
 .playwright-cli/
 playwright-report/
 test-results/
 traces/
 *.har
 *.warc
+
+# Allow sanitized fixture JSON under tests/, then unconditionally block secret patterns below
+!tests/**/*.json
+.env
+.env.*
+!.env.example
+.personal-capital/
+*.secret.json
+session*.json
+*.session*.json
+*_session*.json
+*-session*.json
+*cookies*.json
+*cookies*.pkl
+*circuit*.json
+_id_maps.json
