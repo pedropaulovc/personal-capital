@@ -257,6 +257,59 @@ class IdMappingMode(StrEnum):
     PRESERVE_IDS = "preserve_ids"
 
 
+class TransactionStatus(StrEnum):
+    """Settlement state of a transaction."""
+
+    POSTED = "posted"
+    PENDING = "pending"
+    CANCELLED = "cancelled"
+    UNKNOWN = "unknown"
+
+
+class EditabilityState(StrEnum):
+    """Indicates whether Empower permits user edits on a transaction."""
+
+    EDITABLE = "editable"
+    LOCKED = "locked"
+
+
+class CashManagerInclusion(StrEnum):
+    """Indicates whether a transaction is counted in Empower Cash Manager / budgeting."""
+
+    INCLUDED = "included"
+    EXCLUDED = "excluded"
+
+
+class CategoryKind(StrEnum):
+    """High-level accounting bucket of a transaction category."""
+
+    INCOME = "income"
+    EXPENSE = "expense"
+    TRANSFER = "transfer"
+    UNCATEGORIZED = "uncategorized"
+
+
+class SortOrder(StrEnum):
+    """Deterministic client-side ordering for chronological records."""
+
+    DESCENDING = "descending"
+    ASCENDING = "ascending"
+
+
+class ConsolidationMode(StrEnum):
+    """Controls whether /invest/getHoldings consolidates identical tickers across accounts."""
+
+    PER_ACCOUNT = "per_account"
+    CONSOLIDATED = "consolidated"
+
+
+class MessageReadStatus(StrEnum):
+    """Viewed state of an Empower user notification or insight."""
+
+    UNREAD = "unread"
+    VIEWED = "viewed"
+
+
 class OutputFormat(StrEnum):
     """CLI serialization format."""
 
