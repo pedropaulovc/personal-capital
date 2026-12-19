@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from personal_capital.domain._validation import require_non_empty_text, require_positive_int
+from personal_capital.domain._validation import (
+    require_enum_member,
+    require_non_empty_text,
+    require_positive_int,
+)
 from personal_capital.enums import CategoryKind
 from personal_capital.exceptions import EmpowerConfigurationError, EmpowerError
 from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
@@ -28,11 +32,12 @@ class TagNotFoundError(EmpowerError):
 
 
 def _encode_category_kind(kind: CategoryKind) -> str:
-    if kind == CategoryKind.UNCATEGORIZED:
+    validated = require_enum_member(kind, CategoryKind, field_name="kind")
+    if validated == CategoryKind.UNCATEGORIZED:
         raise EmpowerConfigurationError(
             "Custom categories require CategoryKind.EXPENSE, INCOME, or TRANSFER."
         )
-    return kind.value.upper()
+    return validated.value.upper()
 
 
 class CategoriesService:

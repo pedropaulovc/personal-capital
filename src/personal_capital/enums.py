@@ -324,6 +324,13 @@ class DuplicateHandling(StrEnum):
     MARK_DUPLICATE = "mark_duplicate"
 
 
+class EmptyMappingPolicy(StrEnum):
+    """Controls whether a validated mapping may have zero non-None user fields."""
+
+    REJECT_EMPTY = "reject_empty"
+    ALLOW_EMPTY = "allow_empty"
+
+
 class OutputFormat(StrEnum):
     """CLI serialization format."""
 

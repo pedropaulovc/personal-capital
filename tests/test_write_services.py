@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -13,6 +13,8 @@ from personal_capital import (
     BalanceNature,
     CashflowDirection,
     CashManagerInclusion,
+    CassetteMode,
+    CassetteStore,
     CategoryKind,
     DuplicateHandling,
     EmpowerClient,
@@ -27,7 +29,14 @@ from personal_capital import (
     SpendingInterval,
     TransactionSplitSpec,
 )
-from personal_capital.transport.protocol import HttpRequest, HttpResponse
+from personal_capital.transport.protocol import (
+    HttpRequest,
+    HttpResponse,
+    encode_form_urlencoded,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _write_stub() -> ReplayTransport:
@@ -387,6 +396,182 @@ def test_accounts_investments_cashflow_planners_and_profile_mutations() -> None:
             == "/milestone/updateUserMilestoneStatus"
         )
 
-        # Non-finite Decimal guard
+        # Non-finite Decimal guard & negative-zero normalization
         with pytest.raises(EmpowerConfigurationError, match="finite Decimal"):
             client.cashflow.set_target_saving(Decimal("NaN"))
+        with pytest.raises(EmpowerConfigurationError, match="cash_amount"):
+            client.investments.update_manual_cash_balance(
+                user_account_id=1005,
+                cash_amount=Decimal("Infinity"),
+            )
+        neg_zero = client.cashflow.set_target_saving(Decimal("-0.00"))
+        assert neg_zero.data["receivedPayload"]["amount"] == "0.00"
+
+
+def test_write_surface_edge_cases_list_spdata_and_cassette_replay(tmp_path: Path) -> None:
+    def list_responder(req: HttpRequest) -> HttpResponse:
+        # Exercise actual wire form-urlencoded serialization
+        encoded_wire = encode_form_urlencoded(req.payload)
+        assert "csrf=" in encoded_wire
+        path = req.url.split("/api", 1)[-1]
+        if path == "/transaction/getUserTransactions":
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=json.dumps(
+                    {
+                        "spHeader": {"success": True},
+                        "spData": {
+                            "transactions": [
+                                {
+                                    "userTransactionId": 774411,
+                                    "userAccountId": 551100,
+                                    "transactionDate": "2026-12-19",
+                                    "description": "Real Txn",
+                                    "amount": "15.00",
+                                }
+                            ]
+                        },
+                    }
+                ),
+                url=req.url,
+            )
+        if path == "/person/getPersons":
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=json.dumps(
+                    {
+                        "spHeader": {"success": True},
+                        "spData": {"persons": [{"personId": "real-guid-abc", "firstName": "Pat"}]},
+                    }
+                ),
+                url=req.url,
+            )
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=json.dumps(
+                {
+                    "spHeader": {"success": True},
+                    "spData": [{"updatedId": 1}, {"updatedId": 2}],
+                }
+            ),
+            url=req.url,
+        )
+
+    cassette_dir = tmp_path / "write_cassettes"
+    rec_store = CassetteStore(cassette_dir)
+    live_inner = ReplayTransport(stub_handler=list_responder)
+    recorder = ReplayTransport(mode=CassetteMode.RECORD_ONCE, store=rec_store, inner=live_inner)
+
+    with EmpowerClient(recorder, mutation_policy=MutationPolicy.LIVE_WRITE) as rec_client:
+        txns = rec_client.transactions.list_transactions(date(2026, 12, 1), date(2026, 12, 19))
+        real_txn_id = txns.transactions[0].user_transaction_id
+        real_acct_id = txns.transactions[0].user_account_id
+        persons = rec_client.profile.list_persons()
+        real_person_id = persons[0].person_id
+
+        # Record mutations carrying userTransactionIds & personIds + list-shaped spData
+        upd_rec = rec_client.transactions.update_transaction(real_txn_id, category_id=14)
+        assert len(upd_rec.items) == 2
+        assign_rec = rec_client.accounts.assign_accounts_to_persons(
+            account_ids=[real_acct_id],
+            person_ids=[real_person_id],
+        )
+        assert len(assign_rec.items) == 2
+
+    # Ensure real IDs never leaked to saved cassette JSON files
+    for saved_file in cassette_dir.glob("*.json"):
+        raw_text = saved_file.read_text(encoding="utf-8")
+        assert "774411" not in raw_text
+        assert "real-guid-abc" not in raw_text
+
+    # Replay 100% offline using synthetic IDs read from scrubbed cassettes
+    with EmpowerClient(
+        mutation_policy=MutationPolicy.LIVE_WRITE,
+        cassette_mode=CassetteMode.REPLAY_ONLY,
+        cassette_dir=cassette_dir,
+    ) as offline_client:
+        syn_txns = offline_client.transactions.list_transactions(
+            date(2026, 12, 1),
+            date(2026, 12, 19),
+        )
+        syn_txn_id = syn_txns.transactions[0].user_transaction_id
+        syn_acct_id = syn_txns.transactions[0].user_account_id
+        syn_person_id = offline_client.profile.list_persons()[0].person_id
+        assert syn_txn_id == 900001
+        assert syn_person_id == "person-001"
+
+        replayed_upd = offline_client.transactions.update_transaction(syn_txn_id, category_id=14)
+        assert len(replayed_upd.items) == 2
+        replayed_assign = offline_client.accounts.assign_accounts_to_persons(
+            account_ids=[syn_acct_id],
+            person_ids=[syn_person_id],
+        )
+        assert len(replayed_assign.items) == 2
+
+    # Bare str/bytes rejection, reserved/protocol key rejection, Decimal/generator serialization
+    with EmpowerClient(_write_stub(), mutation_policy=MutationPolicy.LIVE_WRITE) as guard_client:
+        with pytest.raises(EmpowerConfigurationError, match="tags"):
+            guard_client.transactions.update_transaction(9001, tags="work")  # type: ignore[arg-type]
+        with pytest.raises(EmpowerConfigurationError, match="person_ids"):
+            guard_client.accounts.assign_accounts_to_persons(
+                account_ids=[1001],
+                person_ids="PER-1",  # type: ignore[arg-type]
+            )
+        with pytest.raises(EmpowerConfigurationError, match="goal_ids"):
+            guard_client.planners.remove_retirement_goals("G-1")  # type: ignore[arg-type]
+        with pytest.raises(EmpowerConfigurationError, match="message_ids"):
+            guard_client.profile.update_messages("MSG-1")  # type: ignore[arg-type]
+        with pytest.raises(EmpowerConfigurationError, match="account_ids"):
+            guard_client.accounts.remove_manual_accounts(b"12")  # type: ignore[arg-type]
+
+        # Reserved keys, protocol keys, and None-only mappings rejected
+        with pytest.raises(EmpowerConfigurationError, match="reserved"):
+            guard_client.accounts.update_manual_account(
+                1001,
+                balance=Decimal("10.00"),
+                extra_fields={"balance": "999.00"},
+            )
+        with pytest.raises(EmpowerConfigurationError, match="reserved"):
+            guard_client.profile.update_user_profile({"csrf": "hijack"})
+        with pytest.raises(EmpowerConfigurationError, match="reserved"):
+            guard_client.accounts.update_account_overrides(1001, {"userAccountId": "999"})
+        with pytest.raises(EmpowerConfigurationError, match="at least one non-None"):
+            guard_client.profile.update_preferences({"weeklyDigest": None})
+
+        # Decimal & date values inside extra_fields and generator of retirement goals
+        rich_acct = guard_client.accounts.create_manual_account(
+            name="Card",
+            account_type="CREDIT_CARD",
+            balance=Decimal("100.00"),
+            nature=BalanceNature.LIABILITY,
+            extra_fields={"creditLimit": Decimal("25000.00"), "openedOn": date(2026, 1, 1)},
+        )
+        decoded_acct = json.loads(rich_acct.data["receivedPayload"]["accounts"])[0]
+        assert decoded_acct["creditLimit"] == "25000.00"
+        assert decoded_acct["openedOn"] == "2026-01-01"
+
+        goal_gen = ({"name": f"Goal {i}", "amount": Decimal("5000.00")} for i in range(2))
+        saved_goals = guard_client.planners.save_retirement_goals(list(goal_gen))
+        assert len(json.loads(saved_goals.data["receivedPayload"]["goals"])) == 2
+        with pytest.raises(EmpowerConfigurationError, match="single mapping"):
+            guard_client.planners.save_retirement_goals({"name": "Bad"})  # type: ignore[arg-type]
+
+        # Runtime enum validation & quantity*price overflow
+        with pytest.raises(EmpowerConfigurationError, match="BalanceNature"):
+            guard_client.accounts.create_manual_account(
+                name="Bad",
+                account_type="CASH",
+                balance=Decimal("1.00"),
+                nature="ASSET",  # type: ignore[arg-type]
+            )
+        with pytest.raises(EmpowerConfigurationError, match="supported range"):
+            guard_client.investments.add_manual_holding(
+                user_account_id=1001,
+                ticker="BIG",
+                description="Huge",
+                quantity=Decimal("1E+20"),
+                price=Decimal("1E+20"),
+            )

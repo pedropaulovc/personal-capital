@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 
-from personal_capital.domain._validation import require_iso_date, require_non_empty_text
+from personal_capital.domain._validation import (
+    call_mapping_mutation,
+    encode_non_empty_texts,
+    require_enum_member,
+    require_iso_date,
+    require_non_empty_text,
+)
 from personal_capital.enums import MessageReadStatus
-from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
 from personal_capital.models.profile import (
     BoundDevice,
@@ -42,10 +46,12 @@ class ProfileService:
 
     def update_user_profile(self, fields: Mapping[str, Any]) -> MutationReceipt:
         """Update user profile attributes (`/profile/updateUserProfile`)."""
-        if not fields:
-            raise EmpowerConfigurationError("fields must not be empty.")
-        env = self._rpc.call("/profile/updateUserProfile", dict(fields))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(
+            self._rpc,
+            "/profile/updateUserProfile",
+            fields,
+            field_name="fields",
+        )
 
     def get_user_preferences(self) -> dict[str, Any]:
         """Fetch account and notification preferences (`/profile/getUserPreferences`)."""
@@ -53,10 +59,12 @@ class ProfileService:
 
     def update_preferences(self, preferences: Mapping[str, Any]) -> MutationReceipt:
         """Update user preferences (`/profile/updatePreferences`)."""
-        if not preferences:
-            raise EmpowerConfigurationError("preferences must not be empty.")
-        env = self._rpc.call("/profile/updatePreferences", dict(preferences))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(
+            self._rpc,
+            "/profile/updatePreferences",
+            preferences,
+            field_name="preferences",
+        )
 
     def get_ui_preferences(self) -> dict[str, Any]:
         """Fetch dashboard UI preferences (`/profile/getUIPreferences`)."""
@@ -64,10 +72,12 @@ class ProfileService:
 
     def update_ui_preferences(self, preferences: Mapping[str, Any]) -> MutationReceipt:
         """Update dashboard UI preferences (`/profile/updateUIPreferences`)."""
-        if not preferences:
-            raise EmpowerConfigurationError("preferences must not be empty.")
-        env = self._rpc.call("/profile/updateUIPreferences", dict(preferences))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(
+            self._rpc,
+            "/profile/updateUIPreferences",
+            preferences,
+            field_name="preferences",
+        )
 
     def list_bound_devices(self) -> tuple[BoundDevice, ...]:
         """Fetch MFA-bound trusted devices (`/profile/getBoundDevices`)."""
@@ -120,10 +130,13 @@ class ProfileService:
     def update_person(self, person_id: str, fields: Mapping[str, Any]) -> MutationReceipt:
         """Update a household person record (`/person/updatePerson`)."""
         clean_id = require_non_empty_text(person_id, field_name="person_id")
-        if not fields:
-            raise EmpowerConfigurationError("fields must not be empty.")
-        env = self._rpc.call("/person/updatePerson", {**dict(fields), "personId": clean_id})
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(
+            self._rpc,
+            "/person/updatePerson",
+            fields,
+            field_name="fields",
+            fixed_fields={"personId": clean_id},
+        )
 
     def delete_person(self, person_id: str) -> MutationReceipt:
         """Delete a household person record (`/person/deletePerson`)."""
@@ -152,16 +165,16 @@ class ProfileService:
         read_status: MessageReadStatus = MessageReadStatus.VIEWED,
     ) -> MutationReceipt:
         """Mark inbox messages viewed or unread (`/message/updateUserMessages`)."""
-        cleaned = [require_non_empty_text(mid, field_name="message_id") for mid in message_ids]
-        if not cleaned:
-            raise EmpowerConfigurationError("message_ids must not be empty.")
-        has_viewed = "true" if read_status == MessageReadStatus.VIEWED else "false"
+        encoded = encode_non_empty_texts(message_ids, field_name="message_ids")
+        valid_status = require_enum_member(
+            read_status,
+            MessageReadStatus,
+            field_name="read_status",
+        )
+        has_viewed = "true" if valid_status == MessageReadStatus.VIEWED else "false"
         env = self._rpc.call(
             "/message/updateUserMessages",
-            {
-                "userMessageIds": json.dumps(cleaned, separators=(",", ":")),
-                "hasViewed": has_viewed,
-            },
+            {"userMessageIds": encoded, "hasViewed": has_viewed},
         )
         return build_mutation_receipt(env)
 

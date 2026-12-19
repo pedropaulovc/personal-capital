@@ -9,6 +9,7 @@ from personal_capital.domain._validation import (
     encode_account_ids,
     encode_positive_ids,
     format_finite_decimal,
+    require_enum_member,
     require_iso_date,
     require_non_empty_text,
     require_non_negative_int,
@@ -52,8 +53,40 @@ def _encode_one_tag_obj(raw_item: object) -> int | str:
 
 
 def _encode_tags(tags: Sequence[int | str]) -> str:
+    if isinstance(tags, (str, bytes, bytearray)):
+        raise EmpowerConfigurationError(
+            f"tags must be a sequence of tag IDs/names, not a bare {type(tags).__name__}."
+        )
     normalized = [_encode_one_tag_obj(item) for item in tags]
     return json.dumps(normalized, separators=(",", ":"))
+
+
+def _apply_common_transaction_updates(
+    payload: dict[str, str],
+    *,
+    category_id: int | None,
+    description: str | None,
+    merchant: str | None,
+    tags: Sequence[int | str] | None,
+    cash_manager_inclusion: CashManagerInclusion | None,
+) -> None:
+    if category_id is not None:
+        payload["categoryId"] = str(require_positive_int(category_id, field_name="category_id"))
+    if description is not None:
+        payload["description"] = require_non_empty_text(description, field_name="description")
+    if merchant is not None:
+        payload["merchant"] = merchant.strip()
+    if tags is not None:
+        payload["customTags"] = _encode_tags(tags)
+    if cash_manager_inclusion is not None:
+        valid_cm = require_enum_member(
+            cash_manager_inclusion,
+            CashManagerInclusion,
+            field_name="cash_manager_inclusion",
+        )
+        payload["includeInCashManager"] = (
+            "true" if valid_cm == CashManagerInclusion.INCLUDED else "false"
+        )
 
 
 class TransactionsService:
@@ -74,10 +107,11 @@ class TransactionsService:
     ) -> TransactionsSnapshot:
         """Fetch transactions across `start_date..end_date` with deterministic client sorting."""
         start_iso, end_iso = validate_date_range(start_date, end_date)
+        valid_order = require_enum_member(sort_order, SortOrder, field_name="sort_order")
         valid_page = require_non_negative_int(page, field_name="page")
         valid_rows = require_rows_per_page(rows_per_page)
 
-        sort_rev = "true" if sort_order == SortOrder.DESCENDING else "false"
+        sort_rev = "true" if valid_order == SortOrder.DESCENDING else "false"
         payload: dict[str, str] = {
             "sort_cols": "transactionTime",
             "sort_rev": sort_rev,
@@ -91,7 +125,7 @@ class TransactionsService:
             payload["userAccountIds"] = encode_account_ids(account_ids)
 
         env = self._rpc.call("/transaction/getUserTransactions", payload)
-        return parse_transactions_snapshot(env.data, sort_order=sort_order)
+        return parse_transactions_snapshot(env.data, sort_order=valid_order)
 
     def list_top_cashflow_transactions(
         self,
@@ -128,9 +162,15 @@ class TransactionsService:
         valid_acct = require_positive_int(user_account_id, field_name="user_account_id")
         clean_desc = require_non_empty_text(description, field_name="description")
         amt_str = format_finite_decimal(amount, field_name="amount")
-        is_cash_in = "true" if direction == CashflowDirection.INFLOW else "false"
-        is_cash_out = "true" if direction == CashflowDirection.OUTFLOW else "false"
-        include_cm = "true" if cash_manager_inclusion == CashManagerInclusion.INCLUDED else "false"
+        valid_dir = require_enum_member(direction, CashflowDirection, field_name="direction")
+        valid_cm = require_enum_member(
+            cash_manager_inclusion,
+            CashManagerInclusion,
+            field_name="cash_manager_inclusion",
+        )
+        is_cash_in = "true" if valid_dir == CashflowDirection.INFLOW else "false"
+        is_cash_out = "true" if valid_dir == CashflowDirection.OUTFLOW else "false"
+        include_cm = "true" if valid_cm == CashManagerInclusion.INCLUDED else "false"
         payload: dict[str, str] = {
             "userAccountId": str(valid_acct),
             "transactionDate": require_iso_date(transaction_date, field_name="transaction_date"),
@@ -178,21 +218,22 @@ class TransactionsService:
             )
         if amount is not None:
             payload["amount"] = format_finite_decimal(amount, field_name="amount")
-        if description is not None:
-            payload["description"] = require_non_empty_text(description, field_name="description")
-        if category_id is not None:
-            payload["categoryId"] = str(require_positive_int(category_id, field_name="category_id"))
-        if merchant is not None:
-            payload["merchant"] = merchant.strip()
-        if tags is not None:
-            payload["customTags"] = _encode_tags(tags)
-        if cash_manager_inclusion is not None:
-            payload["includeInCashManager"] = (
-                "true" if cash_manager_inclusion == CashManagerInclusion.INCLUDED else "false"
-            )
+        _apply_common_transaction_updates(
+            payload,
+            category_id=category_id,
+            description=description,
+            merchant=merchant,
+            tags=tags,
+            cash_manager_inclusion=cash_manager_inclusion,
+        )
         if duplicate_handling is not None:
+            valid_dup = require_enum_member(
+                duplicate_handling,
+                DuplicateHandling,
+                field_name="duplicate_handling",
+            )
             payload["isDuplicate"] = (
-                "true" if duplicate_handling == DuplicateHandling.MARK_DUPLICATE else "false"
+                "true" if valid_dup == DuplicateHandling.MARK_DUPLICATE else "false"
             )
         if len(payload) == 2:
             raise EmpowerConfigurationError(
@@ -217,18 +258,14 @@ class TransactionsService:
             field_name="user_transaction_ids",
         )
         payload: dict[str, str] = {"userTransactionIds": encoded_ids}
-        if category_id is not None:
-            payload["categoryId"] = str(require_positive_int(category_id, field_name="category_id"))
-        if description is not None:
-            payload["description"] = require_non_empty_text(description, field_name="description")
-        if merchant is not None:
-            payload["merchant"] = merchant.strip()
-        if tags is not None:
-            payload["customTags"] = _encode_tags(tags)
-        if cash_manager_inclusion is not None:
-            payload["includeInCashManager"] = (
-                "true" if cash_manager_inclusion == CashManagerInclusion.INCLUDED else "false"
-            )
+        _apply_common_transaction_updates(
+            payload,
+            category_id=category_id,
+            description=description,
+            merchant=merchant,
+            tags=tags,
+            cash_manager_inclusion=cash_manager_inclusion,
+        )
         if len(payload) == 1:
             raise EmpowerConfigurationError(
                 "bulk_update_transactions requires at least one field to modify."
@@ -243,7 +280,10 @@ class TransactionsService:
     ) -> MutationReceipt:
         """Split a transaction into categorized child line items."""
         valid_txn = require_positive_int(user_transaction_id, field_name="user_transaction_id")
-        if not splits:
+        if isinstance(splits, (str, bytes, bytearray)):
+            raise EmpowerConfigurationError("splits must be a sequence of TransactionSplitSpec.")
+        split_list = list(splits)
+        if not split_list:
             raise EmpowerConfigurationError("splits must contain at least one split item.")
         wire_splits = [
             {
@@ -251,7 +291,7 @@ class TransactionsService:
                 "categoryId": require_positive_int(sp.category_id, field_name="split.category_id"),
                 "description": sp.description.strip(),
             }
-            for sp in splits
+            for sp in split_list
         ]
         env = self._rpc.call(
             "/transaction/updateTransactionSplits",

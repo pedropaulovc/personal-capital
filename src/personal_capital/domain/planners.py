@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-import json
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from personal_capital.domain._validation import require_non_empty_text
+from personal_capital.domain._validation import (
+    call_mapping_mutation,
+    encode_non_empty_texts,
+    encode_wire_json,
+    require_non_empty_text,
+    validate_mutation_mapping,
+)
 from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
 from personal_capital.models.planners import (
@@ -18,7 +24,7 @@ from personal_capital.models.planners import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from personal_capital.rpc import RpcClient
 
@@ -62,10 +68,7 @@ class PlannersService:
 
     def save_retirement_plan(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Create or update a retirement plan scenario (`/invest/saveMyLifePlan`)."""
-        if not payload:
-            raise EmpowerConfigurationError("payload must not be empty.")
-        env = self._rpc.call("/invest/saveMyLifePlan", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/invest/saveMyLifePlan", payload)
 
     def clone_retirement_plan(self, plan_id: str, *, name: str = "") -> MutationReceipt:
         """Clone an existing retirement plan scenario (`/invest/cloneMyLifePlan`)."""
@@ -94,21 +97,22 @@ class PlannersService:
 
     def save_retirement_goals(self, goals: Sequence[Mapping[str, Any]]) -> MutationReceipt:
         """Save retirement spending or income goals (`/invest/saveMyLifeGoals`)."""
-        if not goals or any(not g for g in goals):
+        if isinstance(goals, (str, bytes, bytearray, Mapping)):
+            raise EmpowerConfigurationError(
+                "goals must be a sequence of goal mappings, not a single mapping or string."
+            )
+        goal_list = list(goals)
+        if not goal_list:
             raise EmpowerConfigurationError("goals must be a non-empty sequence of goal mappings.")
-        serialized = json.dumps([dict(g) for g in goals], separators=(",", ":"))
+        validated_goals = [validate_mutation_mapping(item, field_name="goal") for item in goal_list]
+        serialized = encode_wire_json(validated_goals, field_name="goals")
         env = self._rpc.call("/invest/saveMyLifeGoals", {"goals": serialized})
         return build_mutation_receipt(env)
 
     def remove_retirement_goals(self, goal_ids: Sequence[str]) -> MutationReceipt:
         """Remove retirement goals (`/invest/removeMyLifeGoals`)."""
-        cleaned = [require_non_empty_text(gid, field_name="goal_id") for gid in goal_ids]
-        if not cleaned:
-            raise EmpowerConfigurationError("goal_ids must not be empty.")
-        env = self._rpc.call(
-            "/invest/removeMyLifeGoals",
-            {"goalIds": json.dumps(cleaned, separators=(",", ":"))},
-        )
+        encoded = encode_non_empty_texts(goal_ids, field_name="goal_ids")
+        env = self._rpc.call("/invest/removeMyLifeGoals", {"goalIds": encoded})
         return build_mutation_receipt(env)
 
     def get_financial_planner(self) -> FinancialPlannerOverview:
@@ -134,10 +138,7 @@ class PlannersService:
 
     def save_cashflow_planner(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Save cashflow planner configuration (`/financialplanner/saveCashFlowPlanner`)."""
-        if not payload:
-            raise EmpowerConfigurationError("payload must not be empty.")
-        env = self._rpc.call("/financialplanner/saveCashFlowPlanner", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/financialplanner/saveCashFlowPlanner", payload)
 
     def get_college_planner_input(self) -> dict[str, Any]:
         """Fetch college savings planner inputs (`/financialplanner/getCollegePlannerInput`)."""
@@ -157,31 +158,19 @@ class PlannersService:
 
     def save_college_planner(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Save college planner configuration (`/financialplanner/saveCollegePlanner`)."""
-        if not payload:
-            raise EmpowerConfigurationError("payload must not be empty.")
-        env = self._rpc.call("/financialplanner/saveCollegePlanner", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/financialplanner/saveCollegePlanner", payload)
 
     def save_insurance_planner(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Save insurance planner configuration (`/financialplanner/saveInsurancePlanner`)."""
-        if not payload:
-            raise EmpowerConfigurationError("payload must not be empty.")
-        env = self._rpc.call("/financialplanner/saveInsurancePlanner", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/financialplanner/saveInsurancePlanner", payload)
 
     def save_estate_planner(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Save estate planner configuration (`/financialplanner/saveEstatePlanner`)."""
-        if not payload:
-            raise EmpowerConfigurationError("payload must not be empty.")
-        env = self._rpc.call("/financialplanner/saveEstatePlanner", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/financialplanner/saveEstatePlanner", payload)
 
     def save_401k_planner(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Save 401(k) planner configuration (`/financialplanner/save401kPlanner`)."""
-        if not payload:
-            raise EmpowerConfigurationError("payload must not be empty.")
-        env = self._rpc.call("/financialplanner/save401kPlanner", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/financialplanner/save401kPlanner", payload)
 
     def get_risk_tolerance_input(self) -> dict[str, Any]:
         """Fetch risk tolerance questionnaire state (`/strategy/getRiskToleranceInput`)."""
@@ -193,7 +182,4 @@ class PlannersService:
 
     def save_risk_tolerance(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Save risk tolerance profile (`/strategy/saveRiskToleranceRec`)."""
-        if not payload:
-            raise EmpowerConfigurationError("payload must not be empty.")
-        env = self._rpc.call("/strategy/saveRiskToleranceRec", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/strategy/saveRiskToleranceRec", payload)

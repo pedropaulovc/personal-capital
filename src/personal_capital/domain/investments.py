@@ -6,9 +6,11 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from personal_capital.domain._validation import (
+    call_mapping_mutation,
     encode_account_ids,
-    encode_required_account_ids,
+    encode_positive_ids,
     format_finite_decimal,
+    require_enum_member,
     require_non_empty_text,
     require_positive_int,
     validate_date_range,
@@ -36,6 +38,23 @@ if TYPE_CHECKING:
     from personal_capital.rpc import RpcClient
 
 
+def _compute_position_value(
+    *,
+    quantity: Decimal,
+    price: Decimal,
+    explicit_value: Decimal | None,
+) -> str:
+    if explicit_value is not None:
+        return format_finite_decimal(explicit_value, field_name="value")
+    try:
+        derived = quantity * price
+    except ArithmeticError as exc:
+        raise EmpowerConfigurationError(
+            f"Derived holding value (quantity * price) overflowed: {exc}"
+        ) from exc
+    return format_finite_decimal(derived, field_name="value")
+
+
 class InvestmentsService:
     """High-level interface to Empower investment holdings, quotes, performance, and grants."""
 
@@ -49,7 +68,12 @@ class InvestmentsService:
         consolidation: ConsolidationMode = ConsolidationMode.PER_ACCOUNT,
     ) -> HoldingsSnapshot:
         """Fetch current investment positions and market values (`/invest/getHoldings`)."""
-        consolidate_str = "true" if consolidation == ConsolidationMode.CONSOLIDATED else "false"
+        valid_cons = require_enum_member(
+            consolidation,
+            ConsolidationMode,
+            field_name="consolidation",
+        )
+        consolidate_str = "true" if valid_cons == ConsolidationMode.CONSOLIDATED else "false"
         env = self._rpc.call(
             "/invest/getHoldings",
             {
@@ -118,7 +142,11 @@ class InvestmentsService:
                 "endDate": end_iso,
                 "interval": "DAY",
                 "requireBenchmark": "true",
-                "userAccountIds": encode_required_account_ids(account_ids),
+                "userAccountIds": encode_positive_ids(
+                    account_ids,
+                    field_name="account_ids",
+                    item_label="Account ID",
+                ),
             },
         )
         return parse_performance_snapshot(env.data)
@@ -196,8 +224,11 @@ class InvestmentsService:
         clean_desc = require_non_empty_text(description, field_name="description")
         qty_str = format_finite_decimal(quantity, field_name="quantity")
         price_str = format_finite_decimal(price, field_name="price")
-        resolved_val = value if value is not None else (quantity * price)
-        val_str = format_finite_decimal(resolved_val, field_name="value")
+        val_str = _compute_position_value(
+            quantity=quantity,
+            price=price,
+            explicit_value=value,
+        )
 
         payload: dict[str, str] = {
             "userAccountId": str(valid_acct),
@@ -235,8 +266,11 @@ class InvestmentsService:
         clean_ticker = require_non_empty_text(ticker, field_name="ticker")
         qty_str = format_finite_decimal(quantity, field_name="quantity")
         price_str = format_finite_decimal(price, field_name="price")
-        resolved_val = value if value is not None else (quantity * price)
-        val_str = format_finite_decimal(resolved_val, field_name="value")
+        val_str = _compute_position_value(
+            quantity=quantity,
+            price=price,
+            explicit_value=value,
+        )
 
         payload: dict[str, str] = {
             "userAccountId": str(valid_acct),
@@ -264,6 +298,7 @@ class InvestmentsService:
         cash_amount: Decimal,
     ) -> MutationReceipt:
         """Update cash position inside a manual investment portfolio (`USER_DESCR_Cash`)."""
+        _ = format_finite_decimal(cash_amount, field_name="cash_amount")
         return self.update_manual_holding(
             user_account_id=user_account_id,
             ticker="Cash",
@@ -307,26 +342,28 @@ class InvestmentsService:
     ) -> MutationReceipt:
         """Override asset allocation classification for a security."""
         clean_ticker = require_non_empty_text(ticker, field_name="ticker").upper()
-        if not classifications:
-            raise EmpowerConfigurationError("classifications must not be empty.")
-        payload: dict[str, Any] = {**dict(classifications), "ticker": clean_ticker}
-        env = self._rpc.call("/invest/updateAssetClassification", payload)
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(
+            self._rpc,
+            "/invest/updateAssetClassification",
+            classifications,
+            field_name="classifications",
+            fixed_fields={"ticker": clean_ticker},
+        )
 
     def add_equity_grant(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Add an employee stock option or RSU grant (`/esog/addGrant`)."""
-        if not payload:
-            raise EmpowerConfigurationError("Grant payload must not be empty.")
-        env = self._rpc.call("/esog/addGrant", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/esog/addGrant", payload, field_name="payload")
 
     def update_equity_grant(self, grant_id: str, payload: Mapping[str, Any]) -> MutationReceipt:
         """Update an employee stock option or RSU grant (`/esog/updateGrant`)."""
         clean_id = require_non_empty_text(grant_id, field_name="grant_id")
-        if not payload:
-            raise EmpowerConfigurationError("Grant payload must not be empty.")
-        env = self._rpc.call("/esog/updateGrant", {**dict(payload), "grantId": clean_id})
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(
+            self._rpc,
+            "/esog/updateGrant",
+            payload,
+            field_name="payload",
+            fixed_fields={"grantId": clean_id},
+        )
 
     def remove_equity_grant(self, grant_id: str) -> MutationReceipt:
         """Remove an employee stock option or RSU grant (`/esog/removeGrant`)."""

@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 
 from personal_capital.domain._validation import (
+    call_mapping_mutation,
+    encode_non_empty_texts,
     encode_positive_ids,
-    encode_required_account_ids,
+    encode_wire_json,
     format_finite_decimal,
+    require_enum_member,
     require_iso_date,
     require_non_empty_text,
     require_positive_int,
+    validate_mutation_mapping,
 )
-from personal_capital.enums import BalanceNature, RefreshDetailMode
+from personal_capital.enums import BalanceNature, EmptyMappingPolicy, RefreshDetailMode
 from personal_capital.exceptions import EmpowerConfigurationError, EmpowerError
 from personal_capital.models.accounts import (
     Account,
@@ -32,6 +35,20 @@ if TYPE_CHECKING:
     from decimal import Decimal
 
     from personal_capital.rpc import RpcClient
+
+_CREATE_ACCOUNT_RESERVED: frozenset[str] = frozenset(
+    {
+        "name",
+        "accountName",
+        "accountType",
+        "firmName",
+        "balance",
+        "currentBalance",
+        "currency",
+        "isAsset",
+        "isCustom",
+    }
+)
 
 
 class AccountNotFoundError(EmpowerError):
@@ -105,14 +122,19 @@ class AccountsService:
         detail_mode: RefreshDetailMode = RefreshDetailMode.STANDARD,
     ) -> MutationReceipt:
         """Trigger institution aggregation refresh across all or selected accounts."""
+        valid_mode = require_enum_member(detail_mode, RefreshDetailMode, field_name="detail_mode")
         endpoint = (
             "/newaccount/refreshAccountsWithExtendedDetails"
-            if detail_mode == RefreshDetailMode.EXTENDED
+            if valid_mode == RefreshDetailMode.EXTENDED
             else "/newaccount/refreshAccounts"
         )
         payload: dict[str, str] = {}
         if account_ids is not None:
-            payload["userAccountIds"] = encode_required_account_ids(account_ids)
+            payload["userAccountIds"] = encode_positive_ids(
+                account_ids,
+                field_name="account_ids",
+                item_label="Account ID",
+            )
         env = self._rpc.call(endpoint, payload or None)
         return build_mutation_receipt(env)
 
@@ -130,30 +152,34 @@ class AccountsService:
         """Create a manual cash, property, investment, or loan account."""
         clean_name = require_non_empty_text(name, field_name="name")
         clean_type = require_non_empty_text(account_type, field_name="account_type")
+        valid_nature = require_enum_member(nature, BalanceNature, field_name="nature")
         bal_str = format_finite_decimal(balance, field_name="balance")
-        acct_entry: dict[str, Any] = {
-            "name": clean_name,
-            "accountName": clean_name,
-            "accountType": clean_type,
-            "firmName": firm_name.strip() or "Manual",
-            "balance": bal_str,
-            "currentBalance": bal_str,
-            "currency": currency.strip().upper() or "USD",
-            "isAsset": nature == BalanceNature.ASSET,
-            "isCustom": True,
-        }
-        if extra_fields:
-            acct_entry.update(extra_fields)
-        acct_entry["name"] = clean_name
-        acct_entry["accountName"] = clean_name
-        acct_entry["accountType"] = clean_type
-        acct_entry["balance"] = bal_str
-        acct_entry["currentBalance"] = bal_str
-        acct_entry["isAsset"] = nature == BalanceNature.ASSET
-        acct_entry["isCustom"] = True
+        acct_entry: dict[str, Any] = (
+            validate_mutation_mapping(
+                extra_fields,
+                field_name="extra_fields",
+                reserved_keys=_CREATE_ACCOUNT_RESERVED,
+                empty_policy=EmptyMappingPolicy.ALLOW_EMPTY,
+            )
+            if extra_fields is not None
+            else {}
+        )
+        acct_entry.update(
+            {
+                "name": clean_name,
+                "accountName": clean_name,
+                "accountType": clean_type,
+                "firmName": firm_name.strip() or "Manual",
+                "balance": bal_str,
+                "currentBalance": bal_str,
+                "currency": currency.strip().upper() or "USD",
+                "isAsset": valid_nature == BalanceNature.ASSET,
+                "isCustom": True,
+            }
+        )
         env = self._rpc.call(
             "/newaccount/createAccounts2",
-            {"accounts": json.dumps([acct_entry], separators=(",", ":"))},
+            {"accounts": encode_wire_json([acct_entry], field_name="accounts")},
         )
         return build_mutation_receipt(env)
 
@@ -167,7 +193,21 @@ class AccountsService:
     ) -> MutationReceipt:
         """Update balance or properties of a manual account (`/newaccount/updateAccount`)."""
         valid_id = require_positive_int(user_account_id, field_name="user_account_id")
-        payload: dict[str, Any] = {"userAccountId": str(valid_id)}
+        reserved = {"userAccountId"}
+        if balance is not None:
+            reserved |= {"balance", "currentBalance"}
+        if name is not None:
+            reserved |= {"name", "accountName"}
+        payload: dict[str, Any] = (
+            validate_mutation_mapping(
+                extra_fields,
+                field_name="extra_fields",
+                reserved_keys=frozenset(reserved),
+                empty_policy=EmptyMappingPolicy.ALLOW_EMPTY,
+            )
+            if extra_fields is not None
+            else {}
+        )
         if balance is not None:
             bal_str = format_finite_decimal(balance, field_name="balance")
             payload["balance"] = bal_str
@@ -176,13 +216,11 @@ class AccountsService:
             clean_name = require_non_empty_text(name, field_name="name")
             payload["name"] = clean_name
             payload["accountName"] = clean_name
-        if extra_fields:
-            payload.update(extra_fields)
-        payload["userAccountId"] = str(valid_id)
-        if len(payload) == 1:
+        if not payload:
             raise EmpowerConfigurationError(
-                "update_manual_account requires balance, name, or extra_fields."
+                "update_manual_account requires balance, name, or non-empty extra_fields."
             )
+        payload["userAccountId"] = str(valid_id)
         env = self._rpc.call("/newaccount/updateAccount", payload)
         return build_mutation_receipt(env)
 
@@ -195,14 +233,24 @@ class AccountsService:
     ) -> MutationReceipt:
         """Update account display metadata (`/account/updateAccountInfo`)."""
         valid_id = require_positive_int(user_account_id, field_name="user_account_id")
-        payload: dict[str, Any] = {"userAccountId": str(valid_id)}
+        reserved = frozenset({"userAccountId", "name"} if name is not None else {"userAccountId"})
+        payload: dict[str, Any] = (
+            validate_mutation_mapping(
+                extra_fields,
+                field_name="extra_fields",
+                reserved_keys=reserved,
+                empty_policy=EmptyMappingPolicy.ALLOW_EMPTY,
+            )
+            if extra_fields is not None
+            else {}
+        )
         if name is not None:
             payload["name"] = require_non_empty_text(name, field_name="name")
-        if extra_fields:
-            payload.update(extra_fields)
+        if not payload:
+            raise EmpowerConfigurationError(
+                "update_account_info requires name or non-empty extra_fields."
+            )
         payload["userAccountId"] = str(valid_id)
-        if len(payload) == 1:
-            raise EmpowerConfigurationError("update_account_info requires name or extra_fields.")
         env = self._rpc.call("/account/updateAccountInfo", payload)
         return build_mutation_receipt(env)
 
@@ -213,11 +261,13 @@ class AccountsService:
     ) -> MutationReceipt:
         """Apply account display or classification overrides."""
         valid_id = require_positive_int(user_account_id, field_name="user_account_id")
-        if not overrides:
-            raise EmpowerConfigurationError("overrides must not be empty.")
-        payload: dict[str, Any] = {**dict(overrides), "userAccountId": str(valid_id)}
-        env = self._rpc.call("/newaccount/updateAccountOverrides", payload)
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(
+            self._rpc,
+            "/newaccount/updateAccountOverrides",
+            overrides,
+            field_name="overrides",
+            fixed_fields={"userAccountId": str(valid_id)},
+        )
 
     def close_account(self, user_account_id: int) -> MutationReceipt:
         """Mark an account closed (`/newaccount/closeAccount`)."""
@@ -237,6 +287,21 @@ class AccountsService:
         env = self._rpc.call("/newaccount/removeManualAccounts", {"userAccountIds": encoded})
         return build_mutation_receipt(env)
 
+    def _set_account_person_assignments(
+        self,
+        endpoint: str,
+        *,
+        account_ids: Sequence[int],
+        person_ids: Sequence[str],
+    ) -> MutationReceipt:
+        encoded_accts = encode_positive_ids(account_ids, field_name="account_ids")
+        encoded_persons = encode_non_empty_texts(person_ids, field_name="person_ids")
+        env = self._rpc.call(
+            endpoint,
+            {"userAccountIds": encoded_accts, "personIds": encoded_persons},
+        )
+        return build_mutation_receipt(env)
+
     def assign_accounts_to_persons(
         self,
         *,
@@ -244,18 +309,11 @@ class AccountsService:
         person_ids: Sequence[str],
     ) -> MutationReceipt:
         """Assign accounts to household persons (`/newaccount/assignAccountsToPersons`)."""
-        encoded_accts = encode_positive_ids(account_ids, field_name="account_ids")
-        clean_persons = [require_non_empty_text(pid, field_name="person_id") for pid in person_ids]
-        if not clean_persons:
-            raise EmpowerConfigurationError("person_ids must not be empty.")
-        env = self._rpc.call(
+        return self._set_account_person_assignments(
             "/newaccount/assignAccountsToPersons",
-            {
-                "userAccountIds": encoded_accts,
-                "personIds": json.dumps(clean_persons, separators=(",", ":")),
-            },
+            account_ids=account_ids,
+            person_ids=person_ids,
         )
-        return build_mutation_receipt(env)
 
     def unassign_accounts_from_persons(
         self,
@@ -264,18 +322,11 @@ class AccountsService:
         person_ids: Sequence[str],
     ) -> MutationReceipt:
         """Unassign accounts from household persons (`/newaccount/unassignAccountsFromPersons`)."""
-        encoded_accts = encode_positive_ids(account_ids, field_name="account_ids")
-        clean_persons = [require_non_empty_text(pid, field_name="person_id") for pid in person_ids]
-        if not clean_persons:
-            raise EmpowerConfigurationError("person_ids must not be empty.")
-        env = self._rpc.call(
+        return self._set_account_person_assignments(
             "/newaccount/unassignAccountsFromPersons",
-            {
-                "userAccountIds": encoded_accts,
-                "personIds": json.dumps(clean_persons, separators=(",", ":")),
-            },
+            account_ids=account_ids,
+            person_ids=person_ids,
         )
-        return build_mutation_receipt(env)
 
     def update_bill_reminder(
         self,

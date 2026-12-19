@@ -21,6 +21,7 @@ class MutationReceipt:
     endpoint: str
     execution_status: ExecutionStatus
     data: dict[str, Any] = field(default_factory=empty_any_dict)
+    items: tuple[Any, ...] = ()
     redacted_request_payload: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
@@ -39,5 +40,6 @@ def build_mutation_receipt(envelope: RpcEnvelope) -> MutationReceipt:
         endpoint=envelope.endpoint,
         execution_status=envelope.execution_status,
         data=dict(envelope.data),
+        items=envelope.items,
         redacted_request_payload=dict(envelope.redacted_request_payload),
     )

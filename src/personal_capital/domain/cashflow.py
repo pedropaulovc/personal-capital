@@ -6,8 +6,10 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from personal_capital.domain._validation import (
+    call_mapping_mutation,
     format_finite_decimal,
     require_calendar_year,
+    require_enum_member,
     validate_date_range,
 )
 from personal_capital.enums import SpendingInterval
@@ -49,7 +51,17 @@ class CashflowService:
     ) -> tuple[SpendingPeriodSummary, ...]:
         """Fetch user spending vs target summaries (`/account/getUserSpending`)."""
         start_iso, end_iso = validate_date_range(start_date, end_date)
-        resolved = tuple(intervals) if intervals else (SpendingInterval.MONTH,)
+        if isinstance(intervals, (str, bytes, bytearray)):
+            raise EmpowerConfigurationError("intervals must be a sequence of SpendingInterval.")
+        materialized = list(intervals)
+        resolved = (
+            tuple(
+                require_enum_member(iv, SpendingInterval, field_name="interval")
+                for iv in materialized
+            )
+            if materialized
+            else (SpendingInterval.MONTH,)
+        )
         payload = {
             "startDate": start_iso,
             "endDate": end_iso,
@@ -66,9 +78,10 @@ class CashflowService:
     ) -> MutationReceipt:
         """Configure spending budget target (`/account/setTargetSpending`)."""
         amt_str = format_finite_decimal(target_amount, field_name="target_amount")
+        valid_iv = require_enum_member(interval, SpendingInterval, field_name="interval")
         env = self._rpc.call(
             "/account/setTargetSpending",
-            {"amount": amt_str, "target": amt_str, "intervalType": interval.value},
+            {"amount": amt_str, "target": amt_str, "intervalType": valid_iv.value},
         )
         return build_mutation_receipt(env)
 
@@ -103,17 +116,11 @@ class CashflowService:
 
     def set_retirement_cashflow(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Save retirement cashflow assumptions (`/account/setRetirementCashFlow`)."""
-        if not payload:
-            raise EmpowerConfigurationError("payload must not be empty.")
-        env = self._rpc.call("/account/setRetirementCashFlow", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/account/setRetirementCashFlow", payload)
 
     def update_retirement_cashflow(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Update retirement cashflow assumptions (`/account/updateRetirementCashFlow`)."""
-        if not payload:
-            raise EmpowerConfigurationError("payload must not be empty.")
-        env = self._rpc.call("/account/updateRetirementCashFlow", dict(payload))
-        return build_mutation_receipt(env)
+        return call_mapping_mutation(self._rpc, "/account/updateRetirementCashFlow", payload)
 
     def list_transfers(self) -> tuple[TransferSummary, ...]:
         """Fetch read-only transfer records (`/transfer/getTransfers`)."""
