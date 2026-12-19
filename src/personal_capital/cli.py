@@ -51,7 +51,6 @@ from personal_capital.serialization import serialize_model
 from personal_capital.session import (
     DEFAULT_BROWSER_PROFILE_DIR,
     DEFAULT_CIRCUIT_PATH,
-    SessionState,
     SessionStore,
     resolve_default_session_path,
 )
@@ -539,7 +538,6 @@ def _build_auth_service(
     args: argparse.Namespace,
     store: SessionStore,
     *,
-    cached: SessionState | None = None,
     breaker: CircuitBreaker | None = None,
     telemetry: TelemetryInstruments | None = None,
 ) -> AuthService:
@@ -547,8 +545,6 @@ def _build_auth_service(
     replay_dir: Path | None = args.replay_cassettes
     if replay_dir is not None:
         mem_store = SessionStore(persistence=SessionPersistence.MEMORY)
-        if cached is not None:
-            mem_store.save(cached)
         replay_tr = ReplayTransport(
             mode=CassetteMode.REPLAY_ONLY,
             store=CassetteStore(replay_dir.expanduser()),
@@ -567,12 +563,6 @@ def _build_auth_service(
         if record_dir is not None
         else live_transport
     )
-    runtime_store = store
-    if record_dir is not None:
-        runtime_store = SessionStore(persistence=SessionPersistence.MEMORY)
-        if cached is not None:
-            runtime_store.save(cached)
-
     pacing_profile = PacingProfile(str(args.pacing))
     pacer = PacingController(
         pacing_profile,
@@ -591,7 +581,7 @@ def _build_auth_service(
         circuit_breaker=resolved_breaker,
         telemetry=resolved_telemetry,
     )
-    return AuthService(rpc, session_store=runtime_store)
+    return AuthService(rpc, session_store=store)
 
 
 def _open_cli_client(
@@ -630,16 +620,10 @@ def _cli_client_session(
     client_factory: Callable[[MutationPolicy], EmpowerClient] | None = None,
 ) -> Generator[EmpowerClient]:
     client = _open_cli_client(args, client_factory=client_factory)
-    try:
+    with client:
         yield client
-    finally:
-        if (
-            client_factory is None
-            and client.auth.session_store.persistence == SessionPersistence.DISK
-            and client.rpc.csrf
-        ):
-            client.auth.persist_current_session()
-        client.close()
+        if client_factory is None:
+            client.auth.persist_if_rotated()
 
 
 def _handle_auth(
@@ -658,13 +642,15 @@ def _handle_auth(
     raw_inc = _resolve_raw_inclusion(args)
 
     subcmd = args.auth_command
+    is_replay = args.replay_cassettes is not None
     if subcmd == "status":
-        cached = store.load()
+        cached = None if is_replay else store.load()
         telemetry = build_telemetry()
         breaker = CircuitBreaker(state_path=circuit_path, telemetry=telemetry)
         circuit_snap = breaker.snapshot()
+        reported_session_path = "<memory:replay>" if is_replay else str(store.path)
         result: dict[str, Any] = {
-            "session_path": str(store.path),
+            "session_path": reported_session_path,
             "has_cached_session": cached is not None,
             "cookie_count": len(cached.cookies) if cached is not None else 0,
             "last_server_change_id": cached.last_server_change_id if cached is not None else -1,
@@ -673,11 +659,10 @@ def _handle_auth(
             "circuit_reason": circuit_snap.reason.value,
             "circuit_cooldown_until_epoch": circuit_snap.cooldown_until_epoch,
         }
-        if args.verify and (cached is not None or args.replay_cassettes is not None):
+        if args.verify and (cached is not None or is_replay):
             svc = _build_auth_service(
                 args,
                 store,
-                cached=cached,
                 breaker=breaker,
                 telemetry=telemetry,
             )
@@ -776,8 +761,7 @@ def _handle_auth(
             if sys.stdin and sys.stdin.isatty()
             else PromptPolicy.NON_INTERACTIVE
         )
-        cached = store.load()
-        svc = _build_auth_service(args, store, cached=cached)
+        svc = _build_auth_service(args, store)
         try:
             saved = svc.authenticate(
                 creds,
@@ -786,11 +770,12 @@ def _handle_auth(
             )
         finally:
             svc.close()
+        reported_path = "<memory:replay>" if is_replay else str(store.path)
         _emit_json(
             {
                 "status": "authenticated",
                 "phase": svc.phase.value,
-                "session_path": str(store.path),
+                "session_path": reported_path,
                 "cookie_count": len(saved.cookies),
             }
         )

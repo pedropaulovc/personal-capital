@@ -171,6 +171,7 @@ def _stub_client_factory(policy: MutationPolicy) -> EmpowerClient:
                         "success": True,
                         "authLevel": "SESSION_AUTHENTICATED",
                         "csrf": "live-secret-csrf-999",
+                        "username": "secret.user@example.test",
                     },
                     "spData": payload_map,
                 }
@@ -491,15 +492,18 @@ def test_cli_full_domain_coverage_dry_run_live_write_and_vcr_replay(
     )
     status_vcr = json.loads(capsys.readouterr().out)
     assert status_vcr["verified_auth_level"] == "SESSION_AUTHENTICATED"
+    assert status_vcr["session_path"] == "<memory:replay>"
     assert isinstance(status_vcr["saved_at_epoch"], float)
 
-    # CLI keepalive and --include-raw raw must redact header.csrf and header.raw.csrf
+    # CLI keepalive and --include-raw raw must redact header.csrf, header.username, and header.raw
     assert (
         cli_main(["--include-raw", "auth", "keepalive"], client_factory=_stub_client_factory) == 0
     )
     ka_out = json.loads(capsys.readouterr().out)
     assert ka_out["header"]["csrf"] == "***REDACTED***"
+    assert ka_out["header"]["username"] == "***REDACTED***"
     assert ka_out["header"]["raw"]["csrf"] == "***REDACTED***"
+    assert ka_out["header"]["raw"]["username"] == "***REDACTED***"
 
     # Strict ISO date & decimal parsing guards
     assert (
@@ -691,6 +695,48 @@ def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
                     "execution_mode": "read_only",
                 },
             )
+        # Cataloged credential/TOTP/Fastlink routes and reserved protocol keys are blocked too
+        for blocked_ep in (
+            "/credential/getTotpRecoveryCodes",
+            "/site/getOnUs401KSiteCredential",
+            "/fastlink/getAuthenticationDetails",
+            "/newaccount/updateCredentials",
+        ):
+            with pytest.raises(ToolError, match="credential"):
+                await live_server.call_tool(
+                    "call_cataloged_rpc",
+                    {"endpoint": blocked_ep, "execution_mode": "live_write"},
+                )
+        with pytest.raises(ToolError, match="reserved"):
+            await live_server.call_tool(
+                "call_cataloged_rpc",
+                {
+                    "endpoint": "/transactiontag/getTags",
+                    "payload": {"csrf": "injected"},
+                    "execution_mode": "read_only",
+                },
+            )
+
+        # Invalid category kind error lists only custom kinds (no 'uncategorized')
+        with pytest.raises(ToolError) as kind_exc:
+            await live_server.call_tool(
+                "manage_category",
+                {"action": "create", "name": "Test", "kind": "uncategorized"},
+            )
+        assert "uncategorized" not in str(kind_exc.value).split("expected one of:", 1)[-1]
+
+        # Unused cost_basis="" on set_cash/remove is ignored cleanly
+        res_cash_unused_basis = await live_server.call_tool(
+            "manage_manual_holding",
+            {
+                "action": "set_cash",
+                "user_account_id": 1001,
+                "cash_amount": "250.00",
+                "cost_basis": "",
+                "execution_mode": "dry_run",
+            },
+        )
+        assert not getattr(res_cash_unused_basis, "is_error", False)
 
         # Invalid enum string converts cleanly into redacted ToolError (no raw ValueError crash)
         with pytest.raises(ToolError, match="Invalid consolidation"):
@@ -769,6 +815,20 @@ def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
 
     anyio.run(_check_invalid_status)
 
+    # Corrupt non-JSON existing session file also reports session_status="invalid" (not "missing")
+    corrupt_sess = tmp_path / "corrupt_raw_session.json"
+    write_private_atomic(corrupt_sess, "{corrupt-json")
+    corrupt_srv = create_mcp_server(
+        session_path=corrupt_sess,
+        circuit_state_path=tmp_path / "cb_corrupt.json",
+    )
+
+    async def _check_corrupt_status() -> None:
+        res = await corrupt_srv.call_tool("get_session_status", {})
+        assert "invalid" in str(res)
+
+    anyio.run(_check_corrupt_status)
+
     # EMPOWER_MCP_MUTATION_POLICY validation (case-insensitive valid, SystemExit on invalid)
     mcp_parser = build_mcp_arg_parser()
     old_env = os.environ.get("EMPOWER_MCP_MUTATION_POLICY")
@@ -793,34 +853,34 @@ def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
             ),
         )
     )
-    # Monkeypatch EmpowerClient inside mcp_server to inject stub transport with real SessionStore
-    orig_cls = EmpowerClient
 
-    def _fake_empower_client(**kwargs: Any) -> EmpowerClient:
-        def _rot_responder(req: HttpRequest) -> HttpResponse:
-            return HttpResponse(
-                status_code=200,
-                headers={"Content-Type": "application/json"},
-                text=json.dumps(
-                    {
-                        "spHeader": {
-                            "success": True,
-                            "authLevel": "SESSION_AUTHENTICATED",
-                            "csrf": "rotated-csrf-2",
-                            "SP_HEADER_VERSION": 55,
-                        },
-                        "spData": {"tags": []},
-                    }
-                ),
-                url=req.url,
-            )
+    # Subclass EmpowerClient in mcp_server to inject stub transport with real from_cached_session
+    def _rot_responder(req: HttpRequest) -> HttpResponse:
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=json.dumps(
+                {
+                    "spHeader": {
+                        "success": True,
+                        "authLevel": "SESSION_AUTHENTICATED",
+                        "csrf": "rotated-csrf-2",
+                        "SP_HEADER_VERSION": 55,
+                    },
+                    "spData": {"tags": []},
+                }
+            ),
+            url=req.url,
+        )
 
-        return orig_cls(ReplayTransport(stub_handler=_rot_responder), **kwargs)
+    class _FakeEmpowerClient(EmpowerClient):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(ReplayTransport(stub_handler=_rot_responder), **kwargs)
 
     import personal_capital.mcp_server as mcp_mod
 
     orig_mod_cls = mcp_mod.EmpowerClient
-    mcp_mod.EmpowerClient = _fake_empower_client  # type: ignore[misc]
+    mcp_mod.EmpowerClient = _FakeEmpowerClient  # type: ignore[misc]
     try:
         persisting_srv = create_mcp_server(
             session_path=live_sess_path,
@@ -828,6 +888,19 @@ def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
         )
 
         async def _call_persisting() -> None:
+            # Dry-run call does NOT rotate csrf/version -> disk saved_at_epoch stays untouched
+            before_dry = SessionStore(live_sess_path).load()
+            assert before_dry is not None
+            await persisting_srv.call_tool(
+                "manage_tag",
+                {"action": "create", "name": "dry-t", "execution_mode": "dry_run"},
+            )
+            after_dry = SessionStore(live_sess_path).load()
+            assert after_dry is not None
+            assert after_dry.saved_at_epoch == before_dry.saved_at_epoch
+            assert after_dry.csrf == "initial-csrf-1"
+
+            # Live read rotates spHeader.csrf -> persisted to disk
             await persisting_srv.call_tool("list_tags", {})
 
         anyio.run(_call_persisting)

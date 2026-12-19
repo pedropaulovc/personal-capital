@@ -50,6 +50,7 @@ _TEXT_PII_FIELDS: dict[str, str] = {
 
 _TRAILING_DIGITS_PATTERN = re.compile(r"\d{4,}")
 _MAX_SLUG_LENGTH = 80
+SYNTHETIC_REDACTED_TOKEN = "synthetic-redacted-token"
 
 
 @dataclass(frozen=True, slots=True)

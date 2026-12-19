@@ -20,6 +20,7 @@ from personal_capital.enums import (
     EnvelopeCheckMode,
     HeaderStatus,
     PromptPolicy,
+    SessionPersistence,
     UnknownRoutePolicy,
 )
 from personal_capital.exceptions import (
@@ -32,6 +33,7 @@ from personal_capital.exceptions import (
     TwoFactorRequiredError,
 )
 from personal_capital.routes import lookup_route
+from personal_capital.scrubber import SYNTHETIC_REDACTED_TOKEN
 from personal_capital.session import (
     ALLOWED_BASE_URLS,
     SessionState,
@@ -235,6 +237,40 @@ class AuthService:
         self._last_persisted_session = saved
         return saved
 
+    def persist_if_rotated(self) -> SessionState | None:
+        """Persist runtime session state only if live traffic rotated CSRF, cookies, or version."""
+        current_csrf = self._rpc.csrf
+        if not current_csrf:
+            return None
+        if (
+            self._store.persistence == SessionPersistence.DISK
+            and current_csrf == SYNTHETIC_REDACTED_TOKEN
+        ):
+            return None
+
+        clean_base = self._rpc.base_url.rstrip("/")
+        cookie_dom = default_cookie_domain_for_base_url(clean_base)
+        current_cookies = sanitize_session_cookies(
+            self._rpc.transport.export_cookies(),
+            default_domain=cookie_dom,
+        )
+        baseline = self._last_persisted_session
+        if baseline is not None:
+            baseline_base = baseline.base_url.rstrip("/")
+            baseline_cookies = sanitize_session_cookies(
+                baseline.cookies,
+                default_domain=default_cookie_domain_for_base_url(baseline_base),
+            )
+            if (
+                current_csrf == baseline.csrf
+                and self._rpc.last_server_change_id == baseline.last_server_change_id
+                and current_cookies == baseline_cookies
+                and clean_base == baseline_base
+                and self._username_hint == baseline.username_hint
+            ):
+                return None
+        return self.persist_current_session()
+
     def _expire_or_reset_state(self) -> None:
         if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
             self._state.transition(AuthPhase.SESSION_EXPIRED)
@@ -276,7 +312,7 @@ class AuthService:
             self._state.reset()
         if self._state.phase != AuthPhase.SESSION_AUTHENTICATED:
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
-        self.persist_current_session()
+        self.persist_if_rotated()
         return SessionHealth(
             phase=AuthPhase.SESSION_AUTHENTICATED,
             auth_level=env.header.auth_level,

@@ -13,7 +13,7 @@ from typing import Any
 from personal_capital._typing import is_obj_list, is_obj_tuple, is_str_dict
 from personal_capital.enums import RawFieldInclusion
 from personal_capital.rpc import SpError, SpHeader
-from personal_capital.telemetry import redact_sensitive, redact_text
+from personal_capital.telemetry import REDACTED_PLACEHOLDER, redact_sensitive, redact_text
 
 
 def _serialize_sp_error(
@@ -38,13 +38,14 @@ def _serialize_sp_header(
     *,
     raw_inclusion: RawFieldInclusion,
 ) -> dict[str, Any]:
-    redacted_csrf: str | None = "***REDACTED***" if header.csrf else header.csrf
+    redacted_csrf: str | None = REDACTED_PLACEHOLDER if header.csrf else header.csrf
+    redacted_user: str | None = REDACTED_PLACEHOLDER if header.username else header.username
     out: dict[str, Any] = {
         "status": header.status.value,
         "auth_level": header.auth_level,
         "csrf": redacted_csrf,
         "server_change_id": header.server_change_id,
-        "username": header.username,
+        "username": redacted_user,
         "destination_url": redact_text(header.destination_url) if header.destination_url else None,
         "login_url": redact_text(header.login_url) if header.login_url else None,
         "errors": [

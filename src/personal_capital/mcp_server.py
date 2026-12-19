@@ -18,12 +18,14 @@ from personal_capital.domain._validation import (
     parse_enum_string,
     parse_finite_decimal_string,
     parse_iso_date_string,
+    validate_mutation_mapping,
 )
 from personal_capital.enums import (
     BalanceNature,
     CashflowDirection,
     CategoryKind,
     ConsolidationMode,
+    EmptyMappingPolicy,
     EndpointSafety,
     MessageReadStatus,
     MutationPolicy,
@@ -39,16 +41,11 @@ from personal_capital.exceptions import (
     EmpowerConfigurationError,
     EmpowerError,
     MutationBlockedError,
-    SessionExpiredError,
 )
 from personal_capital.pacing import PacingController
-from personal_capital.routes import lookup_route, normalize_rpc_path, serialize_routes
+from personal_capital.routes import RouteSpec, lookup_route, normalize_rpc_path, serialize_routes
 from personal_capital.serialization import serialize_model
-from personal_capital.session import (
-    DEFAULT_CIRCUIT_PATH,
-    SessionStore,
-    resolve_default_session_path,
-)
+from personal_capital.session import DEFAULT_CIRCUIT_PATH, SessionStore
 from personal_capital.telemetry import build_telemetry, redact_text
 
 if TYPE_CHECKING:
@@ -63,6 +60,19 @@ _POLICY_RANK: dict[MutationPolicy, int] = {
     MutationPolicy.LIVE_WRITE: 2,
 }
 
+_CUSTOM_CATEGORY_KINDS: tuple[CategoryKind, ...] = (
+    CategoryKind.EXPENSE,
+    CategoryKind.INCOME,
+    CategoryKind.TRANSFER,
+)
+
+_RESTRICTED_MCP_SERVICE_PREFIXES: tuple[str, ...] = (
+    "/auth/",
+    "/credential/",
+    "/fastlink/",
+    "/login/",
+)
+
 
 def _load_mcp_classes() -> tuple[Any, type[Exception]]:
     try:
@@ -75,10 +85,70 @@ def _load_mcp_classes() -> tuple[Any, type[Exception]]:
     return MCPServer, ToolError
 
 
+def _inspect_session_store(store: SessionStore) -> tuple[Any, str, str]:
+    try:
+        cached = store.load()
+        if cached is not None:
+            return cached, "present", ""
+        if store.path.exists():
+            return (
+                None,
+                "invalid",
+                "Session file exists on disk but could not be loaded as a valid v1 session.",
+            )
+        return None, "missing", ""
+    except (EmpowerConfigurationError, OSError) as exc:
+        return None, "invalid", redact_text(str(exc))
+
+
 def _require_decimal_arg(raw: str | None, *, field_name: str, action: str) -> Decimal:
     if raw is None:
         raise EmpowerConfigurationError(f"{field_name} is required when action={action!r}.")
     return parse_finite_decimal_string(raw, field_name=field_name)
+
+
+def _parse_custom_category_kind(raw: str) -> CategoryKind:
+    needle = raw.strip().lower()
+    for candidate in _CUSTOM_CATEGORY_KINDS:
+        if candidate.value == needle:
+            return candidate
+    allowed = ", ".join(repr(k.value) for k in _CUSTOM_CATEGORY_KINDS)
+    raise EmpowerConfigurationError(f"Invalid kind {raw!r}; expected one of: {allowed}.")
+
+
+def _check_mcp_cataloged_route_allowed(
+    canonical: str,
+    spec: RouteSpec | None,
+    *,
+    max_policy: MutationPolicy,
+) -> None:
+    if spec is None:
+        raise MutationBlockedError(
+            f"Endpoint {canonical} is not in ROUTE_CATALOG and cannot run via MCP.",
+            endpoint=canonical,
+            safety=EndpointSafety.DASHBOARD_MUTATION,
+            policy=max_policy,
+        )
+    if spec.safety not in (EndpointSafety.READ, EndpointSafety.DASHBOARD_MUTATION):
+        raise MutationBlockedError(
+            f"Endpoint {canonical} is classified as {spec.safety.name} and cannot run via MCP.",
+            endpoint=canonical,
+            safety=spec.safety,
+            policy=max_policy,
+        )
+    lower_path = canonical.lower()
+    if (
+        spec.domain == "auth"
+        or lower_path.startswith(_RESTRICTED_MCP_SERVICE_PREFIXES)
+        or "credential" in lower_path
+        or "totp" in lower_path
+    ):
+        raise MutationBlockedError(
+            f"Endpoint {canonical} accesses authentication or credential secrets and is blocked.",
+            endpoint=canonical,
+            safety=EndpointSafety.AUTH_FLOW,
+            policy=max_policy,
+        )
 
 
 def _resolve_requested_write_policy(
@@ -164,37 +234,17 @@ def create_mcp_server(
                     yield injected_client
                 return
 
-            resolved_sess = (
-                session_path.expanduser()
-                if session_path is not None
-                else resolve_default_session_path()
-            )
-            store = SessionStore(resolved_sess)
-            cached = store.load()
-            if cached is None:
-                raise SessionExpiredError(
-                    f"No cached Empower session found at {store.path}. "
-                    "Run `pc auth browser`, `pc auth import-curl`, or `pc auth login` first.",
-                    endpoint="/login/querySession",
-                )
-            client = EmpowerClient(
-                base_url=cached.base_url,
+            client = EmpowerClient.from_cached_session(
+                session_path=session_path,
+                circuit_breaker=shared_breaker,
                 mutation_policy=policy,
                 unknown_route_policy=unknown_route_policy,
                 pacing=shared_pacing,
-                circuit_breaker=shared_breaker,
-                session_store=store,
                 telemetry=shared_telemetry,
             )
-            applied = False
-            try:
-                client.auth.apply_session_state(cached)
-                applied = True
+            with client:
                 yield client
-            finally:
-                if applied and client.rpc.csrf:
-                    client.auth.persist_current_session()
-                client.close()
+                client.auth.persist_if_rotated()
 
     @_register_tool
     def list_cataloged_routes(domain: str = "") -> list[dict[str, str]]:
@@ -210,21 +260,8 @@ def create_mcp_server(
     @_register_tool
     def get_session_status() -> dict[str, Any]:
         """Inspect cached local session metadata and anti-bot circuit breaker state."""
-        resolved_sess = (
-            session_path.expanduser()
-            if session_path is not None
-            else resolve_default_session_path()
-        )
-        store = SessionStore(resolved_sess)
-        session_error = ""
-        try:
-            cached = store.load()
-            session_status = "present" if cached is not None else "missing"
-        except EmpowerConfigurationError as exc:
-            cached = None
-            session_status = "invalid"
-            session_error = redact_text(str(exc))
-
+        store = SessionStore(session_path)
+        cached, session_status, session_error = _inspect_session_store(store)
         snap = shared_breaker.snapshot()
         return {
             "session_path": str(store.path),
@@ -418,17 +455,11 @@ def create_mcp_server(
         with _client_session(policy) as client:
             if act == "create":
                 create_kind = (
-                    parse_enum_string(kind, CategoryKind, field_name="kind")
-                    if kind is not None
-                    else CategoryKind.EXPENSE
+                    _parse_custom_category_kind(kind) if kind is not None else CategoryKind.EXPENSE
                 )
                 return _serialize_dict(client.categories.create_category(name, kind=create_kind))
             if act == "update":
-                update_kind = (
-                    parse_enum_string(kind, CategoryKind, field_name="kind")
-                    if kind is not None
-                    else None
-                )
+                update_kind = _parse_custom_category_kind(kind) if kind is not None else None
                 return _serialize_dict(
                     client.categories.update_category(category_id, name=name, kind=update_kind)
                 )
@@ -591,13 +622,13 @@ def create_mcp_server(
             max_policy=max_mutation_policy,
             endpoint_hint="/account/addHolding",
         )
-        basis_dec = (
-            parse_finite_decimal_string(cost_basis, field_name="cost_basis")
-            if cost_basis is not None
-            else None
-        )
         with _client_session(policy) as client:
             if act == "add":
+                basis_dec = (
+                    parse_finite_decimal_string(cost_basis, field_name="cost_basis")
+                    if cost_basis is not None
+                    else None
+                )
                 return _serialize_dict(
                     client.investments.add_manual_holding(
                         user_account_id=user_account_id,
@@ -609,6 +640,11 @@ def create_mcp_server(
                     )
                 )
             if act == "update":
+                basis_dec = (
+                    parse_finite_decimal_string(cost_basis, field_name="cost_basis")
+                    if cost_basis is not None
+                    else None
+                )
                 return _serialize_dict(
                     client.investments.update_manual_holding(
                         user_account_id=user_account_id,
@@ -689,27 +725,16 @@ def create_mcp_server(
         """Invoke any cataloged read or dashboard-mutation RPC (blocks auth/money/unknown)."""
         canonical = normalize_rpc_path(endpoint)
         spec = lookup_route(canonical, unknown_policy=UnknownRoutePolicy.BLOCK_UNCATALOGED)
-        if spec is None:
-            raise MutationBlockedError(
-                f"Endpoint {canonical} is not in ROUTE_CATALOG and cannot run via MCP.",
-                endpoint=canonical,
-                safety=EndpointSafety.DASHBOARD_MUTATION,
-                policy=max_mutation_policy,
+        _check_mcp_cataloged_route_allowed(canonical, spec, max_policy=max_mutation_policy)
+        cleaned_payload = (
+            validate_mutation_mapping(
+                payload,
+                field_name="payload",
+                empty_policy=EmptyMappingPolicy.ALLOW_EMPTY,
             )
-        if spec.safety == EndpointSafety.FORBIDDEN_MONEY_MOVEMENT:
-            raise MutationBlockedError(
-                f"Endpoint {canonical} is classified as FORBIDDEN_MONEY_MOVEMENT and cannot run.",
-                endpoint=canonical,
-                safety=EndpointSafety.FORBIDDEN_MONEY_MOVEMENT,
-                policy=max_mutation_policy,
-            )
-        if spec.safety == EndpointSafety.AUTH_FLOW:
-            raise MutationBlockedError(
-                f"Endpoint {canonical} is classified as AUTH_FLOW and cannot run via MCP.",
-                endpoint=canonical,
-                safety=EndpointSafety.AUTH_FLOW,
-                policy=max_mutation_policy,
-            )
+            if payload is not None
+            else None
+        )
         norm_mode = execution_mode.strip().lower()
         policy = (
             MutationPolicy.READ_ONLY
@@ -724,12 +749,13 @@ def create_mcp_server(
             policy,
             unknown_route_policy=UnknownRoutePolicy.BLOCK_UNCATALOGED,
         ) as client:
-            return _serialize_dict(client.raw_call(canonical, payload))
+            return _serialize_dict(client.raw_call(canonical, cleaned_payload))
 
     return server
 
 
 def build_mcp_arg_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser for `personal-capital-mcp`."""
     parser = argparse.ArgumentParser(
         prog="personal-capital-mcp",
         description="Policy-gated MCP server for Empower Personal Dashboard",

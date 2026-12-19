@@ -7,8 +7,10 @@ HTML shells, source maps, or HAR exports without probing live servers.
 from __future__ import annotations
 
 import functools
+import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import is_str_dict
@@ -19,7 +21,6 @@ from personal_capital.serialization import serialize_model
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-    from pathlib import Path
 
 _DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024
 _DEFAULT_MAX_FILES = 2_000
@@ -74,9 +75,6 @@ def _compile_quoted_service_route_re(services: tuple[str, ...]) -> re.Pattern[st
     if not services:
         return None
     service_alt = "|".join(re.escape(svc) for svc in services)
-    # Match opening and closing delimiter via (?P<q>...)...(?P=q) and match the service
-    # segment case-insensitively so mixed-case routes like "/NewAccount/getAccounts2"
-    # are captured and reported under `case_drift_routes`.
     return re.compile(
         rf"""(?P<q>[`'\"])/?((?i:(?:{service_alt}))/[A-Za-z][A-Za-z0-9_-]{{1,64}}(?:/[A-Za-z][A-Za-z0-9_-]{{1,64}}){{0,2}})(?P=q)"""
     )
@@ -134,16 +132,12 @@ class RouteDiscoveryReport:
         return dict(serialized) if is_str_dict(serialized) else {}
 
 
-def extract_routes_from_js_text(
+def _extract_routes_with_compiled(
     js_text: str,
     *,
-    catalog: Mapping[str, RouteSpec] | None = None,
+    known_services_set: frozenset[str],
+    quoted_re: re.Pattern[str] | None,
 ) -> tuple[str, ...]:
-    """Extract canonicalized `/<service>/<action>` Empower RPC paths from static JS/HAR text."""
-    active_catalog = catalog if catalog is not None else ROUTE_CATALOG
-    known_services_tuple = _derive_known_services(active_catalog)
-    known_services_set = frozenset(known_services_tuple)
-
     found: set[str] = set()
     for match in _EXPLICIT_API_PATH_RE.finditer(js_text):
         candidate = "/" + match.group(1)
@@ -155,7 +149,6 @@ def extract_routes_from_js_text(
         if first_seg in known_services_set:
             found.add(canonical)
 
-    quoted_re = _compile_quoted_service_route_re(known_services_tuple)
     if quoted_re is not None:
         for match in quoted_re.finditer(js_text):
             candidate = "/" + match.group(2)
@@ -166,6 +159,21 @@ def extract_routes_from_js_text(
             found.add(canonical)
 
     return tuple(sorted(found))
+
+
+def extract_routes_from_js_text(
+    js_text: str,
+    *,
+    catalog: Mapping[str, RouteSpec] | None = None,
+) -> tuple[str, ...]:
+    """Extract canonicalized `/<service>/<action>` Empower RPC paths from static JS/HAR text."""
+    active_catalog = catalog if catalog is not None else ROUTE_CATALOG
+    known_services_tuple = _derive_known_services(active_catalog)
+    return _extract_routes_with_compiled(
+        js_text,
+        known_services_set=frozenset(known_services_tuple),
+        quoted_re=_compile_quoted_service_route_re(known_services_tuple),
+    )
 
 
 def _require_positive_limit(raw_value: object, *, field_name: str) -> int:
@@ -212,10 +220,17 @@ def _collect_scannable_files(
         collected.append(candidate)
 
     for raw_path in paths:
-        expanded = raw_path.expanduser()
-        if not expanded.exists():
+        try:
+            expanded = raw_path.expanduser()
+            exists = expanded.exists()
+            is_reg_file = expanded.is_file() if exists else False
+            is_dir = expanded.is_dir() if exists and not is_reg_file else False
+        except OSError as exc:
+            raise EmpowerConfigurationError(f"Failed inspecting {raw_path}: {exc}") from exc
+
+        if not exists:
             raise EmpowerConfigurationError(f"Bundle scan target does not exist: {expanded}")
-        if expanded.is_file():
+        if is_reg_file:
             if expanded.suffix.lower() not in _SCANNABLE_SUFFIXES:
                 raise EmpowerConfigurationError(
                     f"Unsupported bundle file extension {expanded.suffix!r} for {expanded}."
@@ -227,18 +242,27 @@ def _collect_scannable_files(
                 raise EmpowerConfigurationError(f"Failed inspecting {expanded}: {exc}") from exc
             _register_file(expanded, resolved=resolved, size=size)
             continue
+        if not is_dir:
+            raise EmpowerConfigurationError(
+                f"Bundle scan target is neither a regular file nor a directory: {expanded}"
+            )
 
-        for child in sorted(expanded.rglob("*")):
-            if not child.is_file():
-                continue
-            if child.suffix.lower() not in _SCANNABLE_SUFFIXES:
-                continue
-            try:
-                resolved = child.resolve()
-                size = resolved.stat().st_size
-            except OSError as exc:
-                raise EmpowerConfigurationError(f"Failed inspecting {child}: {exc}") from exc
-            _register_file(child, resolved=resolved, size=size)
+        for root_str, dirnames, filenames in os.walk(expanded):
+            dirnames.sort()
+            filenames.sort()
+            root_path = Path(root_str)
+            for fname in filenames:
+                child = root_path / fname
+                if child.suffix.lower() not in _SCANNABLE_SUFFIXES:
+                    continue
+                try:
+                    if not child.is_file():
+                        continue
+                    resolved = child.resolve()
+                    size = resolved.stat().st_size
+                except OSError as exc:
+                    raise EmpowerConfigurationError(f"Failed inspecting {child}: {exc}") from exc
+                _register_file(child, resolved=resolved, size=size)
     return collected
 
 
@@ -255,6 +279,9 @@ def scan_bundle_paths(
     lower_catalog: dict[str, RouteSpec] = {
         spec.path.lower(): spec for spec in active_catalog.values()
     }
+    known_services_tuple = _derive_known_services(active_catalog)
+    known_services_set = frozenset(known_services_tuple)
+    quoted_re = _compile_quoted_service_route_re(known_services_tuple)
 
     target_files = _collect_scannable_files(
         paths,
@@ -269,7 +296,12 @@ def scan_bundle_paths(
             content = file_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             raise EmpowerConfigurationError(f"Failed reading {file_path}: {exc}") from exc
-        for route in extract_routes_from_js_text(content, catalog=active_catalog):
+        routes = _extract_routes_with_compiled(
+            content,
+            known_services_set=known_services_set,
+            quoted_re=quoted_re,
+        )
+        for route in routes:
             sources_by_route.setdefault(route, set()).add(file_path.name)
 
     cataloged: list[DiscoveredRoute] = []
