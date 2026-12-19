@@ -1,6 +1,25 @@
 """personal_capital — Anti-bot-aware Python client for Empower Personal Dashboard."""
 
-from personal_capital.circuit_breaker import CircuitBreaker, CircuitSnapshot
+from personal_capital.auth import (
+    AuthService,
+    AuthStateMachine,
+    Credentials,
+    SessionHealth,
+    bootstrap_session_via_headed_playwright,
+    clean_csrf_string,
+    extract_csrf_from_html,
+    import_session_from_curl,
+    import_session_from_har,
+    import_session_from_playwright_storage,
+    parse_cookie_header_records,
+    parse_dotenv_file,
+    resolve_credentials,
+)
+from personal_capital.circuit_breaker import (
+    CircuitBreaker,
+    CircuitSnapshot,
+    write_private_atomic,
+)
 from personal_capital.enums import (
     AccountCategoryGroup,
     AccountLifecycle,
@@ -68,6 +87,16 @@ from personal_capital.scrubber import (
     FixtureScrubber,
     compute_cassette_key,
 )
+from personal_capital.session import (
+    DEFAULT_BROWSER_PROFILE_DIR,
+    DEFAULT_CIRCUIT_PATH,
+    DEFAULT_SESSION_PATH,
+    DEFAULT_STATE_DIR,
+    SessionState,
+    SessionStore,
+    generate_device_fingerprint,
+    resolve_default_session_path,
+)
 from personal_capital.telemetry import (
     NORMALIZED_SENSITIVE_KEYS,
     REDACTED_PLACEHOLDER,
@@ -88,6 +117,10 @@ from personal_capital.transport import (
 )
 
 __all__ = [
+    "DEFAULT_BROWSER_PROFILE_DIR",
+    "DEFAULT_CIRCUIT_PATH",
+    "DEFAULT_SESSION_PATH",
+    "DEFAULT_STATE_DIR",
     "NORMALIZED_SENSITIVE_KEYS",
     "PACING_SPECS",
     "REDACTED_PLACEHOLDER",
@@ -98,6 +131,8 @@ __all__ = [
     "AccountOrigin",
     "AuthFlowKind",
     "AuthPhase",
+    "AuthService",
+    "AuthStateMachine",
     "BalanceNature",
     "BalancePrecision",
     "CashflowDirection",
@@ -116,6 +151,7 @@ __all__ = [
     "CookieIsolation",
     "CookieRecord",
     "CookieSecurity",
+    "Credentials",
     "CurlCffiTransport",
     "DeviceBinding",
     "EmpowerAuthError",
@@ -153,6 +189,9 @@ __all__ = [
     "RpcEnvelope",
     "ScrubScope",
     "SessionExpiredError",
+    "SessionHealth",
+    "SessionState",
+    "SessionStore",
     "SpError",
     "SpHeader",
     "SpendingInterval",
@@ -160,13 +199,25 @@ __all__ = [
     "TransportKind",
     "TwoFactorRequiredError",
     "UnknownRoutePolicy",
+    "bootstrap_session_via_headed_playwright",
     "build_telemetry",
+    "clean_csrf_string",
     "compute_cassette_key",
+    "extract_csrf_from_html",
+    "generate_device_fingerprint",
+    "import_session_from_curl",
+    "import_session_from_har",
+    "import_session_from_playwright_storage",
     "lookup_route",
     "normalize_field_key",
     "normalize_rpc_path",
+    "parse_cookie_header_records",
+    "parse_dotenv_file",
     "parse_sp_header",
     "redact_sensitive",
     "redact_text",
+    "resolve_credentials",
+    "resolve_default_session_path",
     "serialize_routes",
+    "write_private_atomic",
 ]

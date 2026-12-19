@@ -1,0 +1,543 @@
+"""Authentication flows (session validation, unified MYERIRA MultiAuth, legacy identifyUser)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from personal_capital._typing import is_str_dict
+from personal_capital.auth.importers import extract_csrf_from_html
+from personal_capital.auth.state_machine import AuthStateMachine
+from personal_capital.enums import (
+    AuthFlowKind,
+    AuthPhase,
+    ChallengeChannel,
+    DeviceBinding,
+    EnvelopeCheckMode,
+    HttpMethod,
+    PayloadEncoding,
+    PromptPolicy,
+)
+from personal_capital.exceptions import (
+    AccountMigratedError,
+    EmpowerAuthError,
+    InteractivePromptRequiredError,
+    LoginRejectedError,
+    SessionExpiredError,
+    TwoFactorRequiredError,
+)
+from personal_capital.session import SessionState, SessionStore, generate_device_fingerprint
+from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
+from personal_capital.transport.protocol import HttpRequest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from personal_capital.rpc import RpcClient, RpcEnvelope, SpHeader
+
+_AUTHENTICATED_LEVELS: frozenset[str] = frozenset({"SESSION_AUTHENTICATED"})
+_REMEMBERED_LEVELS: frozenset[str] = frozenset({"USER_REMEMBERED", "DEVICE_AUTHORIZED"})
+
+
+@dataclass(frozen=True, slots=True)
+class Credentials:
+    """In-memory login credentials loaded from env or dotenv (never logged or serialized)."""
+
+    username: str
+    password: str
+
+    def __repr__(self) -> str:
+        return "Credentials(username='***REDACTED***', password='***REDACTED***')"
+
+
+def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
+    """Parse simple KEY=VALUE lines from a local .env file without mutating os.environ."""
+    if not dotenv_path.exists():
+        return {}
+    entries: dict[str, str] = {}
+    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        clean_key = key.strip()
+        clean_val = val.strip()
+        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ("'", '"'):
+            clean_val = clean_val[1:-1]
+        if clean_key:
+            entries[clean_key] = clean_val
+    return entries
+
+
+def resolve_credentials(
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    dotenv_path: Path | None = None,
+) -> Credentials | None:
+    """Resolve Empower credentials from explicit args, environment variables, or dotenv file."""
+    file_vars = parse_dotenv_file(dotenv_path) if dotenv_path is not None else {}
+    resolved_user = (
+        username
+        or os.environ.get("EMPOWER_USERNAME")
+        or os.environ.get("EMPOWER_EMAIL")
+        or file_vars.get("EMPOWER_USERNAME")
+        or file_vars.get("EMPOWER_EMAIL")
+        or ""
+    ).strip()
+    resolved_pass = (
+        password or os.environ.get("EMPOWER_PASSWORD") or file_vars.get("EMPOWER_PASSWORD") or ""
+    )
+    if not resolved_user or not resolved_pass:
+        return None
+    return Credentials(username=resolved_user, password=resolved_pass)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionHealth:
+    """Result of validating an active or persisted session against /login/querySession."""
+
+    phase: AuthPhase
+    auth_level: str | None
+    server_change_id: int
+    username: str | None = None
+
+
+class AuthService:
+    """Coordinates session restoration, validation, keepalive, and two-phase MFA login flows."""
+
+    def __init__(
+        self,
+        rpc: RpcClient,
+        *,
+        session_store: SessionStore | None = None,
+    ) -> None:
+        self._rpc = rpc
+        self._store = session_store if session_store is not None else SessionStore()
+        self._state = AuthStateMachine()
+        self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
+        self._device_fingerprint = ""
+        self._username_hint = ""
+
+    @property
+    def phase(self) -> AuthPhase:
+        return self._state.phase
+
+    @property
+    def session_store(self) -> SessionStore:
+        return self._store
+
+    def restore_cached_session(self) -> SessionState | None:
+        """Load cookies, CSRF, and lastServerChangeId from disk into the RPC transport."""
+        loaded = self._store.load()
+        if loaded is None:
+            return None
+        self._rpc.transport.import_cookies(loaded.cookies)
+        self._rpc.set_csrf(loaded.csrf)
+        self._rpc.set_last_server_change_id(loaded.last_server_change_id)
+        self._device_fingerprint = loaded.device_fingerprint
+        self._username_hint = loaded.username_hint
+        self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+        return loaded
+
+    def apply_imported_session(self, session: SessionState) -> SessionState:
+        """Apply an imported SessionState (from cURL, HAR, or Playwright) and persist it."""
+        saved = self._store.save(session)
+        self._rpc.transport.import_cookies(saved.cookies)
+        self._rpc.set_csrf(saved.csrf)
+        self._rpc.set_last_server_change_id(saved.last_server_change_id)
+        self._device_fingerprint = saved.device_fingerprint
+        self._username_hint = saved.username_hint
+        if self._state.phase == AuthPhase.REJECTED:
+            self._state.reset()
+        self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+        return saved
+
+    def persist_current_session(self) -> SessionState:
+        """Snapshot current transport cookies + RPC CSRF/change-id to disk."""
+        ua = (
+            self._rpc.transport.user_agent
+            if isinstance(self._rpc.transport, CurlCffiTransport)
+            else SessionState(csrf="", cookies=()).user_agent
+        )
+        return self._store.snapshot_from_runtime(
+            transport=self._rpc.transport,
+            csrf=self._rpc.csrf,
+            last_server_change_id=self._rpc.last_server_change_id,
+            base_url=self._rpc.base_url,
+            user_agent=ua,
+            device_fingerprint=self._device_fingerprint,
+            username_hint=self._username_hint,
+        )
+
+    def query_session(self) -> SessionHealth:
+        """Validate the current session via `/login/querySession` and persist rotated CSRF."""
+        try:
+            env = self._rpc.call("/login/querySession")
+        except SessionExpiredError:
+            if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
+                self._state.transition(AuthPhase.SESSION_EXPIRED)
+            return SessionHealth(
+                phase=AuthPhase.SESSION_EXPIRED,
+                auth_level="NONE",
+                server_change_id=self._rpc.last_server_change_id,
+            )
+
+        if self._state.phase != AuthPhase.SESSION_AUTHENTICATED:
+            self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+        self.persist_current_session()
+        return SessionHealth(
+            phase=AuthPhase.SESSION_AUTHENTICATED,
+            auth_level=env.header.auth_level,
+            server_change_id=self._rpc.last_server_change_id,
+            username=env.header.username,
+        )
+
+    def keepalive(self) -> RpcEnvelope:
+        """Extend the server-side session inactivity timer via `/login/keepalive`."""
+        env = self._rpc.call("/login/keepalive")
+        self.persist_current_session()
+        return env
+
+    def authenticate(
+        self,
+        credentials: Credentials,
+        *,
+        flow: AuthFlowKind = AuthFlowKind.AUTO,
+        device_binding: DeviceBinding = DeviceBinding.BIND,
+        prompt_policy: PromptPolicy = PromptPolicy.NON_INTERACTIVE,
+        sms_code_provider: Callable[[], str] | None = None,
+    ) -> SessionState:
+        """Authenticate using cached session if still valid, else run MYERIRA or legacy login.
+
+        Never automatically retries rejected credentials or bot challenges.
+        """
+        restored = self.restore_cached_session()
+        if restored is not None:
+            health = self.query_session()
+            if health.phase == AuthPhase.SESSION_AUTHENTICATED:
+                return self.persist_current_session()
+
+        try:
+            self.start_login(credentials, flow=flow)
+        except TwoFactorRequiredError:
+            if sms_code_provider is None and prompt_policy == PromptPolicy.NON_INTERACTIVE:
+                raise InteractivePromptRequiredError(
+                    "Empower requires SMS 2FA verification, and PromptPolicy.NON_INTERACTIVE "
+                    "forbids sending an unattended SMS challenge."
+                ) from None
+            self.request_sms_challenge(device_binding=device_binding)
+            code = (
+                sms_code_provider().strip()
+                if sms_code_provider is not None
+                else _prompt_sms_code_stderr()
+            )
+            if not code:
+                raise EmpowerAuthError("Empty SMS verification code supplied.") from None
+            return self.complete_sms_challenge(
+                code=code,
+                credentials=credentials,
+                device_binding=device_binding,
+            )
+
+        return self.persist_current_session()
+
+    def start_login(
+        self,
+        credentials: Credentials,
+        *,
+        flow: AuthFlowKind = AuthFlowKind.AUTO,
+        device_binding: DeviceBinding = DeviceBinding.BIND,
+    ) -> None:
+        """Execute Phase 1 of authentication; raises TwoFactorRequiredError if SMS MFA is needed."""
+        self._state.reset()
+
+        self._username_hint = credentials.username
+        if not self._device_fingerprint:
+            existing = self._store.load()
+            self._device_fingerprint = (
+                existing.device_fingerprint
+                if existing is not None and existing.device_fingerprint
+                else generate_device_fingerprint()
+            )
+
+        if flow in (AuthFlowKind.AUTO, AuthFlowKind.UNIFIED_MYERIRA):
+            self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
+            self._start_myerira_flow(credentials)
+            return
+
+        self._active_flow = AuthFlowKind.LEGACY_IDENTIFY
+        self._start_legacy_identify_flow(credentials, device_binding=device_binding)
+
+    def request_sms_challenge(
+        self,
+        *,
+        channel: ChallengeChannel = ChallengeChannel.SMS,
+        device_binding: DeviceBinding = DeviceBinding.BIND,
+    ) -> None:
+        """Dispatch an SMS verification code for the active login flow."""
+        if channel != ChallengeChannel.SMS:
+            raise EmpowerAuthError(f"Unsupported 2FA challenge channel: {channel.value}")
+
+        self._state.require_phase(
+            AuthPhase.TOKEN_ISSUED,
+            AuthPhase.USER_IDENTIFIED,
+            action="request_sms_challenge",
+        )
+        bind_str = "true" if device_binding == DeviceBinding.BIND else "false"
+
+        if self._active_flow == AuthFlowKind.UNIFIED_MYERIRA:
+            self._rpc.call(
+                "/credential/challengeSmsFreemium",
+                {
+                    "challengeReason": "DEVICE_AUTH",
+                    "challengeMethod": "OP",
+                    "bindDevice": bind_str,
+                },
+            )
+            self._state.transition(AuthPhase.CHALLENGE_SENT)
+            return
+
+        self._rpc.call(
+            "/credential/challengeSms",
+            {
+                "challengeReason": "DEVICE_AUTH",
+                "challengeMethod": "OP",
+                "challengeType": "challengeSMS",
+                "bindDevice": "false",
+            },
+        )
+        self._state.transition(AuthPhase.CHALLENGE_SENT)
+
+    def complete_sms_challenge(
+        self,
+        *,
+        code: str,
+        credentials: Credentials,
+        device_binding: DeviceBinding = DeviceBinding.BIND,
+    ) -> SessionState:
+        """Submit the user's SMS code and finalize device-bound session establishment."""
+        self._state.require_phase(AuthPhase.CHALLENGE_SENT, action="complete_sms_challenge")
+        bind_str = "true" if device_binding == DeviceBinding.BIND else "false"
+
+        if self._active_flow == AuthFlowKind.UNIFIED_MYERIRA:
+            self._rpc.call(
+                "/credential/authenticateSmsFreemium",
+                {
+                    "code": code.strip(),
+                    "challengeReason": "DEVICE_AUTH",
+                    "challengeMethod": "OP",
+                    "bindDevice": bind_str,
+                },
+            )
+            self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+            return self.persist_current_session()
+
+        self._rpc.call(
+            "/credential/authenticateSms",
+            {
+                "code": code.strip(),
+                "challengeReason": "DEVICE_AUTH",
+                "challengeMethod": "OP",
+                "bindDevice": "false",
+            },
+        )
+        self._state.transition(AuthPhase.MFA_VERIFIED)
+        self._submit_legacy_password(credentials.password, device_binding=device_binding)
+        return self.persist_current_session()
+
+    def _start_myerira_flow(self, credentials: Credentials) -> None:
+        ua = (
+            self._rpc.transport.user_agent
+            if isinstance(self._rpc.transport, CurlCffiTransport)
+            else SessionState(csrf="", cookies=()).user_agent
+        )
+        auth_payload: dict[str, Any] = {
+            "deviceFingerPrint": self._device_fingerprint,
+            "userAgent": ua,
+            "language": "en-US",
+            "hasLiedLanguages": False,
+            "hasLiedResolution": False,
+            "hasLiedOs": False,
+            "hasLiedBrowser": False,
+            "userName": credentials.username,
+            "password": credentials.password,
+            "flowName": "mfa",
+            "accu": "MYERIRA",
+        }
+        auth_resp = self._rpc.call_raw_json(
+            "/auth/multiauth/noauth/authenticate",
+            auth_payload,
+        )
+        id_token = auth_resp.get("idToken")
+        if not auth_resp.get("success") or not isinstance(id_token, str) or not id_token:
+            self._state.transition(AuthPhase.REJECTED)
+            err_detail = str(auth_resp.get("errorMessage") or auth_resp.get("status") or "rejected")
+            raise LoginRejectedError(
+                f"Empower MYERIRA multiauth rejected sign-in ({err_detail}).",
+                errors=({"message": err_detail},),
+            )
+
+        dest_raw = auth_resp.get("destinationUrl")
+        token_endpoint = (
+            str(dest_raw)
+            if isinstance(dest_raw, str) and dest_raw.strip()
+            else "/credential/authenticateToken"
+        )
+        token_env = self._rpc.call(
+            token_endpoint,
+            {"idToken": id_token},
+            check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
+        )
+        if token_env.header.status_ok:
+            self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+            return
+
+        auth_required = any(
+            str(err.code) == "200" or "authorization required" in err.message.lower()
+            for err in token_env.header.errors
+        )
+        if not auth_required or not self._rpc.csrf:
+            self._state.transition(AuthPhase.REJECTED)
+            msg = (
+                token_env.header.errors[0].message
+                if token_env.header.errors
+                else "Token exchange failed without MFA challenge."
+            )
+            raise LoginRejectedError(
+                f"Empower token exchange failed: {msg}",
+                errors=tuple(e.raw for e in token_env.header.errors),
+            )
+
+        self._state.transition(AuthPhase.TOKEN_ISSUED)
+        raise TwoFactorRequiredError("SMS 2FA required to complete MYERIRA device binding.")
+
+    def _start_legacy_identify_flow(
+        self,
+        credentials: Credentials,
+        *,
+        device_binding: DeviceBinding,
+    ) -> None:
+        initial_csrf = self._fetch_landing_csrf()
+        self._rpc.set_csrf(initial_csrf)
+        self._state.transition(AuthPhase.CSRF_ACQUIRED)
+
+        try:
+            id_env = self._rpc.call(
+                "/login/identifyUser",
+                {
+                    "username": credentials.username,
+                    "bindDevice": "false",
+                    "skipLinkAccount": "false",
+                    "redirectTo": "",
+                    "skipFirstUse": "",
+                    "referrerId": "",
+                },
+                check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
+            )
+        except AccountMigratedError:
+            self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
+            self._state.reset()
+            self._start_myerira_flow(credentials)
+            return
+
+        if any(str(e.code) == "920" for e in id_env.header.errors):
+            self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
+            self._state.reset()
+            self._start_myerira_flow(credentials)
+            return
+
+        if (
+            not id_env.header.status_ok
+            or not self._rpc.csrf
+            or id_env.header.auth_level in (None, "NONE")
+        ):
+            self._state.transition(AuthPhase.REJECTED)
+            self._raise_legacy_rejection(id_env.header)
+
+        self._state.transition(AuthPhase.USER_IDENTIFIED)
+        if id_env.header.auth_level in _AUTHENTICATED_LEVELS:
+            self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+            return
+
+        if id_env.header.auth_level in _REMEMBERED_LEVELS:
+            self._submit_legacy_password(credentials.password, device_binding=device_binding)
+            return
+
+        raise TwoFactorRequiredError("SMS 2FA required for unremembered device.")
+
+    def _submit_legacy_password(self, password: str, *, device_binding: DeviceBinding) -> None:
+        bind_str = "true" if device_binding == DeviceBinding.BIND else "false"
+        pw_env = self._rpc.call(
+            "/credential/authenticatePassword",
+            {
+                "bindDevice": bind_str,
+                "deviceName": "",
+                "redirectTo": "",
+                "skipFirstUse": "",
+                "skipLinkAccount": "false",
+                "referrerId": "",
+                "passwd": password,
+            },
+            check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
+        )
+        if not pw_env.header.status_ok:
+            self._state.transition(AuthPhase.REJECTED)
+            self._raise_legacy_rejection(pw_env.header)
+
+        if pw_env.header.auth_level not in _AUTHENTICATED_LEVELS:
+            raise TwoFactorRequiredError(
+                f"Password accepted with authLevel={pw_env.header.auth_level}; MFA still required."
+            )
+        self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+
+    def _fetch_landing_csrf(self) -> str:
+        landing_url = f"{self._rpc.base_url}/page/login/goHome"
+        self._rpc.circuit_breaker.before_request("/page/login/goHome")
+        self._rpc.pacing.wait_turn("/page/login/goHome")
+
+        if isinstance(self._rpc.transport, CurlCffiTransport):
+            resp = self._rpc.transport.fetch_isolated_get(landing_url)
+        else:
+            resp = self._rpc.transport.send(
+                HttpRequest(
+                    method=HttpMethod.GET,
+                    url=landing_url,
+                    encoding=PayloadEncoding.EMPTY,
+                )
+            )
+        if resp.status_code in (403, 429) or resp.header("cf-mitigated"):
+            self._rpc.circuit_breaker.inspect_rpc_response("/page/login/goHome", resp)
+
+        extracted = extract_csrf_from_html(resp.text)
+        if not extracted:
+            raise EmpowerAuthError(f"Could not extract window.csrf from {landing_url}")
+        return extracted
+
+    @staticmethod
+    def _raise_legacy_rejection(header: SpHeader) -> None:
+        errors_tuple = tuple(e.raw for e in header.errors if is_str_dict(e.raw))
+        msg = header.errors[0].message if header.errors else "Sign-in rejected by Empower."
+        raise LoginRejectedError(
+            f"Empower rejected sign-in: {msg}",
+            errors=errors_tuple,
+            destination_url=header.destination_url,
+        )
+
+
+def _prompt_sms_code_stderr() -> str:
+    import sys
+
+    if not sys.stdin or not sys.stdin.isatty():
+        raise InteractivePromptRequiredError(
+            "SMS 2FA code prompt requires an interactive TTY on stdin."
+        )
+    sys.stderr.write("Enter Empower SMS verification code: ")
+    sys.stderr.flush()
+    return input().strip()

@@ -1,0 +1,266 @@
+"""Atomic owner-only (0600) session persistence with RFC6265 cookie fidelity.
+
+Stores:
+- RFC6265 cookies (name, value, domain, path, expires_epoch, security) — eliminating
+  stale domain-less cookie shadowing across logins.
+- Active CSRF token and monotonic lastServerChangeId.
+- Stable per-install 32-hex device_fingerprint (never a shared public constant).
+- Negotiated base_url and user_agent.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import secrets
+import stat
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from personal_capital._typing import is_obj_list, is_str_dict
+from personal_capital.enums import CookieSecurity
+from personal_capital.exceptions import EmpowerConfigurationError
+from personal_capital.transport.curl_cffi_transport import (
+    DEFAULT_API_BASE_URL,
+    DEFAULT_USER_AGENT,
+)
+from personal_capital.transport.protocol import CookieRecord, HttpTransport
+
+SESSION_SCHEMA_VERSION = 1
+DEFAULT_STATE_DIR = Path.home() / ".personal-capital"
+DEFAULT_SESSION_PATH = DEFAULT_STATE_DIR / "session.json"
+DEFAULT_CIRCUIT_PATH = DEFAULT_STATE_DIR / "circuit_breaker.json"
+DEFAULT_BROWSER_PROFILE_DIR = DEFAULT_STATE_DIR / "browser-profile"
+
+_ALLOWED_BASE_URLS: frozenset[str] = frozenset(
+    {
+        "https://pc-api.empower-retirement.com",
+        "https://home.personalcapital.com",
+    }
+)
+
+_CLOUDFLARE_EPHEMERAL_COOKIE_PREFIXES: tuple[str, ...] = ("__cf_bm",)
+
+
+def resolve_default_session_path() -> Path:
+    """Resolve session path from PC_SESSION_PATH env var or ~/.personal-capital/session.json."""
+    override = os.environ.get("PC_SESSION_PATH", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return DEFAULT_SESSION_PATH
+
+
+def generate_device_fingerprint() -> str:
+    """Generate a random 32-hex-character device fingerprint unique to this local install."""
+    return secrets.token_hex(16)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionState:
+    """Immutable snapshot of a persisted Empower Personal Dashboard session."""
+
+    csrf: str
+    cookies: tuple[CookieRecord, ...]
+    last_server_change_id: int = -1
+    device_fingerprint: str = ""
+    base_url: str = DEFAULT_API_BASE_URL
+    user_agent: str = DEFAULT_USER_AGENT
+    username_hint: str = ""
+    saved_at_epoch: float = 0.0
+
+
+def _write_owner_only_atomic(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(target.suffix + ".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(tmp_path, flags, stat.S_IRUSR | stat.S_IWUSR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        tmp_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        tmp_path.replace(target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _has_insecure_posix_permissions(path: Path) -> bool:
+    if platform.system() == "Windows":
+        return False
+    mode = path.stat().st_mode
+    return (mode & 0o077) != 0
+
+
+class SessionStore:
+    """Manages loading, saving, and applying SessionState on disk and transports."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self._path = (path if path is not None else resolve_default_session_path()).expanduser()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def load(self) -> SessionState | None:
+        """Load session from disk, returning None if absent or malformed."""
+        if not self._path.exists():
+            return None
+        if _has_insecure_posix_permissions(self._path):
+            raise EmpowerConfigurationError(
+                f"Refusing to load world/group-readable session file {self._path}. "
+                f"Run `chmod 600 {self._path}`."
+            )
+        try:
+            decoded: object = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+        if not is_str_dict(decoded):
+            return None
+        if decoded.get("version") != SESSION_SCHEMA_VERSION:
+            return None
+
+        raw_cookies = decoded.get("cookies")
+        if not is_obj_list(raw_cookies):
+            return None
+
+        cookies: list[CookieRecord] = []
+        for entry in raw_cookies:
+            if not is_str_dict(entry):
+                continue
+            name = str(entry.get("name", "")).strip()
+            if not name:
+                continue
+            expires_raw = entry.get("expires_epoch")
+            expires_val = int(expires_raw) if isinstance(expires_raw, (int, float)) else None
+            sec_raw = str(entry.get("security", CookieSecurity.SECURE_ONLY.value))
+            security = (
+                CookieSecurity(sec_raw)
+                if sec_raw in (CookieSecurity.SECURE_ONLY.value, CookieSecurity.ANY_SCHEME.value)
+                else CookieSecurity.SECURE_ONLY
+            )
+            cookies.append(
+                CookieRecord(
+                    name=name,
+                    value=str(entry.get("value", "")),
+                    domain=str(entry.get("domain", "")),
+                    path=str(entry.get("path", "/")),
+                    expires_epoch=expires_val,
+                    security=security,
+                )
+            )
+
+        csrf = str(decoded.get("csrf", ""))
+        if not csrf and not cookies:
+            return None
+
+        base_url = str(decoded.get("base_url", DEFAULT_API_BASE_URL)).rstrip("/")
+        if base_url not in _ALLOWED_BASE_URLS:
+            raise EmpowerConfigurationError(
+                f"Session file {self._path} specifies untrusted base_url {base_url!r}."
+            )
+
+        fingerprint = str(decoded.get("device_fingerprint", "")).strip()
+        if not fingerprint:
+            fingerprint = generate_device_fingerprint()
+
+        change_id_raw = decoded.get("last_server_change_id", -1)
+        change_id = int(change_id_raw) if isinstance(change_id_raw, int) else -1
+        saved_at_raw = decoded.get("saved_at_epoch", 0.0)
+        saved_at = float(saved_at_raw) if isinstance(saved_at_raw, (int, float)) else 0.0
+
+        return SessionState(
+            csrf=csrf,
+            cookies=tuple(cookies),
+            last_server_change_id=change_id,
+            device_fingerprint=fingerprint,
+            base_url=base_url,
+            user_agent=str(decoded.get("user_agent", DEFAULT_USER_AGENT)),
+            username_hint=str(decoded.get("username_hint", "")),
+            saved_at_epoch=saved_at,
+        )
+
+    def save(self, state: SessionState) -> SessionState:
+        """Persist SessionState atomically with owner-only (0600) permissions."""
+        if state.base_url.rstrip("/") not in _ALLOWED_BASE_URLS:
+            raise EmpowerConfigurationError(
+                f"Refusing to persist untrusted base_url {state.base_url!r}."
+            )
+        fingerprint = state.device_fingerprint or generate_device_fingerprint()
+        saved_at = state.saved_at_epoch if state.saved_at_epoch > 0.0 else time.time()
+        filtered_cookies = tuple(
+            c
+            for c in state.cookies
+            if not c.name.lower().startswith(_CLOUDFLARE_EPHEMERAL_COOKIE_PREFIXES)
+        )
+        normalized = SessionState(
+            csrf=state.csrf,
+            cookies=filtered_cookies,
+            last_server_change_id=state.last_server_change_id,
+            device_fingerprint=fingerprint,
+            base_url=state.base_url.rstrip("/"),
+            user_agent=state.user_agent,
+            username_hint=state.username_hint,
+            saved_at_epoch=saved_at,
+        )
+        payload: dict[str, Any] = {
+            "version": SESSION_SCHEMA_VERSION,
+            "csrf": normalized.csrf,
+            "last_server_change_id": normalized.last_server_change_id,
+            "device_fingerprint": normalized.device_fingerprint,
+            "base_url": normalized.base_url,
+            "user_agent": normalized.user_agent,
+            "username_hint": normalized.username_hint,
+            "saved_at_epoch": normalized.saved_at_epoch,
+            "cookies": [
+                {
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain,
+                    "path": c.path,
+                    "expires_epoch": c.expires_epoch,
+                    "security": c.security.value,
+                }
+                for c in normalized.cookies
+            ],
+        }
+        _write_owner_only_atomic(self._path, json.dumps(payload, indent=2) + "\n")
+        return normalized
+
+    def clear(self) -> None:
+        """Delete the persisted session file if present."""
+        self._path.unlink(missing_ok=True)
+
+    def snapshot_from_runtime(
+        self,
+        *,
+        transport: HttpTransport,
+        csrf: str,
+        last_server_change_id: int,
+        base_url: str = DEFAULT_API_BASE_URL,
+        user_agent: str = DEFAULT_USER_AGENT,
+        device_fingerprint: str = "",
+        username_hint: str = "",
+    ) -> SessionState:
+        """Capture active transport cookies + RPC CSRF/change-id and save to disk."""
+        existing = self.load()
+        fp = (
+            device_fingerprint
+            or (existing.device_fingerprint if existing is not None else "")
+            or generate_device_fingerprint()
+        )
+        hint = username_hint or (existing.username_hint if existing is not None else "")
+        state = SessionState(
+            csrf=csrf,
+            cookies=transport.export_cookies(),
+            last_server_change_id=last_server_change_id,
+            device_fingerprint=fp,
+            base_url=base_url,
+            user_agent=user_agent,
+            username_hint=hint,
+            saved_at_epoch=time.time(),
+        )
+        return self.save(state)
