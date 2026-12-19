@@ -42,7 +42,13 @@ class ProfileService:
     def get_user_profile(self) -> UserProfile:
         """Fetch primary user profile (`/profile/getUserProfile`)."""
         env = self._rpc.call("/profile/getUserProfile")
-        return parse_user_profile(env.data)
+        raw_guid = env.header.raw.get("userGuid")
+        hdr_guid = (
+            str(raw_guid)
+            if isinstance(raw_guid, (str, int)) and not isinstance(raw_guid, bool)
+            else None
+        )
+        return parse_user_profile(env.data, header_user_guid=hdr_guid)
 
     def update_user_profile(self, fields: Mapping[str, Any]) -> MutationReceipt:
         """Update user profile attributes (`/profile/updateUserProfile`)."""

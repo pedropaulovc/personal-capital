@@ -35,13 +35,14 @@ _SECRET_TOKEN_FIELDS: frozenset[str] = NORMALIZED_SENSITIVE_KEYS - frozenset(
 
 _ID_FIELDS_ACCOUNT: frozenset[str] = frozenset({"useraccountid", "accountid", "usersiteid"})
 _ID_FIELDS_TRANSACTION: frozenset[str] = frozenset({"usertransactionid"})
-_ID_FIELDS_PERSON: frozenset[str] = frozenset({"personid", "userguid", "guid"})
+_ID_FIELDS_PERSON: frozenset[str] = frozenset({"personid", "userguid", "guid", "deviceid"})
 
 _TEXT_PII_FIELDS: dict[str, str] = {
     "username": "user@example.test",
     "email": "user@example.test",
     "firstname": "Alex",
     "lastname": "Rivera",
+    "middlename": "M.",
     "fullname": "Alex Rivera",
     "phone": "(555) 010-0100",
     "phonenumber": "(555) 010-0100",
@@ -102,7 +103,7 @@ class FixtureScrubber:
             return value
 
         if norm_field in _SECRET_TOKEN_FIELDS:
-            return "synthetic-redacted-token"
+            return SYNTHETIC_REDACTED_TOKEN
 
         if (
             norm_field == "code"
@@ -110,7 +111,10 @@ class FixtureScrubber:
             and parent_field != "errors"
             and isinstance(value, (int, str))
         ):
-            return "synthetic-redacted-token"
+            return SYNTHETIC_REDACTED_TOKEN
+
+        if parent_field == "contacts" and norm_field == "value" and isinstance(value, str):
+            return "user@example.test" if "@" in value else "(555) 010-0100"
 
         if norm_field in _TEXT_PII_FIELDS and isinstance(value, str):
             return _TEXT_PII_FIELDS[norm_field]

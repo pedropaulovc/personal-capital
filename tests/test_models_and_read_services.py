@@ -1163,8 +1163,35 @@ def test_empower_client_factories_and_validation(
     ) as direct_rec_client:
         assert direct_rec_client.auth.session_store.persistence == SessionPersistence.MEMORY
 
-    # List-shaped tags spData and lowercase "you" in dict-shaped quotes histories
+    # List-shaped tags spData (including live "tagName"), live nested realName/contacts profile,
+    # spHeader.userGuid fallback, and lowercase "you" in dict-shaped quotes histories
     assert parse_tags([{"tagId": 99, "name": "list-tag"}])[0].tag_id == 99
+    live_tags = parse_tags([{"tagId": 401, "tagName": "live-wire-tag"}])
+    assert live_tags[0].tag_id == 401 and live_tags[0].name == "live-wire-tag"
+
+    from personal_capital.models import parse_bound_devices, parse_user_profile
+
+    live_prof = parse_user_profile(
+        {
+            "username": "user@example.test",
+            "realName": {"firstName": "Alex", "lastName": "Rivera", "middleName": "J"},
+            "contacts": [
+                {"id": 1, "type": "PHONE", "primary": True, "value": "(555) 010-0100"},
+                {"id": 2, "type": "EMAIL", "primary": True, "value": "user@example.test"},
+            ],
+        },
+        header_user_guid="guid-from-spheader",
+    )
+    assert live_prof.user_guid == "guid-from-spheader"
+    assert live_prof.first_name == "Alex"
+    assert live_prof.last_name == "Rivera"
+    assert live_prof.phone == "(555) 010-0100"
+    assert live_prof.email == "user@example.test"
+
+    live_devs = parse_bound_devices(
+        {"devices": [{"deviceId": "d-9", "deviceName": "Laptop", "lastLogin": 1734566400000}]}
+    )
+    assert live_devs[0].last_used_at == datetime(2024, 12, 19, tzinfo=UTC)
     lc_quotes = parse_quotes_snapshot(
         {"histories": {"you": [{"date": "2026-12-19", "percentChange": "2.5"}]}}
     )

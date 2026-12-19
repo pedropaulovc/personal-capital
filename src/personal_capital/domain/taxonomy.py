@@ -148,7 +148,10 @@ class TagsService:
     def create_tag(self, name: str) -> MutationReceipt:
         """Create a custom transaction tag (`/transactiontag/addTag`)."""
         clean_name = require_non_empty_text(name, field_name="name")
-        env = self._rpc.call("/transactiontag/addTag", {"tag": clean_name, "name": clean_name})
+        env = self._rpc.call(
+            "/transactiontag/addTag",
+            {"tagName": clean_name, "tag": clean_name, "name": clean_name},
+        )
         return build_mutation_receipt(env)
 
     def update_tag(self, tag_id: int, *, name: str) -> MutationReceipt:
@@ -157,7 +160,12 @@ class TagsService:
         clean_name = require_non_empty_text(name, field_name="name")
         env = self._rpc.call(
             "/transactiontag/updateTag",
-            {"tagId": str(valid_id), "tag": clean_name, "name": clean_name},
+            {
+                "tagId": str(valid_id),
+                "tagName": clean_name,
+                "tag": clean_name,
+                "name": clean_name,
+            },
         )
         return build_mutation_receipt(env)
 
