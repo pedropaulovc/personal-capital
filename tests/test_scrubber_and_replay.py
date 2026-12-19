@@ -91,6 +91,17 @@ def test_scrubber_preserves_relational_account_ids_and_redacts_pii() -> None:
 
     balances_map = scrubbed_histories["spData"]["histories"][0]["balances"]
     assert str(mapped_id) in balances_map
+
+    # Tuples of IDs and nested secret dicts must also be scrubbed
+    tuple_scrubbed = scrubber.scrub_value(
+        {
+            "userAccountIds": (88442211,),
+            "items": ({"password": "my-secret-password", "email": "alice@corp.io"},),
+        }
+    )
+    assert tuple_scrubbed["userAccountIds"] == [100001]
+    assert tuple_scrubbed["items"][0]["password"] == "synthetic-redacted-token"
+    assert tuple_scrubbed["items"][0]["email"] == "user@example.test"
     assert f"{mapped_id}Annotation" in balances_map
 
 
@@ -186,8 +197,8 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
             method=HttpMethod.POST,
             url="https://pc-api.empower-retirement.com/api/invest/getHoldings",
             payload={
-                "userAccountIds": f"[{scrubbed_acct_id}]",
-                "code": "synthetic-redacted-token",
+                "userAccountIds": f"[ {scrubbed_acct_id} ]",
+                "code": 999111,
                 "csrf": "offline-csrf",
             },
             encoding=PayloadEncoding.FORM_URLENCODED,

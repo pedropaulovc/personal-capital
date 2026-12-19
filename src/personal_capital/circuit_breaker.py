@@ -98,18 +98,23 @@ def _is_cloudflare_challenge(response: HttpResponse) -> bool:
     return any(marker in body_lower for marker in _CF_HTML_MARKERS)
 
 
+def is_unexpected_html_response(response: HttpResponse) -> bool:
+    """Return True when an HTTP 200 RPC response contains HTML rather than JSON."""
+    if response.status_code != 200:
+        return False
+    if _is_json_content_type(response.header("content-type")):
+        return False
+    head_prefix = response.text[:2048].lstrip("\ufeff \t\r\n")
+    return head_prefix.startswith("<")
+
+
 def is_recordable_response(response: HttpResponse, *, url: str) -> bool:
     """Return True when a live HTTP response is safe to persist as a cassette fixture."""
     if response.status_code < 200 or response.status_code >= 300:
         return False
     if _is_cloudflare_challenge(response):
         return False
-    if "/api/" in url:
-        content_type = response.header("content-type")
-        head_prefix = response.text[:2048].lstrip("\ufeff \t\r\n")
-        if not _is_json_content_type(content_type) and head_prefix.startswith("<"):
-            return False
-    return True
+    return not ("/api/" in url.lower() and is_unexpected_html_response(response))
 
 
 def write_private_atomic(path: Path, content: str) -> None:
@@ -197,13 +202,7 @@ class CircuitBreaker:
         """Inspect an RPC HTTP response and trip the circuit on bot challenges, 403, or 429."""
         self._inspect_edge_signals(endpoint, response)
         ray_id = response.header("cf-ray")
-        content_type = response.header("content-type")
-        head_prefix = response.text[:2048].lstrip("\ufeff \t\r\n")
-        if (
-            response.status_code == 200
-            and not _is_json_content_type(content_type)
-            and head_prefix.startswith("<")
-        ):
+        if is_unexpected_html_response(response):
             self.trip(
                 reason=CircuitTripReason.UNEXPECTED_HTML_CHALLENGE,
                 endpoint=endpoint,

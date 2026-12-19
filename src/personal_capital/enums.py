@@ -227,6 +227,27 @@ class SpendingInterval(StrEnum):
     YEAR = "YEAR"
 
 
+class CookieIsolation(StrEnum):
+    """Controls whether a GET request isolates its cookie jar from unauthenticated Set-Cookie."""
+
+    SHARED_JAR = "shared_jar"
+    ISOLATED_IF_AUTHENTICATED = "isolated_if_authenticated"
+
+
+class ScrubScope(StrEnum):
+    """Identifies whether FixtureScrubber is scrubbing a request payload or a response value."""
+
+    RESPONSE = "response"
+    REQUEST = "request"
+
+
+class IdMappingMode(StrEnum):
+    """Controls whether FixtureScrubber remaps real IDs or preserves synthetic replay IDs."""
+
+    REMAP_IDS = "remap_ids"
+    PRESERVE_IDS = "preserve_ids"
+
+
 class OutputFormat(StrEnum):
     """CLI serialization format."""
 

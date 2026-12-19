@@ -139,8 +139,10 @@ class PlaywrightFetchTransport:
 
                 if matched_page is None:
                     matched_page = ctx.new_page()
+                    self._page = matched_page
                     self._page_ownership = ContextOwnership.OWNED
                     matched_page.goto(self._bootstrap_url, wait_until="domcontentloaded")
+                    return matched_page
 
                 self._page = matched_page
                 return matched_page
@@ -155,8 +157,8 @@ class PlaywrightFetchTransport:
                 self._context_ownership = ContextOwnership.OWNED
                 p_pages: list[Any] = list(p_ctx.pages)
                 p_page: Any = p_pages[0] if p_pages else p_ctx.new_page()
-                p_page.goto(self._bootstrap_url, wait_until="domcontentloaded")
                 self._page = p_page
+                p_page.goto(self._bootstrap_url, wait_until="domcontentloaded")
                 return p_page
 
             launched_browser: Any = pw.chromium.launch(headless=False)
@@ -166,8 +168,8 @@ class PlaywrightFetchTransport:
             self._context = fresh_ctx
             self._context_ownership = ContextOwnership.OWNED
             fresh_page: Any = fresh_ctx.new_page()
-            fresh_page.goto(self._bootstrap_url, wait_until="domcontentloaded")
             self._page = fresh_page
+            fresh_page.goto(self._bootstrap_url, wait_until="domcontentloaded")
             return fresh_page
         except BaseException:
             self.close()
@@ -283,12 +285,17 @@ class PlaywrightFetchTransport:
             ):
                 empower_domains.add(dom)
         if not empower_domains:
-            empower_domains = {".empower-retirement.com", ".personalcapital.com"}
+            return
         for dom in empower_domains:
             try:
                 ctx.clear_cookies(domain=dom)
             except TypeError:
+                non_empower = [
+                    c for c in raw_cookies if str(c.get("domain") or "") not in empower_domains
+                ]
                 ctx.clear_cookies()
+                if non_empower:
+                    ctx.add_cookies(non_empower)
                 break
 
     def close(self) -> None:

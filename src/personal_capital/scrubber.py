@@ -15,7 +15,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from personal_capital._typing import is_obj_list, is_str_dict
+from personal_capital._typing import is_obj_list, is_obj_tuple, is_str_dict
+from personal_capital.enums import IdMappingMode, ScrubScope
 from personal_capital.telemetry import NORMALIZED_SENSITIVE_KEYS, normalize_field_key, redact_text
 
 if TYPE_CHECKING:
@@ -67,7 +68,8 @@ class FixtureScrubber:
         *,
         field_name: str = "",
         parent_field: str = "",
-        _in_request: bool = False,
+        scope: ScrubScope = ScrubScope.RESPONSE,
+        id_mode: IdMappingMode = IdMappingMode.REMAP_IDS,
     ) -> Any:
         """Recursively scrub a decoded JSON value or header map."""
         norm_field = normalize_field_key(field_name)
@@ -80,7 +82,7 @@ class FixtureScrubber:
 
         if (
             norm_field == "code"
-            and _in_request
+            and scope == ScrubScope.REQUEST
             and parent_field != "errors"
             and isinstance(value, (int, str))
         ):
@@ -90,6 +92,8 @@ class FixtureScrubber:
             return _TEXT_PII_FIELDS[norm_field]
 
         if norm_field in _ID_FIELDS_ACCOUNT and isinstance(value, (int, str)):
+            if id_mode == IdMappingMode.PRESERVE_IDS:
+                return value
             mapped = self._map_int_id(
                 str(value).strip(),
                 self._account_id_map,
@@ -99,9 +103,11 @@ class FixtureScrubber:
             return str(mapped) if isinstance(value, str) else mapped
 
         if norm_field == "useraccountids":
-            return self._scrub_account_ids_field(value, _in_request=_in_request)
+            return self._scrub_account_ids_field(value, scope=scope, id_mode=id_mode)
 
         if norm_field in _ID_FIELDS_TRANSACTION and isinstance(value, (int, str)):
+            if id_mode == IdMappingMode.PRESERVE_IDS:
+                return value
             mapped = self._map_int_id(
                 str(value).strip(),
                 self._txn_id_map,
@@ -111,18 +117,26 @@ class FixtureScrubber:
             return str(mapped) if isinstance(value, str) else mapped
 
         if norm_field in _ID_FIELDS_PERSON and isinstance(value, (int, str)):
+            if id_mode == IdMappingMode.PRESERVE_IDS:
+                return value
             return self._map_person_id(str(value).strip())
 
         if is_str_dict(value):
-            return self._scrub_dict(value, parent_field=norm_field, _in_request=_in_request)
+            return self._scrub_dict(
+                value,
+                parent_field=norm_field,
+                scope=scope,
+                id_mode=id_mode,
+            )
 
-        if is_obj_list(value):
+        if is_obj_list(value) or is_obj_tuple(value):
             return [
                 self.scrub_value(
                     item,
                     field_name=field_name,
                     parent_field=norm_field,
-                    _in_request=_in_request,
+                    scope=scope,
+                    id_mode=id_mode,
                 )
                 for item in value
             ]
@@ -132,13 +146,26 @@ class FixtureScrubber:
 
         return value
 
-    def _scrub_account_ids_field(self, value: Any, *, _in_request: bool) -> Any:
-        if is_obj_list(value):
+    def _scrub_account_ids_field(
+        self,
+        value: Any,
+        *,
+        scope: ScrubScope,
+        id_mode: IdMappingMode,
+    ) -> Any:
+        if is_obj_list(value) or is_obj_tuple(value):
             return [
-                self.scrub_value(item, field_name="userAccountId", _in_request=_in_request)
+                self.scrub_value(
+                    item,
+                    field_name="userAccountId",
+                    scope=scope,
+                    id_mode=id_mode,
+                )
                 for item in value
             ]
         if isinstance(value, int):
+            if id_mode == IdMappingMode.PRESERVE_IDS:
+                return value
             return self._map_int_id(
                 str(value),
                 self._account_id_map,
@@ -158,13 +185,20 @@ class FixtureScrubber:
                 return redact_text(value)
             if is_obj_list(parsed):
                 scrubbed_items = [
-                    self.scrub_value(item, field_name="userAccountId", _in_request=_in_request)
+                    self.scrub_value(
+                        item,
+                        field_name="userAccountId",
+                        scope=scope,
+                        id_mode=id_mode,
+                    )
                     for item in parsed
                 ]
                 return json.dumps(scrubbed_items, separators=(",", ":"))
         if "," in stripped:
             parts = [part.strip() for part in stripped.split(",") if part.strip()]
             if parts and all(part.isdigit() for part in parts):
+                if id_mode == IdMappingMode.PRESERVE_IDS:
+                    return ",".join(parts)
                 mapped_parts = [
                     str(
                         self._map_int_id(
@@ -178,6 +212,8 @@ class FixtureScrubber:
                 ]
                 return ",".join(mapped_parts)
         if stripped.isdigit():
+            if id_mode == IdMappingMode.PRESERVE_IDS:
+                return stripped
             return str(
                 self._map_int_id(
                     stripped,
@@ -193,25 +229,28 @@ class FixtureScrubber:
         mapping: dict[str, Any],
         *,
         parent_field: str,
-        _in_request: bool,
+        scope: ScrubScope,
+        id_mode: IdMappingMode,
     ) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for raw_key, raw_val in mapping.items():
             key_str = str(raw_key)
-            if parent_field == "balances":
+            if parent_field == "balances" and id_mode == IdMappingMode.REMAP_IDS:
                 mapped_key = self._scrub_balance_map_key(key_str)
                 result[mapped_key] = self.scrub_value(
                     raw_val,
                     field_name=mapped_key,
                     parent_field=parent_field,
-                    _in_request=_in_request,
+                    scope=scope,
+                    id_mode=id_mode,
                 )
                 continue
             result[key_str] = self.scrub_value(
                 raw_val,
                 field_name=key_str,
                 parent_field=parent_field,
-                _in_request=_in_request,
+                scope=scope,
+                id_mode=id_mode,
             )
         return result
 
@@ -273,17 +312,26 @@ class FixtureScrubber:
         return assigned
 
 
+_STATELESS_KEY_SCRUBBER = FixtureScrubber()
+
+
 def compute_cassette_key(
     *,
     method: str,
     url: str,
     payload: dict[str, Any] | None = None,
 ) -> str:
-    """Compute a bounded deterministic lookup key ignoring volatile auth fields."""
+    """Compute a bounded deterministic lookup key ignoring volatile auth/credential fields."""
     clean_url = redact_text(url)
     stable_payload: dict[str, Any] = {}
     if payload is not None:
-        for k, v in sorted(payload.items()):
+        normalized = _STATELESS_KEY_SCRUBBER.scrub_value(
+            payload,
+            scope=ScrubScope.REQUEST,
+            id_mode=IdMappingMode.PRESERVE_IDS,
+        )
+        source_map = normalized if is_str_dict(normalized) else payload
+        for k, v in sorted(source_map.items()):
             if normalize_field_key(k) in ("csrf", "lastserverchangeid", "apiclient"):
                 continue
             stable_payload[k] = v
@@ -332,7 +380,11 @@ class CassetteStore:
 
     def scrub_request_payload(self, payload: dict[str, Any] | None) -> dict[str, Any]:
         """Scrub a request payload using the store's in-memory relational ID mapper."""
-        scrubbed = self._scrubber.scrub_value(payload or {}, _in_request=True)
+        scrubbed = self._scrubber.scrub_value(
+            payload or {},
+            scope=ScrubScope.REQUEST,
+            id_mode=IdMappingMode.REMAP_IDS,
+        )
         return dict(scrubbed) if is_str_dict(scrubbed) else {}
 
     def record_key(

@@ -7,7 +7,16 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
-from personal_capital.enums import CookieSecurity, HttpMethod, PayloadEncoding
+from personal_capital.enums import (
+    CassetteMode,
+    CookieIsolation,
+    CookieSecurity,
+    HttpMethod,
+    PacingProfile,
+    PacingSafetyGate,
+    PayloadEncoding,
+)
+from personal_capital.pacing import PacingController
 from personal_capital.rpc import RpcClient
 from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
 from personal_capital.transport.playwright_transport import PlaywrightFetchTransport
@@ -63,9 +72,21 @@ def test_curl_cffi_transport_headers_cookies_and_isolated_get() -> None:
             )
         )
 
-        # Isolated GET must NOT overwrite the active authenticated JSESSIONID or lose expires_epoch
-        landing = transport.fetch_isolated_get(f"http://127.0.0.1:{port}/page/login/goHome")
+        # Isolated GET (including via ReplayTransport -> CurlCffiTransport) must preserve JSESSIONID
+        wrapped = ReplayTransport(mode=CassetteMode.PASSTHROUGH, inner=transport)
+        wrapped_rpc = RpcClient(
+            wrapped,
+            base_url=f"http://127.0.0.1:{port}",
+            pacing=PacingController(
+                PacingProfile.OFF,
+                safety_gate=PacingSafetyGate.ALLOW_UNPACED_LIVE_OVERRIDE,
+            ),
+        )
+        landing = wrapped_rpc.fetch_landing_page("/page/login/goHome")
         assert "window.csrf" in landing.text
+        assert wrapped.recorded_requests[-1].cookie_isolation == (
+            CookieIsolation.ISOLATED_IF_AUTHENTICATED
+        )
         exported = transport.export_cookies()
         assert len(exported) == 1
         assert exported[0].value == "authenticated-session-xyz"

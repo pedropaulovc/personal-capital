@@ -71,11 +71,10 @@ class ReplayTransport:
         before_live_send: Callable[[], None] | None = None,
     ) -> HttpResponse:
         """Send request, running `before_live_send` only on live network misses."""
-        self._recorded_requests.append(request)
-
         if self._stub_handler is not None:
             stubbed = self._stub_handler(request)
             if stubbed is not None:
+                self._recorded_requests.append(request)
                 return stubbed
 
         if self._mode == CassetteMode.REPLAY_ONLY:
@@ -95,6 +94,7 @@ class ReplayTransport:
             if self._store is not None:
                 cached = self._store.load(key)
                 if cached is not None:
+                    self._recorded_requests.append(request)
                     return HttpResponse(
                         status_code=cached.status_code,
                         headers=dict(cached.response_headers),
@@ -111,30 +111,54 @@ class ReplayTransport:
         if self._mode == CassetteMode.PASSTHROUGH:
             if before_live_send is not None:
                 before_live_send()
+            self._recorded_requests.append(request)
             return self._inner.send(request)
 
         assert self._store is not None
-        record_key = self._store.record_key(
-            method=request.method.value,
-            url=request.url,
-            payload=request.payload,
-        )
         if self._mode == CassetteMode.RECORD_ONCE:
+            record_key = self._store.record_key(
+                method=request.method.value,
+                url=request.url,
+                payload=request.payload,
+            )
             cached = self._store.load(record_key)
             if cached is not None:
+                self._recorded_requests.append(request)
                 return HttpResponse(
                     status_code=cached.status_code,
                     headers=dict(cached.response_headers),
                     text=cached.response_body,
                     url=cached.url,
                 )
+            if before_live_send is not None:
+                before_live_send()
+            self._recorded_requests.append(request)
+            live_resp = self._inner.send(request)
+            if is_recordable_response(live_resp, url=request.url):
+                self._store.save(
+                    key=record_key,
+                    method=request.method.value,
+                    url=request.url,
+                    request_payload=request.payload,
+                    status_code=live_resp.status_code,
+                    response_headers=live_resp.headers,
+                    response_body=live_resp.text,
+                )
+            return live_resp
 
+        # CassetteMode.RECORD_OVERWRITE
         if before_live_send is not None:
             before_live_send()
+        self._recorded_requests.append(request)
         live_resp = self._inner.send(request)
         if is_recordable_response(live_resp, url=request.url):
+            overwrite_key = self._store.record_key(
+                method=request.method.value,
+                url=request.url,
+                payload=request.payload,
+            )
             self._store.save(
-                key=record_key,
+                key=overwrite_key,
                 method=request.method.value,
                 url=request.url,
                 request_payload=request.payload,

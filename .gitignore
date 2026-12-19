@@ -32,7 +32,10 @@ traces/
 !.env.example
 .personal-capital/
 *.secret.json
-*session*.json
+session.json
+*.session.json
+*_session.json
+*-session.json
 *cookies*.json
 *cookies*.pkl
 *circuit*.json

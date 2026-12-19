@@ -8,6 +8,7 @@ from typing import Any, cast
 from curl_cffi import requests as curl_requests
 
 from personal_capital.enums import (
+    CookieIsolation,
     CookieSecurity,
     HttpMethod,
     PayloadEncoding,
@@ -106,6 +107,14 @@ class CurlCffiTransport:
         }
 
     def send(self, request: HttpRequest) -> HttpResponse:
+        if (
+            request.method == HttpMethod.GET
+            and request.cookie_isolation == CookieIsolation.ISOLATED_IF_AUTHENTICATED
+        ):
+            return self.fetch_isolated_get(
+                request.url,
+                timeout_seconds=request.timeout_seconds,
+            )
         merged_headers = dict(request.headers)
         if request.method == HttpMethod.POST:
             merged_headers.setdefault("Origin", self._frontend_origin)

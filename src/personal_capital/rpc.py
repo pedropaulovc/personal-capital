@@ -6,12 +6,14 @@ import json
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from opentelemetry.trace import Status, StatusCode
 
 from personal_capital._typing import empty_any_dict, is_obj_list, is_str_dict
 from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.enums import (
+    CookieIsolation,
     EndpointSafety,
     EnvelopeCheckMode,
     ExecutionStatus,
@@ -24,6 +26,7 @@ from personal_capital.enums import (
 )
 from personal_capital.exceptions import (
     AccountMigratedError,
+    CircuitOpenError,
     EmpowerRpcError,
     MutationBlockedError,
     SessionExpiredError,
@@ -45,6 +48,7 @@ from personal_capital.transport.protocol import HttpRequest, HttpResponse, HttpT
 from personal_capital.transport.replay_transport import ReplayTransport
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 _SESSION_ERROR_CODES: frozenset[str] = frozenset({"201", "202", "203"})
@@ -167,6 +171,7 @@ class RpcClient:
     ) -> None:
         self._transport = transport
         self._base_url = base_url.rstrip("/")
+        self._sync_transport_origin()
         self._mutation_policy = mutation_policy
         self._unknown_route_policy = unknown_route_policy
         self._telemetry = telemetry if telemetry is not None else build_telemetry()
@@ -203,18 +208,21 @@ class RpcClient:
     def set_base_url(self, base_url: str) -> None:
         """Update the RPC origin and synchronize CurlCffiTransport Origin/Referer headers."""
         self._base_url = base_url.rstrip("/")
+        self._sync_transport_origin()
+
+    def _sync_transport_origin(self) -> None:
         underlying = (
             self._transport.inner
             if isinstance(self._transport, ReplayTransport)
             else self._transport
         )
-        if isinstance(underlying, CurlCffiTransport):
-            frontend = (
-                "https://home.personalcapital.com"
-                if self._base_url == "https://home.personalcapital.com"
-                else DEFAULT_FRONTEND_ORIGIN
-            )
-            underlying.set_frontend_origin(frontend)
+        if not isinstance(underlying, CurlCffiTransport):
+            return
+        host = (urlparse(self._base_url).hostname or "").lower()
+        if host == "home.personalcapital.com":
+            underlying.set_frontend_origin("https://home.personalcapital.com")
+        elif host in ("pc-api.empower-retirement.com", "ira.empower-retirement.com"):
+            underlying.set_frontend_origin(DEFAULT_FRONTEND_ORIGIN)
 
     @property
     def csrf(self) -> str:
@@ -378,56 +386,20 @@ class RpcClient:
             method=HttpMethod.GET,
             url=url,
             encoding=PayloadEncoding.EMPTY,
+            cookie_isolation=CookieIsolation.ISOLATED_IF_AUTHENTICATED,
             timeout_seconds=self._timeout_seconds,
         )
-
-        def _live_gate() -> None:
-            self._circuit.before_request(clean_path)
-            self._pacing.wait_turn(clean_path)
-            self._circuit.before_request(clean_path)
-
         with self._telemetry.tracer.start_as_current_span(
             "pc.rpc.fetch_landing_page",
             attributes=span_attrs,
         ) as span:
-            started = time.perf_counter()
-            try:
-                if isinstance(self._transport, ReplayTransport):
-                    response = self._transport.send_with_live_gate(
-                        request,
-                        before_live_send=_live_gate,
-                    )
-                elif isinstance(self._transport, CurlCffiTransport):
-                    _live_gate()
-                    response = self._transport.fetch_isolated_get(
-                        url,
-                        timeout_seconds=self._timeout_seconds,
-                    )
-                else:
-                    _live_gate()
-                    response = self._transport.send(request)
-            except Exception as exc:
-                span.set_status(Status(StatusCode.ERROR, str(exc)))
-                self._telemetry.rpc_requests.add(
-                    1,
-                    attributes={**span_attrs, "pc.outcome": "network_error"},
-                )
-                raise
-
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            self._telemetry.rpc_duration_ms.record(elapsed_ms, attributes=span_attrs)
-            span.set_attribute("http.status_code", response.status_code)
-
-            try:
-                self._circuit.inspect_html_response(clean_path, response)
-            except Exception as exc:
-                span.set_status(Status(StatusCode.ERROR, str(exc)))
-                self._telemetry.rpc_requests.add(
-                    1,
-                    attributes={**span_attrs, "pc.outcome": "circuit_tripped"},
-                )
-                raise
-
+            response = self._dispatch_request(
+                endpoint_label=clean_path,
+                request=request,
+                response_inspector=self._circuit.inspect_html_response,
+                span=span,
+                span_attrs=span_attrs,
+            )
             self._telemetry.rpc_requests.add(1, attributes={**span_attrs, "pc.outcome": "ok"})
             return response
 
@@ -458,13 +430,32 @@ class RpcClient:
             encoding=encoding,
             timeout_seconds=self._timeout_seconds,
         )
+        return self._dispatch_request(
+            endpoint_label=route.path,
+            request=request,
+            response_inspector=self._circuit.inspect_rpc_response,
+            span=span,
+            span_attrs=span_attrs,
+        )
+
+    def _dispatch_request(
+        self,
+        *,
+        endpoint_label: str,
+        request: HttpRequest,
+        response_inspector: Callable[[str, HttpResponse], None],
+        span: Any,
+        span_attrs: dict[str, str],
+    ) -> HttpResponse:
+        gate_timestamps: dict[str, float] = {}
 
         def _live_gate() -> None:
-            self._circuit.before_request(route.path)
-            self._pacing.wait_turn(route.path)
-            self._circuit.before_request(route.path)
+            self._circuit.before_request(endpoint_label)
+            self._pacing.wait_turn(endpoint_label)
+            self._circuit.before_request(endpoint_label)
+            gate_timestamps["post_gate"] = time.perf_counter()
 
-        started = time.perf_counter()
+        pre_send = time.perf_counter()
         try:
             if isinstance(self._transport, ReplayTransport):
                 response = self._transport.send_with_live_gate(
@@ -474,6 +465,13 @@ class RpcClient:
             else:
                 _live_gate()
                 response = self._transport.send(request)
+        except CircuitOpenError as exc:
+            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            self._telemetry.rpc_requests.add(
+                1,
+                attributes={**span_attrs, "pc.outcome": "circuit_open"},
+            )
+            raise
         except Exception as exc:
             span.set_status(Status(StatusCode.ERROR, str(exc)))
             self._telemetry.rpc_requests.add(
@@ -482,12 +480,13 @@ class RpcClient:
             )
             raise
 
+        started = gate_timestamps.get("post_gate", pre_send)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self._telemetry.rpc_duration_ms.record(elapsed_ms, attributes=span_attrs)
         span.set_attribute("http.status_code", response.status_code)
 
         try:
-            self._circuit.inspect_rpc_response(route.path, response)
+            response_inspector(endpoint_label, response)
         except Exception as exc:
             span.set_status(Status(StatusCode.ERROR, str(exc)))
             self._telemetry.rpc_requests.add(

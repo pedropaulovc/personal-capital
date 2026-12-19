@@ -14,7 +14,13 @@ from personal_capital._typing import (
     is_obj_tuple,
     is_str_dict,
 )
-from personal_capital.enums import CookieSecurity, HttpMethod, PayloadEncoding, TransportKind
+from personal_capital.enums import (
+    CookieIsolation,
+    CookieSecurity,
+    HttpMethod,
+    PayloadEncoding,
+    TransportKind,
+)
 
 
 def serialize_form_value(value: Any) -> str:
@@ -53,6 +59,7 @@ class HttpRequest:
     headers: dict[str, str] = field(default_factory=empty_str_dict)
     payload: dict[str, Any] = field(default_factory=empty_any_dict)
     encoding: PayloadEncoding = PayloadEncoding.FORM_URLENCODED
+    cookie_isolation: CookieIsolation = CookieIsolation.SHARED_JAR
     timeout_seconds: float = 30.0
 
 
