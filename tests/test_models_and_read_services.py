@@ -1137,6 +1137,32 @@ def test_empower_client_factories_and_validation(
         injected_client.auth.keepalive()
     assert not default_sess_probe.exists()
 
+    for isolated_mode in (CassetteMode.REPLAY_ONLY, CassetteMode.RECORD_ONCE):
+        with EmpowerClient.from_cached_session(
+            session_path=seeded_sess,
+            circuit_state_path=None,
+            cassette_mode=isolated_mode,
+            cassette_dir=tmp_path / f"cassettes-{isolated_mode.value}",
+        ) as isolated_client:
+            assert isolated_client.auth.session_store.persistence == SessionPersistence.MEMORY
+            assert isolated_client.rpc.csrf == "cached-csrf-1"
+            restored_mem = isolated_client.restore_session()
+            assert restored_mem is not None and restored_mem.csrf == "cached-csrf-1"
+            isolated_client.rpc.set_csrf("synthetic-redacted-token")
+            isolated_client.auth.persist_current_session()
+            updated_mem = isolated_client.auth.session_store.load()
+            assert updated_mem is not None and updated_mem.csrf == "synthetic-redacted-token"
+        disk_after = SessionStore(seeded_sess).load()
+        assert disk_after is not None and disk_after.csrf == "cached-csrf-1"
+    assert not default_sess_probe.exists()
+
+    with EmpowerClient(
+        cassette_mode=CassetteMode.RECORD_ONCE,
+        cassette_dir=tmp_path / "cassettes-direct-rec",
+        circuit_state_path=None,
+    ) as direct_rec_client:
+        assert direct_rec_client.auth.session_store.persistence == SessionPersistence.MEMORY
+
     # List-shaped tags spData and lowercase "you" in dict-shaped quotes histories
     assert parse_tags([{"tagId": 99, "name": "list-tag"}])[0].tag_id == 99
     lc_quotes = parse_quotes_snapshot(

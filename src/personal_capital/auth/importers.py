@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import json
 import math
@@ -10,12 +12,20 @@ import platform
 import re
 import shlex
 import time
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from personal_capital._typing import is_obj_list, is_str_dict
-from personal_capital.enums import CookieSecurity
-from personal_capital.exceptions import EmpowerAuthError
+from personal_capital.enums import (
+    CookieSecurity,
+    EndpointSafety,
+    HeaderStatus,
+    UnknownRoutePolicy,
+)
+from personal_capital.exceptions import EmpowerAuthError, EmpowerConfigurationError
+from personal_capital.routes import lookup_route, normalize_rpc_path
+from personal_capital.rpc import parse_sp_header
 from personal_capital.session import (
     CLOUDFLARE_COOKIE_PREFIXES,
     DEFAULT_BROWSER_PROFILE_DIR,
@@ -35,7 +45,7 @@ if TYPE_CHECKING:
 _CSRF_JS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"""window\.csrf\s*=\s*['"]([A-Za-z0-9-]+)['"]"""),
     re.compile(r"""globals\.csrf\s*=\s*['"]([A-Za-z0-9-]+)['"]"""),
-    re.compile(r"""\bcsrf\s*[:=]\s*['"]([a-f0-9-]{20,})['"]"""),
+    re.compile(r"""(?:["']csrf["']|\bcsrf)\s*[:=]\s*['"]([A-Za-z0-9-]{20,})['"]"""),
 )
 
 _PERSONAL_CAPITAL_BASE_URL = "https://home.personalcapital.com"
@@ -47,6 +57,7 @@ _CURL_DATA_FLAGS: tuple[str, ...] = (
     "--data-binary",
     "--data-ascii",
     "--data-urlencode",
+    "--json",
 )
 _CURL_COOKIE_FLAGS: tuple[str, ...] = ("-b", "--cookie")
 _CURL_HEADER_FLAGS: tuple[str, ...] = ("-H", "--header")
@@ -284,20 +295,84 @@ def _normalize_posix_curl(text: str) -> str:
     return "".join(out)
 
 
+_WIN_CARET_TRIGGER_RE = re.compile(r'"|[ \t]*\r?\n')
+
+
+class _CurlDialect(StrEnum):
+    POSIX = "posix"
+    WINDOWS_CMD = "windows_cmd"
+
+
+class _HarEntryDisposition(StrEnum):
+    ACCEPT = "accept"
+    SKIP = "skip"
+
+
+def _detect_curl_dialect(cleaned: str) -> _CurlDialect:
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    idx = 0
+    length = len(cleaned)
+    while idx < length:
+        ch = cleaned[idx]
+        if in_ansi_single:
+            if ch == "\\" and idx + 1 < length:
+                idx += 2
+                continue
+            if ch == "'":
+                in_ansi_single = False
+            idx += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            idx += 1
+            continue
+        if in_double:
+            if ch == "\\" and idx + 1 < length:
+                idx += 2
+                continue
+            if ch == '"':
+                in_double = False
+            idx += 1
+            continue
+        if ch == "\\" and idx + 1 < length:
+            idx += 2
+            continue
+        if ch == "$" and idx + 1 < length and cleaned[idx + 1] == "'":
+            in_ansi_single = True
+            idx += 2
+            continue
+        if ch == "'":
+            in_single = True
+            idx += 1
+            continue
+        if ch == '"':
+            in_double = True
+            idx += 1
+            continue
+        if ch == "^" and _WIN_CARET_TRIGGER_RE.match(cleaned, idx + 1) is not None:
+            return _CurlDialect.WINDOWS_CMD
+        idx += 1
+    return _CurlDialect.POSIX
+
+
+def _preprocess_curl_text(cleaned: str) -> str:
+    if _detect_curl_dialect(cleaned) == _CurlDialect.WINDOWS_CMD:
+        collapsed = re.sub(r"\^[ \t]*\r?\n", " ", cleaned)
+        return re.sub(r"\^(.)", r"\1", collapsed)
+    return _normalize_posix_curl(cleaned)
+
+
 def _tokenize_curl(text: str) -> list[str]:
     cleaned = text
     for marker in _BRACKETED_PASTE_MARKERS:
         cleaned = cleaned.replace(marker, "")
-    cleaned = cleaned.strip()
-
-    if re.search(r"\^[ \t]*\r?\n", cleaned) or re.search(r"(?:^|\s)\^[\"\']", cleaned):
-        cleaned = re.sub(r"\^[ \t]*\r?\n", " ", cleaned)
-        cleaned = re.sub(r"\^(.)", r"\1", cleaned)
-    else:
-        cleaned = _normalize_posix_curl(cleaned)
-
+    cleaned = cleaned.strip().lstrip("\ufeff").strip()
+    normalized = _preprocess_curl_text(cleaned)
     try:
-        return shlex.split(cleaned, posix=True)
+        return shlex.split(normalized, posix=True)
     except ValueError as exc:
         raise EmpowerAuthError(f"Failed to parse cURL command: {exc}") from exc
 
@@ -408,7 +483,7 @@ def import_session_from_curl(curl_text: str) -> SessionState:
 
         tok = tokens[idx]
         if not tok.startswith("-") and (
-            tok.lower().startswith(("http://", "https://")) or "/" in tok or "." in tok
+            tok.lower().startswith(("http://", "https://")) or "/api/" in tok.lower()
         ):
             urls.append(tok)
         idx += 1
@@ -447,7 +522,7 @@ def import_session_from_playwright_storage(
 ) -> SessionState:
     """Build a SessionState from Playwright storageState JSON (`playwright-cli state-save`)."""
     try:
-        raw: object = json.loads(storage_state_path.read_text(encoding="utf-8"))
+        raw: object = json.loads(storage_state_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise EmpowerAuthError(
             f"Failed to read Playwright storage state file {storage_state_path}: {exc}"
@@ -507,10 +582,64 @@ def _filter_playwright_cookies(raw_cookies: list[Any]) -> tuple[CookieRecord, ..
     return tuple(records)
 
 
+def _decode_har_response_text(content_obj: dict[str, Any]) -> str:
+    raw_text = content_obj.get("text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return ""
+    if str(content_obj.get("encoding") or "").strip().lower() != "base64":
+        return raw_text.lstrip("\ufeff").strip()
+    try:
+        return base64.b64decode(raw_text).decode("utf-8-sig", errors="replace").strip()
+    except (ValueError, binascii.Error):
+        return ""
+
+
+def _evaluate_har_entry(entry: dict[str, Any], api_path: str) -> _HarEntryDisposition:
+    try:
+        norm_path = normalize_rpc_path(api_path)
+    except EmpowerConfigurationError:
+        return _HarEntryDisposition.SKIP
+    lower_norm = norm_path.lower()
+    if lower_norm == "/login/logout" or lower_norm.startswith(("/auth/", "/credential/")):
+        return _HarEntryDisposition.SKIP
+    spec = lookup_route(norm_path, unknown_policy=UnknownRoutePolicy.BLOCK_UNCATALOGED)
+    if spec is not None and spec.safety == EndpointSafety.AUTH_FLOW:
+        return _HarEntryDisposition.SKIP
+
+    resp = entry.get("response")
+    if not is_str_dict(resp):
+        return _HarEntryDisposition.ACCEPT
+    status_val = parse_finite_int(resp.get("status"))
+    if status_val is not None and not (200 <= status_val < 300):
+        return _HarEntryDisposition.SKIP
+
+    content_obj = resp.get("content")
+    if not is_str_dict(content_obj):
+        return _HarEntryDisposition.ACCEPT
+    body_txt = _decode_har_response_text(content_obj)
+    if not body_txt.startswith("{"):
+        return _HarEntryDisposition.ACCEPT
+    try:
+        body_json: object = json.loads(body_txt)
+    except json.JSONDecodeError:
+        return _HarEntryDisposition.ACCEPT
+    if not is_str_dict(body_json):
+        return _HarEntryDisposition.ACCEPT
+    sp_hdr = body_json.get("spHeader")
+    if not is_str_dict(sp_hdr):
+        return _HarEntryDisposition.ACCEPT
+    parsed_hdr = parse_sp_header(sp_hdr)
+    if parsed_hdr.status != HeaderStatus.SUCCESS:
+        return _HarEntryDisposition.SKIP
+    if parsed_hdr.auth_level != "SESSION_AUTHENTICATED":
+        return _HarEntryDisposition.SKIP
+    return _HarEntryDisposition.ACCEPT
+
+
 def import_session_from_har(har_path: Path) -> SessionState:
     """Extract the most recent authenticated Empower `/api/` session from a browser HAR file."""
     try:
-        decoded: object = json.loads(har_path.read_text(encoding="utf-8"))
+        decoded: object = json.loads(har_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise EmpowerAuthError(f"Failed to read HAR file {har_path}: {exc}") from exc
     if not is_str_dict(decoded):
@@ -536,6 +665,8 @@ def import_session_from_har(har_path: Path) -> SessionState:
             or not is_trusted_empower_domain(parsed.hostname or "")
             or not parsed.path.startswith("/api/")
         ):
+            continue
+        if _evaluate_har_entry(entry, parsed.path) != _HarEntryDisposition.ACCEPT:
             continue
         state = _extract_state_from_har_request(req, url)
         if state is not None:
@@ -687,7 +818,9 @@ def bootstrap_session_via_headed_playwright(
                     continue
                 with contextlib.suppress(Exception):
                     evaluated: Any = cand_page.evaluate(
-                        "() => (typeof window.csrf === 'string' && window.csrf) || ''"
+                        "() => (typeof window.csrf === 'string' && window.csrf) || "
+                        "(window.globals && typeof window.globals.csrf === 'string' "
+                        "&& window.globals.csrf) || ''"
                     )
                     csrf = str(evaluated or "").strip()
                     if not csrf:

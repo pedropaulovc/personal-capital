@@ -293,7 +293,9 @@ class PlaywrightFetchTransport:
             return
         page: Any = self._ensure_page()
         ctx: Any = page.context
-        target_domains = {record.domain for record in cookies if record.domain}
+        target_domains = _extract_empower_cookie_domains(ctx) | {
+            record.domain for record in cookies if record.domain
+        }
         for dom in target_domains:
             ctx.clear_cookies(domain=dom)
 

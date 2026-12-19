@@ -85,24 +85,90 @@ def sanitize_session_cookies(
         clean_dom = c.domain.strip().lower() or default_domain
         if not is_trusted_empower_domain(clean_dom):
             continue
+        norm_exp = c.expires_epoch if c.expires_epoch is not None and c.expires_epoch > 0 else None
         sanitized.append(
             CookieRecord(
                 name=clean_name,
                 value=c.value,
                 domain=clean_dom,
                 path=c.path or "/",
-                expires_epoch=c.expires_epoch,
+                expires_epoch=norm_exp,
                 security=c.security,
             )
         )
     return tuple(sanitized)
 
 
-def resolve_default_session_path() -> Path:
-    """Resolve session path from PC_SESSION_PATH env var or ~/.personal-capital/session.json."""
+def _strip_unquoted_dotenv_comment(stripped: str) -> str:
+    match = re.search(r"\s+#", stripped)
+    if match is not None:
+        return stripped[: match.start()].strip()
+    return stripped
+
+
+def _parse_dotenv_value(raw_val: str) -> str:
+    stripped = raw_val.strip()
+    if not stripped or stripped.startswith("#"):
+        return ""
+    if stripped[0] in ("'", '"'):
+        quote = stripped[0]
+        idx = 1
+        chars: list[str] = []
+        while idx < len(stripped):
+            ch = stripped[idx]
+            if quote == '"' and ch == "\\" and idx + 1 < len(stripped):
+                nxt = stripped[idx + 1]
+                if nxt in ('"', "\\"):
+                    chars.append(nxt)
+                    idx += 2
+                    continue
+                chars.append(ch)
+                idx += 1
+                continue
+            if ch == quote:
+                trailing = stripped[idx + 1 :].strip()
+                if not trailing or trailing.startswith("#"):
+                    return "".join(chars)
+                break
+            chars.append(ch)
+            idx += 1
+    return _strip_unquoted_dotenv_comment(stripped)
+
+
+def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE lines from a local .env file without mutating os.environ."""
+    try:
+        if not dotenv_path.is_file():
+            return {}
+        raw_lines = dotenv_path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    entries: dict[str, str] = {}
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"^export\s+", "", line).strip()
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        clean_key = key.strip()
+        if clean_key:
+            entries[clean_key] = _parse_dotenv_value(val)
+    return entries
+
+
+def resolve_default_session_path(dotenv_path: Path | None = None) -> Path:
+    """Resolve session path from PC_SESSION_PATH env, .env, or ~/.personal-capital/session.json."""
     override = os.environ.get("PC_SESSION_PATH", "").strip()
     if override:
         return Path(override).expanduser()
+    candidate_dotenv = dotenv_path if dotenv_path is not None else Path(".env")
+    dotenv_override = (
+        parse_dotenv_file(candidate_dotenv.expanduser()).get("PC_SESSION_PATH", "").strip()
+    )
+    if dotenv_override:
+        return Path(dotenv_override).expanduser()
     return DEFAULT_SESSION_PATH
 
 
@@ -161,7 +227,11 @@ class SessionStore:
                 "Cannot combine SessionPersistence.MEMORY with an explicit disk path."
             )
         self._persistence = persistence
-        self._path = (path if path is not None else resolve_default_session_path()).expanduser()
+        self._path = (
+            DEFAULT_SESSION_PATH
+            if persistence == SessionPersistence.MEMORY
+            else (path if path is not None else resolve_default_session_path()).expanduser()
+        )
         self._memory_state: SessionState | None = None
 
     @property
@@ -184,7 +254,7 @@ class SessionStore:
                     f"Refusing to load world/group-readable session file {self._path}. "
                     f"Run `chmod 600 {self._path}`."
                 )
-            decoded: object = json.loads(self._path.read_text(encoding="utf-8"))
+            decoded: object = json.loads(self._path.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
@@ -205,7 +275,8 @@ class SessionStore:
             name = _opt_str(entry.get("name")).strip()
             if not name:
                 continue
-            expires_val = parse_finite_int(entry.get("expires_epoch"))
+            parsed_exp = parse_finite_int(entry.get("expires_epoch"))
+            expires_val = parsed_exp if parsed_exp is not None and parsed_exp > 0 else None
             sec_raw = _opt_str(entry.get("security"), default=CookieSecurity.SECURE_ONLY.value)
             security = (
                 CookieSecurity(sec_raw)
@@ -356,17 +427,11 @@ class SessionStore:
         username_hint: str = "",
     ) -> SessionState:
         """Capture active transport cookies + RPC CSRF/change-id and save to store."""
-        existing = self.load_or_none_on_invalid() if not device_fingerprint else None
-        fp = (
-            device_fingerprint
-            or (existing.device_fingerprint if existing is not None else "")
-            or generate_device_fingerprint()
-        )
         state = SessionState(
             csrf=csrf,
             cookies=transport.export_cookies(),
             last_server_change_id=last_server_change_id,
-            device_fingerprint=fp,
+            device_fingerprint=device_fingerprint,
             base_url=base_url,
             user_agent=user_agent,
             username_hint=username_hint,
