@@ -336,3 +336,26 @@ class OutputFormat(StrEnum):
 
     JSON = "json"
     TABLE = "table"
+
+
+class RawFieldInclusion(StrEnum):
+    """Controls whether raw upstream `.raw` dictionaries are included in serialized output."""
+
+    OMIT_RAW = "omit_raw"
+    INCLUDE_RAW = "include_raw"
+
+
+class RouteCatalogMatch(StrEnum):
+    """Comparison outcome of a bundle-discovered route against `ROUTE_CATALOG`."""
+
+    CATALOGED = "cataloged"
+    UNCATALOGED = "uncataloged"
+    CASE_DRIFT = "case_drift"
+
+
+class ResponseOrigin(StrEnum):
+    """Distinguishes live HTTP responses, offline replay, and RECORD_ONCE cache hits."""
+
+    LIVE_NETWORK = "live_network"
+    OFFLINE_REPLAY = "offline_replay"
+    RECORD_CACHE_HIT = "record_cache_hit"

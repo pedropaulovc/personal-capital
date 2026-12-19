@@ -253,10 +253,14 @@ class EmpowerClient:
         *,
         session_path: Path | None = None,
         circuit_state_path: Path | _UnsetCircuitPath | None = _UNSET_CIRCUIT_PATH,
+        circuit_breaker: CircuitBreaker | None = None,
         mutation_policy: MutationPolicy = MutationPolicy.READ_ONLY,
-        pacing_profile: PacingProfile = PacingProfile.STEALTH,
+        unknown_route_policy: UnknownRoutePolicy = UnknownRoutePolicy.TREAT_AS_DASHBOARD_MUTATION,
+        pacing_profile: PacingProfile | None = None,
+        pacing: PacingController | None = None,
         cassette_mode: CassetteMode | None = None,
         cassette_dir: Path | None = None,
+        telemetry: TelemetryInstruments | None = None,
     ) -> EmpowerClient:
         """Construct a live client pre-loaded from the persisted `0600` session file."""
         store = SessionStore(session_path)
@@ -268,14 +272,23 @@ class EmpowerClient:
                 endpoint="/login/querySession",
             )
         runtime_store = _build_cached_runtime_store(store, cached, cassette_mode)
+        effective_profile = (
+            pacing_profile
+            if pacing_profile is not None
+            else (None if pacing is not None else PacingProfile.STEALTH)
+        )
         client = cls(
             base_url=cached.base_url,
             mutation_policy=mutation_policy,
-            pacing_profile=pacing_profile,
+            unknown_route_policy=unknown_route_policy,
+            pacing_profile=effective_profile,
+            pacing=pacing,
+            circuit_breaker=circuit_breaker,
             circuit_state_path=circuit_state_path,
             session_store=runtime_store,
             cassette_mode=cassette_mode,
             cassette_dir=cassette_dir,
+            telemetry=telemetry,
         )
         try:
             client.auth.apply_session_state(cached)

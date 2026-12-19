@@ -19,6 +19,7 @@ from personal_capital.enums import (
     CookieSecurity,
     HttpMethod,
     PayloadEncoding,
+    ResponseOrigin,
     TransportKind,
 )
 
@@ -71,6 +72,7 @@ class HttpResponse:
     headers: dict[str, str]
     text: str
     url: str
+    origin: ResponseOrigin = ResponseOrigin.LIVE_NETWORK
 
     def header(self, name: str) -> str | None:
         """Case-insensitive header lookup."""
