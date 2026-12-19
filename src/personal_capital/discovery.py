@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 _DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024
 _DEFAULT_MAX_FILES = 2_000
 _DEFAULT_MAX_TOTAL_BYTES = 200 * 1024 * 1024
+_DEFAULT_MAX_VISITED_ENTRIES = 25_000
 
 _SCANNABLE_SUFFIXES: frozenset[str] = frozenset(
     {".js", ".mjs", ".cjs", ".ts", ".html", ".htm", ".json", ".har", ".map", ".txt"}
@@ -39,6 +40,7 @@ _FORBIDDEN_KEYWORDS: tuple[str, ...] = (
     "submittransfer",
     "canceltransfer",
     "createtransfer",
+    "moneytransfer",
     "executetransfer",
     "executetransaction",
     "submitorder",
@@ -92,7 +94,7 @@ def infer_route_safety(normalized_path: str) -> EndpointSafety:
     last_seg = segments[-1].lower() if segments else ""
 
     if first_seg in ("auth", "login", "credential"):
-        if last_seg.startswith(("querysession", "keepalive", "get")):
+        if first_seg == "login" and last_seg.startswith(("querysession", "keepalive")):
             return EndpointSafety.READ
         return EndpointSafety.AUTH_FLOW
 
@@ -182,6 +184,10 @@ def _require_positive_limit(raw_value: object, *, field_name: str) -> int:
     return raw_value
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise EmpowerConfigurationError(f"Failed traversing bundle directory: {exc}") from exc
+
+
 def _collect_scannable_files(
     paths: Sequence[Path],
     *,
@@ -247,7 +253,14 @@ def _collect_scannable_files(
                 f"Bundle scan target is neither a regular file nor a directory: {expanded}"
             )
 
-        for root_str, dirnames, filenames in os.walk(expanded):
+        visited_entries = 0
+        for root_str, dirnames, filenames in os.walk(expanded, onerror=_raise_walk_error):
+            visited_entries += 1 + len(dirnames) + len(filenames)
+            if visited_entries > _DEFAULT_MAX_VISITED_ENTRIES:
+                raise EmpowerConfigurationError(
+                    f"Bundle scan exceeded directory traversal limit "
+                    f"({_DEFAULT_MAX_VISITED_ENTRIES} entries); narrow the target directory."
+                )
             dirnames.sort()
             filenames.sort()
             root_path = Path(root_str)

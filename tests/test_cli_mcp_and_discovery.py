@@ -220,7 +220,12 @@ def test_static_spa_route_discovery_and_serialization(tmp_path: Path) -> None:
     )
     assert infer_route_safety("/invest/getBrandNewAnalyticsV4") == EndpointSafety.READ
     assert infer_route_safety("/invest/saveCustomWidget") == EndpointSafety.DASHBOARD_MUTATION
+    assert (
+        infer_route_safety("/sponsor/createMoneyTransfer")
+        == EndpointSafety.FORBIDDEN_MONEY_MOVEMENT
+    )
     assert infer_route_safety("/credential/authenticatePasskey") == EndpointSafety.AUTH_FLOW
+    assert infer_route_safety("/credential/getTotpRecoveryCodes") == EndpointSafety.AUTH_FLOW
     assert infer_route_safety("/login/querySession") == EndpointSafety.READ
 
     report = scan_bundle_paths([bundle_dir, js_file])
@@ -911,3 +916,60 @@ def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
     assert reloaded_sess is not None
     assert reloaded_sess.csrf == "rotated-csrf-2"
     assert reloaded_sess.last_server_change_id == 55
+
+    # RECORD_ONCE cassette cache hit on AuthService with disk SessionStore must NOT overwrite
+    # live session.json with synthetic-redacted-token or user@example.test
+    from personal_capital.auth.flows import AuthService
+    from personal_capital.enums import CassetteMode
+    from personal_capital.rpc import RpcClient
+
+    rec_disk_sess = tmp_path / "rec_disk_session.json"
+    disk_store = SessionStore(rec_disk_sess)
+    disk_store.save(
+        SessionState(
+            csrf="real-live-csrf-777",
+            cookies=(
+                CookieRecord(name="JSESSIONID", value="live-sid", domain=".empower-retirement.com"),
+            ),
+            username_hint="real.owner@domain.io",
+            last_server_change_id=10,
+        )
+    )
+    rec_cassettes = CassetteStore(tmp_path / "rec_once_auth_cassettes")
+    rec_cassettes.save(
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/login/querySession",
+        request_payload={"apiClient": "WEB"},
+        status_code=200,
+        response_headers={"Content-Type": "application/json"},
+        response_body=json.dumps(
+            {
+                "spHeader": {
+                    "success": True,
+                    "authLevel": "SESSION_AUTHENTICATED",
+                    "csrf": "should-be-scrubbed",
+                    "username": "someone@corp.io",
+                    "SP_HEADER_VERSION": 999,
+                },
+                "spData": {},
+            }
+        ),
+    )
+    rec_tr = ReplayTransport(
+        mode=CassetteMode.RECORD_ONCE,
+        store=rec_cassettes,
+        inner=ReplayTransport(
+            stub_handler=lambda r: (_ for _ in ()).throw(AssertionError("unexpected live send"))
+        ),
+    )
+    rec_svc = AuthService(RpcClient(rec_tr), session_store=disk_store)
+    loaded_before = disk_store.load()
+    assert loaded_before is not None
+    rec_svc.apply_session_state(loaded_before)
+    rec_svc.query_session()
+    rec_svc.persist_current_session()
+    loaded_after = disk_store.load()
+    assert loaded_after is not None
+    assert loaded_after.csrf == "real-live-csrf-777"
+    assert loaded_after.username_hint == "real.owner@domain.io"
+    assert loaded_after.last_server_change_id == 10

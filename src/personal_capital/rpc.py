@@ -22,6 +22,7 @@ from personal_capital.enums import (
     MutationPolicy,
     PacingProfile,
     PayloadEncoding,
+    ResponseOrigin,
     UnknownRoutePolicy,
 )
 from personal_capital.exceptions import (
@@ -181,6 +182,7 @@ class RpcClient:
         self._timeout_seconds = timeout_seconds
         self._csrf = initial_csrf
         self._last_server_change_id = initial_server_change_id
+        self._last_response_origin: ResponseOrigin = ResponseOrigin.LIVE_NETWORK
 
         if pacing is not None:
             self._pacing = pacing
@@ -203,6 +205,10 @@ class RpcClient:
     @property
     def transport(self) -> HttpTransport:
         return self._transport
+
+    @property
+    def last_response_origin(self) -> ResponseOrigin:
+        return self._last_response_origin
 
     @property
     def base_url(self) -> str:
@@ -315,6 +321,7 @@ class RpcClient:
                     status_code=response.status_code,
                     body_text=response.text,
                     redacted_payload=redacted_payload,
+                    response_origin=response.origin,
                 )
                 if (
                     check_mode == EnvelopeCheckMode.RAISE_ON_FAILURE
@@ -404,7 +411,8 @@ class RpcClient:
                 span_attrs=span_attrs,
             )
             self._telemetry.rpc_requests.add(1, attributes={**span_attrs, "pc.outcome": "ok"})
-            return response
+            self._last_response_origin = response.origin
+        return response
 
     def _span_attrs(self, route: RouteSpec) -> dict[str, str]:
         return {
@@ -504,6 +512,7 @@ class RpcClient:
             )
             raise
 
+        self._last_response_origin = response.origin
         return response
 
     def _decode_raw_json_response(
@@ -595,6 +604,7 @@ class RpcClient:
         status_code: int,
         body_text: str,
         redacted_payload: dict[str, Any],
+        response_origin: ResponseOrigin = ResponseOrigin.LIVE_NETWORK,
     ) -> RpcEnvelope:
         if status_code == 401:
             self._csrf = ""
@@ -629,15 +639,16 @@ class RpcClient:
         header_dict: dict[str, Any] = dict(raw_header) if is_str_dict(raw_header) else {}
         header = parse_sp_header(header_dict)
 
-        if header.csrf and header.csrf != self._csrf:
-            self._csrf = header.csrf
-            self._telemetry.csrf_rotations.add(1, attributes={"pc.endpoint": route.path})
+        if response_origin == ResponseOrigin.LIVE_NETWORK:
+            if header.csrf and header.csrf != self._csrf:
+                self._csrf = header.csrf
+                self._telemetry.csrf_rotations.add(1, attributes={"pc.endpoint": route.path})
 
-        if (
-            header.server_change_id is not None
-            and header.server_change_id > self._last_server_change_id
-        ):
-            self._last_server_change_id = header.server_change_id
+            if (
+                header.server_change_id is not None
+                and header.server_change_id > self._last_server_change_id
+            ):
+                self._last_server_change_id = header.server_change_id
 
         raw_data = decoded.get("spData")
         data_dict: dict[str, Any] = dict(raw_data) if is_str_dict(raw_data) else {}

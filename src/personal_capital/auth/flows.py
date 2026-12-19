@@ -20,6 +20,7 @@ from personal_capital.enums import (
     EnvelopeCheckMode,
     HeaderStatus,
     PromptPolicy,
+    ResponseOrigin,
     SessionPersistence,
     UnknownRoutePolicy,
 )
@@ -224,6 +225,24 @@ class AuthService:
 
     def persist_current_session(self) -> SessionState:
         """Snapshot current transport cookies + RPC CSRF/change-id to disk."""
+        if (
+            self._store.persistence == SessionPersistence.DISK
+            and self._rpc.last_response_origin == ResponseOrigin.CASSETTE_REPLAY
+        ):
+            if self._last_persisted_session is not None:
+                return self._last_persisted_session
+            return SessionState(
+                csrf=self._rpc.csrf,
+                cookies=sanitize_session_cookies(
+                    self._rpc.transport.export_cookies(),
+                    default_domain=default_cookie_domain_for_base_url(self._rpc.base_url),
+                ),
+                base_url=self._rpc.base_url,
+                user_agent=self._user_agent,
+                device_fingerprint=self._device_fingerprint,
+                last_server_change_id=self._rpc.last_server_change_id,
+                username_hint=self._username_hint,
+            )
         saved = self._store.snapshot_from_runtime(
             transport=self._rpc.transport,
             csrf=self._rpc.csrf,
@@ -240,7 +259,11 @@ class AuthService:
     def persist_if_rotated(self) -> SessionState | None:
         """Persist runtime session state only if live traffic rotated CSRF, cookies, or version."""
         current_csrf = self._rpc.csrf
-        if not current_csrf:
+        is_disk_replay = (
+            self._store.persistence == SessionPersistence.DISK
+            and self._rpc.last_response_origin == ResponseOrigin.CASSETTE_REPLAY
+        )
+        if not current_csrf or is_disk_replay:
             return None
         if (
             self._store.persistence == SessionPersistence.DISK
@@ -264,7 +287,7 @@ class AuthService:
             if (
                 current_csrf == baseline.csrf
                 and self._rpc.last_server_change_id == baseline.last_server_change_id
-                and current_cookies == baseline_cookies
+                and frozenset(current_cookies) == frozenset(baseline_cookies)
                 and clean_base == baseline_base
                 and self._username_hint == baseline.username_hint
             ):
@@ -306,7 +329,11 @@ class AuthService:
                 username=env.header.username,
             )
 
-        if env.header.username:
+        is_disk_replay = (
+            self._store.persistence == SessionPersistence.DISK
+            and self._rpc.last_response_origin == ResponseOrigin.CASSETTE_REPLAY
+        )
+        if env.header.username and not is_disk_replay:
             self._username_hint = env.header.username
         if self._state.phase == AuthPhase.REJECTED:
             self._state.reset()

@@ -553,35 +553,39 @@ def _build_auth_service(
         return AuthService(replay_rpc, session_store=mem_store)
 
     live_transport = CurlCffiTransport()
-    record_dir: Path | None = args.record_cassettes
-    transport = (
-        ReplayTransport(
-            mode=CassetteMode.RECORD_ONCE,
-            store=CassetteStore(record_dir.expanduser()),
-            inner=live_transport,
+    try:
+        record_dir: Path | None = args.record_cassettes
+        transport = (
+            ReplayTransport(
+                mode=CassetteMode.RECORD_ONCE,
+                store=CassetteStore(record_dir.expanduser()),
+                inner=live_transport,
+            )
+            if record_dir is not None
+            else live_transport
         )
-        if record_dir is not None
-        else live_transport
-    )
-    pacing_profile = PacingProfile(str(args.pacing))
-    pacer = PacingController(
-        pacing_profile,
-        transport_kind=transport.kind,
-        telemetry=resolved_telemetry,
-    )
-    circuit_path: Path = args.circuit_file.expanduser()
-    resolved_breaker = (
-        breaker
-        if breaker is not None
-        else CircuitBreaker(state_path=circuit_path, telemetry=resolved_telemetry)
-    )
-    rpc = RpcClient(
-        transport,
-        pacing=pacer,
-        circuit_breaker=resolved_breaker,
-        telemetry=resolved_telemetry,
-    )
-    return AuthService(rpc, session_store=store)
+        pacing_profile = PacingProfile(str(args.pacing))
+        pacer = PacingController(
+            pacing_profile,
+            transport_kind=transport.kind,
+            telemetry=resolved_telemetry,
+        )
+        circuit_path: Path = args.circuit_file.expanduser()
+        resolved_breaker = (
+            breaker
+            if breaker is not None
+            else CircuitBreaker(state_path=circuit_path, telemetry=resolved_telemetry)
+        )
+        rpc = RpcClient(
+            transport,
+            pacing=pacer,
+            circuit_breaker=resolved_breaker,
+            telemetry=resolved_telemetry,
+        )
+        return AuthService(rpc, session_store=store)
+    except BaseException:
+        live_transport.close()
+        raise
 
 
 def _open_cli_client(
@@ -621,9 +625,16 @@ def _cli_client_session(
 ) -> Generator[EmpowerClient]:
     client = _open_cli_client(args, client_factory=client_factory)
     with client:
-        yield client
-        if client_factory is None:
-            client.auth.persist_if_rotated()
+        try:
+            yield client
+        finally:
+            if client_factory is None:
+                try:
+                    client.auth.persist_if_rotated()
+                except OSError as exc:
+                    sys.stderr.write(
+                        f"Warning: failed persisting rotated session: {redact_text(str(exc))}\n"
+                    )
 
 
 def _handle_auth(

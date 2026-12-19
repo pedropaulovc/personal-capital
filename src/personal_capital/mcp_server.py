@@ -243,8 +243,11 @@ def create_mcp_server(
                 telemetry=shared_telemetry,
             )
             with client:
-                yield client
-                client.auth.persist_if_rotated()
+                try:
+                    yield client
+                finally:
+                    with contextlib.suppress(OSError):
+                        client.auth.persist_if_rotated()
 
     @_register_tool
     def list_cataloged_routes(domain: str = "") -> list[dict[str, str]]:
@@ -452,14 +455,18 @@ def create_mcp_server(
             max_policy=max_mutation_policy,
             endpoint_hint="/transactioncategory/addCategory",
         )
+        create_kind = (
+            _parse_custom_category_kind(kind)
+            if act == "create" and kind is not None
+            else CategoryKind.EXPENSE
+        )
+        update_kind = (
+            _parse_custom_category_kind(kind) if act == "update" and kind is not None else None
+        )
         with _client_session(policy) as client:
             if act == "create":
-                create_kind = (
-                    _parse_custom_category_kind(kind) if kind is not None else CategoryKind.EXPENSE
-                )
                 return _serialize_dict(client.categories.create_category(name, kind=create_kind))
             if act == "update":
-                update_kind = _parse_custom_category_kind(kind) if kind is not None else None
                 return _serialize_dict(
                     client.categories.update_category(category_id, name=name, kind=update_kind)
                 )
@@ -564,26 +571,27 @@ def create_mcp_server(
             max_policy=max_mutation_policy,
             endpoint_hint="/newaccount/createAccounts2",
         )
-        with _client_session(policy) as client:
-            if act == "create":
-                if name is None:
-                    raise EmpowerConfigurationError("name is required when action='create'.")
-                bal = _require_decimal_arg(balance, field_name="balance", action="create")
-                nat = parse_enum_string(nature, BalanceNature, field_name="nature")
+        if act == "create":
+            if name is None:
+                raise EmpowerConfigurationError("name is required when action='create'.")
+            create_bal = _require_decimal_arg(balance, field_name="balance", action="create")
+            create_nat = parse_enum_string(nature, BalanceNature, field_name="nature")
+            with _client_session(policy) as client:
                 return _serialize_dict(
                     client.accounts.create_manual_account(
                         name=name,
                         account_type=account_type,
-                        balance=bal,
-                        nature=nat,
+                        balance=create_bal,
+                        nature=create_nat,
                     )
                 )
-            if act == "update":
-                bal_opt = (
-                    parse_finite_decimal_string(balance, field_name="balance")
-                    if balance is not None
-                    else None
-                )
+        if act == "update":
+            bal_opt = (
+                parse_finite_decimal_string(balance, field_name="balance")
+                if balance is not None
+                else None
+            )
+            with _client_session(policy) as client:
                 return _serialize_dict(
                     client.accounts.update_manual_account(
                         user_account_id,
@@ -591,6 +599,7 @@ def create_mcp_server(
                         name=name,
                     )
                 )
+        with _client_session(policy) as client:
             if act == "close":
                 return _serialize_dict(client.accounts.close_account(user_account_id))
             if act == "reopen":
@@ -622,51 +631,47 @@ def create_mcp_server(
             max_policy=max_mutation_policy,
             endpoint_hint="/account/addHolding",
         )
-        with _client_session(policy) as client:
-            if act == "add":
-                basis_dec = (
-                    parse_finite_decimal_string(cost_basis, field_name="cost_basis")
-                    if cost_basis is not None
-                    else None
-                )
-                return _serialize_dict(
-                    client.investments.add_manual_holding(
-                        user_account_id=user_account_id,
-                        ticker=ticker,
-                        description=description,
-                        quantity=_require_decimal_arg(quantity, field_name="quantity", action=act),
-                        price=_require_decimal_arg(price, field_name="price", action=act),
-                        cost_basis=basis_dec,
+        if act in ("add", "update"):
+            qty_dec = _require_decimal_arg(quantity, field_name="quantity", action=act)
+            price_dec = _require_decimal_arg(price, field_name="price", action=act)
+            basis_dec = (
+                parse_finite_decimal_string(cost_basis, field_name="cost_basis")
+                if cost_basis is not None
+                else None
+            )
+            with _client_session(policy) as client:
+                if act == "add":
+                    return _serialize_dict(
+                        client.investments.add_manual_holding(
+                            user_account_id=user_account_id,
+                            ticker=ticker,
+                            description=description,
+                            quantity=qty_dec,
+                            price=price_dec,
+                            cost_basis=basis_dec,
+                        )
                     )
-                )
-            if act == "update":
-                basis_dec = (
-                    parse_finite_decimal_string(cost_basis, field_name="cost_basis")
-                    if cost_basis is not None
-                    else None
-                )
                 return _serialize_dict(
                     client.investments.update_manual_holding(
                         user_account_id=user_account_id,
                         ticker=ticker,
                         description=description,
-                        quantity=_require_decimal_arg(quantity, field_name="quantity", action=act),
-                        price=_require_decimal_arg(price, field_name="price", action=act),
+                        quantity=qty_dec,
+                        price=price_dec,
                         cost_basis=basis_dec,
                         holding_id=holding_id,
                     )
                 )
-            if act == "set_cash":
+        if act == "set_cash":
+            cash_dec = _require_decimal_arg(cash_amount, field_name="cash_amount", action=act)
+            with _client_session(policy) as client:
                 return _serialize_dict(
                     client.investments.update_manual_cash_balance(
                         user_account_id=user_account_id,
-                        cash_amount=_require_decimal_arg(
-                            cash_amount,
-                            field_name="cash_amount",
-                            action=act,
-                        ),
+                        cash_amount=cash_dec,
                     )
                 )
+        with _client_session(policy) as client:
             return _serialize_dict(
                 client.investments.remove_manual_holding(
                     user_account_id=user_account_id,
@@ -694,9 +699,13 @@ def create_mcp_server(
             endpoint_hint="/account/setTargetSpending",
         )
         amt = parse_finite_decimal_string(amount, field_name="amount")
+        iv = (
+            parse_enum_string(interval, SpendingInterval, field_name="interval")
+            if kind == "spending"
+            else SpendingInterval.MONTH
+        )
         with _client_session(policy) as client:
             if kind == "spending":
-                iv = parse_enum_string(interval, SpendingInterval, field_name="interval")
                 return _serialize_dict(client.cashflow.set_target_spending(amt, interval=iv))
             return _serialize_dict(client.cashflow.set_target_saving(amt))
 

@@ -351,3 +351,10 @@ class RouteCatalogMatch(StrEnum):
     CATALOGED = "cataloged"
     UNCATALOGED = "uncataloged"
     CASE_DRIFT = "case_drift"
+
+
+class ResponseOrigin(StrEnum):
+    """Distinguishes live network HTTP responses from scrubbed VCR cassette hits."""
+
+    LIVE_NETWORK = "live_network"
+    CASSETTE_REPLAY = "cassette_replay"

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from personal_capital.circuit_breaker import is_recordable_response
-from personal_capital.enums import CassetteMode, TransportKind
+from personal_capital.enums import CassetteMode, ResponseOrigin, TransportKind
 from personal_capital.exceptions import CassetteMissError, EmpowerConfigurationError
 from personal_capital.scrubber import CassetteStore, compute_cassette_key
 from personal_capital.transport.protocol import (
@@ -100,6 +100,7 @@ class ReplayTransport:
                         headers=dict(cached.response_headers),
                         text=cached.response_body,
                         url=cached.url,
+                        origin=ResponseOrigin.CASSETTE_REPLAY,
                     )
             raise CassetteMissError(
                 f"No offline cassette or stub matched {request.method.value} "
@@ -129,6 +130,7 @@ class ReplayTransport:
                     headers=dict(cached.response_headers),
                     text=cached.response_body,
                     url=cached.url,
+                    origin=ResponseOrigin.CASSETTE_REPLAY,
                 )
 
         if before_live_send is not None:
