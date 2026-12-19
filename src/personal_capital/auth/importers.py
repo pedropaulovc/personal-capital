@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import platform
 import re
@@ -19,6 +18,8 @@ from personal_capital.exceptions import EmpowerAuthError
 from personal_capital.session import (
     DEFAULT_BROWSER_PROFILE_DIR,
     SessionState,
+    is_trusted_empower_domain,
+    parse_finite_int,
 )
 from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_API_BASE_URL,
@@ -35,11 +36,7 @@ _CSRF_JS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"""\bcsrf\s*[:=]\s*['"]([a-f0-9-]{20,})['"]"""),
 )
 
-_TRUSTED_COOKIE_DOMAINS: tuple[str, ...] = ("empower-retirement.com", "personalcapital.com")
 _PERSONAL_CAPITAL_BASE_URL = "https://home.personalcapital.com"
-_VALID_HOSTNAME_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
-)
 _CLOUDFLARE_FILTER_PREFIXES: tuple[str, ...] = ("cf_", "__cf", "_cf")
 _BRACKETED_PASTE_MARKERS: tuple[str, ...] = ("\x1b[200~", "\x1b[201~")
 _CURL_DATA_FLAGS: tuple[str, ...] = (
@@ -76,16 +73,6 @@ _ANSI_ESCAPES: dict[str, str] = {
 }
 
 
-def is_trusted_empower_domain(domain_or_host: str) -> bool:
-    """Return True iff `domain_or_host` is a valid DNS host under Empower or Personal Capital."""
-    clean = domain_or_host.strip().lower()
-    if clean.startswith("."):
-        clean = clean[1:]
-    if not clean or not _VALID_HOSTNAME_RE.fullmatch(clean):
-        return False
-    return any(clean == root or clean.endswith("." + root) for root in _TRUSTED_COOKIE_DOMAINS)
-
-
 def _match_trusted_origin(host: str) -> tuple[str, str] | None:
     if not is_trusted_empower_domain(host):
         return None
@@ -96,16 +83,19 @@ def _match_trusted_origin(host: str) -> tuple[str, str] | None:
 
 
 def _derive_origin_and_cookie_domain(urls: list[str]) -> tuple[str, str]:
+    if not urls:
+        raise EmpowerAuthError("No target URL found in cURL/HAR request.")
     for raw_url in urls:
-        parsed = urlparse(raw_url)
+        normalized_url = (
+            raw_url if raw_url.lower().startswith(("http://", "https://")) else f"https://{raw_url}"
+        )
+        parsed = urlparse(normalized_url)
         matched = _match_trusted_origin((parsed.hostname or "").lower())
         if matched is not None:
             return matched
-    if urls:
-        raise EmpowerAuthError(
-            "cURL/HAR request URL does not target a trusted Empower or Personal Capital domain."
-        )
-    return DEFAULT_API_BASE_URL, ".empower-retirement.com"
+    raise EmpowerAuthError(
+        "cURL/HAR request URL does not target a trusted Empower or Personal Capital domain."
+    )
 
 
 def _derive_base_url_from_cookies(
@@ -273,7 +263,7 @@ def _tokenize_curl(text: str) -> list[str]:
         cleaned = cleaned.replace(marker, "")
     cleaned = cleaned.strip()
 
-    if re.search(r"\^[ \t]*\r?\n", cleaned) or re.match(r'(?i)^curl(?:\.exe)?\s+\^"', cleaned):
+    if re.search(r"\^[ \t]*\r?\n", cleaned) or '^"' in cleaned or "^'" in cleaned:
         cleaned = re.sub(r"\^[ \t]*\r?\n", " ", cleaned)
         cleaned = re.sub(r"\^(.)", r"\1", cleaned)
     else:
@@ -387,7 +377,9 @@ def import_session_from_curl(curl_text: str) -> SessionState:
             continue
 
         tok = tokens[idx]
-        if tok.startswith(("http://", "https://")):
+        if not tok.startswith("-") and (
+            tok.lower().startswith(("http://", "https://")) or "/" in tok or "." in tok
+        ):
             urls.append(tok)
         idx += 1
 
@@ -424,7 +416,12 @@ def import_session_from_playwright_storage(
     user_agent: str = DEFAULT_USER_AGENT,
 ) -> SessionState:
     """Build a SessionState from Playwright storageState JSON (`playwright-cli state-save`)."""
-    raw: object = json.loads(storage_state_path.read_text(encoding="utf-8"))
+    try:
+        raw: object = json.loads(storage_state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EmpowerAuthError(
+            f"Failed to read Playwright storage state file {storage_state_path}: {exc}"
+        ) from exc
     if not is_str_dict(raw):
         raise EmpowerAuthError(f"Invalid Playwright storage state file: {storage_state_path}")
     raw_cookies = raw.get("cookies")
@@ -453,22 +450,15 @@ def _filter_playwright_cookies(raw_cookies: list[Any]) -> tuple[CookieRecord, ..
         if not is_str_dict(item):
             continue
         domain_val = item.get("domain")
-        domain = domain_val if isinstance(domain_val, str) else ""
-        if not is_trusted_empower_domain(domain):
+        clean_domain = domain_val.strip().lower() if isinstance(domain_val, str) else ""
+        if not is_trusted_empower_domain(clean_domain):
             continue
         name_val = item.get("name")
         name = name_val.strip() if isinstance(name_val, str) else ""
         if not name or name.lower().startswith(_CLOUDFLARE_FILTER_PREFIXES):
             continue
-        expires_raw = item.get("expires")
-        expires_val = (
-            int(expires_raw)
-            if isinstance(expires_raw, (int, float))
-            and not isinstance(expires_raw, bool)
-            and math.isfinite(expires_raw)
-            and expires_raw > 0
-            else None
-        )
+        parsed_exp = parse_finite_int(item.get("expires"))
+        expires_val = parsed_exp if parsed_exp is not None and parsed_exp > 0 else None
         security = (
             CookieSecurity.ANY_SCHEME if item.get("secure") is False else CookieSecurity.SECURE_ONLY
         )
@@ -478,7 +468,7 @@ def _filter_playwright_cookies(raw_cookies: list[Any]) -> tuple[CookieRecord, ..
             CookieRecord(
                 name=name,
                 value=val_raw if isinstance(val_raw, str) else "",
-                domain=domain,
+                domain=clean_domain,
                 path=path_raw if isinstance(path_raw, str) and path_raw else "/",
                 expires_epoch=expires_val,
                 security=security,
@@ -489,7 +479,10 @@ def _filter_playwright_cookies(raw_cookies: list[Any]) -> tuple[CookieRecord, ..
 
 def import_session_from_har(har_path: Path) -> SessionState:
     """Extract the most recent authenticated Empower `/api/` session from a browser HAR file."""
-    decoded: object = json.loads(har_path.read_text(encoding="utf-8"))
+    try:
+        decoded: object = json.loads(har_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EmpowerAuthError(f"Failed to read HAR file {har_path}: {exc}") from exc
     if not is_str_dict(decoded):
         raise EmpowerAuthError(f"Malformed HAR JSON in {har_path}")
     log_obj = decoded.get("log")

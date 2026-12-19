@@ -21,6 +21,7 @@ from personal_capital.auth import (
     resolve_credentials,
 )
 from personal_capital.auth.importers import is_dashboard_url
+from personal_capital.circuit_breaker import write_private_atomic
 from personal_capital.cli import main as cli_main
 from personal_capital.enums import (
     AuthFlowKind,
@@ -552,14 +553,15 @@ def test_session_store_edge_cases_and_recovery_over_bad_file(
     store = SessionStore(sess_path)
 
     # Boolean version (`true == 1` in Python) must be rejected
-    sess_path.write_text(
+    write_private_atomic(
+        sess_path,
         json.dumps({"version": True, "csrf": "tok", "cookies": []}),
-        encoding="utf-8",
     )
     assert store.load() is None
 
     # Huge integer saved_at_epoch (> 1e308) must not raise OverflowError
-    sess_path.write_text(
+    write_private_atomic(
+        sess_path,
         json.dumps(
             {
                 "version": 1,
@@ -568,14 +570,14 @@ def test_session_store_edge_cases_and_recovery_over_bad_file(
                 "saved_at_epoch": 10**400,
             }
         ),
-        encoding="utf-8",
     )
     huge_loaded = store.load()
     assert huge_loaded is not None
     assert huge_loaded.saved_at_epoch == 0.0
 
     # Untrusted base_url on disk raises on explicit load(), YET save() can overwrite & repair it
-    sess_path.write_text(
+    write_private_atomic(
+        sess_path,
         json.dumps(
             {
                 "version": 1,
@@ -584,13 +586,25 @@ def test_session_store_edge_cases_and_recovery_over_bad_file(
                 "base_url": "https://evil.example.com",
             }
         ),
-        encoding="utf-8",
     )
     with pytest.raises(EmpowerConfigurationError):
         store.load()
 
-    repaired = store.save(SessionState(csrf="repaired-csrf", cookies=()))
+    repaired = store.save(
+        SessionState(
+            csrf="repaired-csrf",
+            cookies=(
+                CookieRecord(name="JSESSIONID", value="ok", domain=" .EMPOWER-RETIREMENT.COM "),
+                CookieRecord(name="cf_clearance", value="drop", domain=".empower-retirement.com"),
+                CookieRecord(name="gh_sess", value="drop", domain=".github.com"),
+            ),
+            saved_at_epoch=float("inf"),
+        )
+    )
     assert repaired.csrf == "repaired-csrf"
+    assert len(repaired.cookies) == 1
+    assert repaired.cookies[0].domain == ".empower-retirement.com"
+    assert repaired.saved_at_epoch < float("inf")
     assert store.load() is not None
 
     # Simulate POSIX world-readable file permissions (0644) -> load() raises, save() recovers
@@ -623,11 +637,30 @@ def test_domain_validation_origin_derivation_and_dashboard_urls(tmp_path: Path) 
         "https://ira.empower-retirement.com/participant/?redirect=/dashboard"
     )
 
-    # Foreign cURL URL must be rejected rather than importing third-party cookies onto Empower
+    # Foreign cURL URL (with or without scheme) and URL-less cURL must be rejected
     with pytest.raises(EmpowerAuthError, match="trusted Empower"):
         import_session_from_curl(
             "curl 'https://other-site.example.com/api/x' -H 'Cookie: sid=1' -d 'csrf=abc'"
         )
+    with pytest.raises(EmpowerAuthError, match="trusted Empower"):
+        import_session_from_curl("curl evil.example.com/api/x -H 'Cookie: sid=1' -d 'csrf=abc'")
+    with pytest.raises(EmpowerAuthError, match="No target URL"):
+        import_session_from_curl("curl -H 'Cookie: sid=1' -d 'csrf=abc'")
+
+    # Single-line Windows caret cURL with flag preceding URL
+    win_flagged = import_session_from_curl(
+        'curl -X POST ^"https://pc-api.empower-retirement.com/api/newaccount/getAccounts2^" '
+        '-H ^"Cookie: JSESSIONID=w1^" -d ^"csrf=w-csrf^"'
+    )
+    assert win_flagged.csrf == "w-csrf"
+
+    # Corrupt HAR / Playwright JSON raises EmpowerAuthError
+    bad_json = tmp_path / "corrupt.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(EmpowerAuthError):
+        import_session_from_har(bad_json)
+    with pytest.raises(EmpowerAuthError):
+        import_session_from_playwright_storage(bad_json, csrf="tok")
 
     # Any trusted personalcapital.com host maps consistently to home.personalcapital.com
     pc_state = import_session_from_curl(
@@ -637,17 +670,22 @@ def test_domain_validation_origin_derivation_and_dashboard_urls(tmp_path: Path) 
     assert pc_state.base_url == "https://home.personalcapital.com"
     assert pc_state.cookies[0].domain == ".personalcapital.com"
 
-    # Playwright storage with .personalcapital.com cookies, Infinity expires, and secure=null
+    # Playwright storage with .personalcapital.com cookies, huge int / Infinity expires, secure=null
     pw_path = tmp_path / "pc_state.json"
     pw_path.write_text(
-        '{"cookies": [{"name": "JSESSIONID", "value": "pc-pw", '
-        '"domain": ".personalcapital.com", "path": "/", "expires": Infinity, "secure": null}]}',
+        '{"cookies": ['
+        '{"name": "JSESSIONID", "value": "pc-pw", "domain": " .PERSONALCAPITAL.COM ", '
+        '"path": "/", "expires": Infinity, "secure": null}, '
+        f'{{"name": "RM", "value": "2", "domain": ".personalcapital.com", "expires": {10**400}}}'
+        "]}",
         encoding="utf-8",
     )
     pw_imported = import_session_from_playwright_storage(pw_path, csrf="csrf-pc-pw")
     assert pw_imported.base_url == "https://home.personalcapital.com"
+    assert pw_imported.cookies[0].domain == ".personalcapital.com"
     assert pw_imported.cookies[0].expires_epoch is None
     assert pw_imported.cookies[0].security == CookieSecurity.SECURE_ONLY
+    assert pw_imported.cookies[1].expires_epoch == 10**400
 
 
 def test_myerira_auth_level_guards_keepalive_and_legacy_sms_2fa(tmp_path: Path) -> None:

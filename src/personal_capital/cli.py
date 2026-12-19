@@ -288,8 +288,7 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
             if sys.stdin and sys.stdin.isatty()
             else PromptPolicy.NON_INTERACTIVE
         )
-        cached_for_login = store.load_or_none_on_invalid()
-        svc = _build_live_auth_service(args, store, cached=cached_for_login)
+        svc = _build_live_auth_service(args, store)
         try:
             saved = svc.authenticate(
                 creds,
