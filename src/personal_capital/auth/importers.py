@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
+import os
+import platform
 import re
 import shlex
 import time
@@ -14,7 +17,6 @@ from personal_capital._typing import is_obj_list, is_str_dict
 from personal_capital.enums import CookieSecurity
 from personal_capital.exceptions import EmpowerAuthError
 from personal_capital.session import (
-    ALLOWED_BASE_URLS,
     DEFAULT_BROWSER_PROFILE_DIR,
     SessionState,
 )
@@ -34,6 +36,10 @@ _CSRF_JS_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _TRUSTED_COOKIE_DOMAINS: tuple[str, ...] = ("empower-retirement.com", "personalcapital.com")
+_PERSONAL_CAPITAL_BASE_URL = "https://home.personalcapital.com"
+_VALID_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
 _CLOUDFLARE_FILTER_PREFIXES: tuple[str, ...] = ("cf_", "__cf", "_cf")
 _BRACKETED_PASTE_MARKERS: tuple[str, ...] = ("\x1b[200~", "\x1b[201~")
 _CURL_DATA_FLAGS: tuple[str, ...] = (
@@ -71,28 +77,64 @@ _ANSI_ESCAPES: dict[str, str] = {
 
 
 def is_trusted_empower_domain(domain_or_host: str) -> bool:
-    """Return True iff `domain_or_host` equals or is a subdomain of Empower or Personal Capital."""
-    clean = domain_or_host.strip().lower().lstrip(".")
-    if not clean:
+    """Return True iff `domain_or_host` is a valid DNS host under Empower or Personal Capital."""
+    clean = domain_or_host.strip().lower()
+    if clean.startswith("."):
+        clean = clean[1:]
+    if not clean or not _VALID_HOSTNAME_RE.fullmatch(clean):
         return False
     return any(clean == root or clean.endswith("." + root) for root in _TRUSTED_COOKIE_DOMAINS)
+
+
+def _match_trusted_origin(host: str) -> tuple[str, str] | None:
+    if not is_trusted_empower_domain(host):
+        return None
+    clean = host.strip().lower().lstrip(".")
+    if clean == "personalcapital.com" or clean.endswith(".personalcapital.com"):
+        return _PERSONAL_CAPITAL_BASE_URL, ".personalcapital.com"
+    return DEFAULT_API_BASE_URL, ".empower-retirement.com"
 
 
 def _derive_origin_and_cookie_domain(urls: list[str]) -> tuple[str, str]:
     for raw_url in urls:
         parsed = urlparse(raw_url)
-        host = (parsed.hostname or "").lower()
-        if not is_trusted_empower_domain(host):
-            continue
-        candidate_base = f"https://{host}"
-        base_url = candidate_base if candidate_base in ALLOWED_BASE_URLS else DEFAULT_API_BASE_URL
-        cookie_domain = (
-            ".personalcapital.com"
-            if host == "personalcapital.com" or host.endswith(".personalcapital.com")
-            else ".empower-retirement.com"
+        matched = _match_trusted_origin((parsed.hostname or "").lower())
+        if matched is not None:
+            return matched
+    if urls:
+        raise EmpowerAuthError(
+            "cURL/HAR request URL does not target a trusted Empower or Personal Capital domain."
         )
-        return base_url, cookie_domain
     return DEFAULT_API_BASE_URL, ".empower-retirement.com"
+
+
+def _derive_base_url_from_cookies(
+    cookies: tuple[CookieRecord, ...],
+    *,
+    current_url: str = "",
+) -> str:
+    url_origin: str | None = None
+    if current_url:
+        matched = _match_trusted_origin((urlparse(current_url).hostname or "").lower())
+        if matched is not None:
+            url_origin = matched[0]
+
+    has_empower = False
+    has_pc = False
+    for rec in cookies:
+        clean_dom = rec.domain.strip().lower().lstrip(".")
+        if clean_dom == "empower-retirement.com" or clean_dom.endswith(".empower-retirement.com"):
+            has_empower = True
+        if clean_dom == "personalcapital.com" or clean_dom.endswith(".personalcapital.com"):
+            has_pc = True
+
+    if has_pc and not has_empower:
+        return _PERSONAL_CAPITAL_BASE_URL
+    if has_empower and not has_pc:
+        return DEFAULT_API_BASE_URL
+    if url_origin is not None:
+        return url_origin
+    return DEFAULT_API_BASE_URL
 
 
 def extract_csrf_from_html(html: str) -> str | None:
@@ -399,7 +441,7 @@ def import_session_from_playwright_storage(
     return SessionState(
         csrf=cleaned_csrf,
         cookies=records,
-        base_url=DEFAULT_API_BASE_URL,
+        base_url=_derive_base_url_from_cookies(records),
         user_agent=user_agent,
         saved_at_epoch=time.time(),
     )
@@ -423,11 +465,12 @@ def _filter_playwright_cookies(raw_cookies: list[Any]) -> tuple[CookieRecord, ..
             int(expires_raw)
             if isinstance(expires_raw, (int, float))
             and not isinstance(expires_raw, bool)
+            and math.isfinite(expires_raw)
             and expires_raw > 0
             else None
         )
         security = (
-            CookieSecurity.SECURE_ONLY if item.get("secure", True) else CookieSecurity.ANY_SCHEME
+            CookieSecurity.ANY_SCHEME if item.get("secure") is False else CookieSecurity.SECURE_ONLY
         )
         val_raw = item.get("value")
         path_raw = item.get("path")
@@ -554,9 +597,19 @@ def _extract_state_from_har_request(req: dict[str, Any], url: str) -> SessionSta
     )
 
 
-def _is_dashboard_url(url: str) -> bool:
+def _has_dashboard_segment(raw_path: str) -> bool:
+    return raw_path in ("/dashboard", "/dashboard/") or raw_path.startswith("/dashboard/")
+
+
+def is_dashboard_url(url: str) -> bool:
+    """Return True iff `url` is a trusted Empower or Personal Capital `/dashboard` route."""
     parsed = urlparse(url)
-    return is_trusted_empower_domain(parsed.hostname or "") and parsed.path.startswith("/dashboard")
+    if not is_trusted_empower_domain(parsed.hostname or ""):
+        return False
+    if _has_dashboard_segment(parsed.path):
+        return True
+    frag_path = parsed.fragment.split("?", 1)[0]
+    return _has_dashboard_segment(frag_path)
 
 
 def bootstrap_session_via_headed_playwright(
@@ -575,12 +628,16 @@ def bootstrap_session_via_headed_playwright(
             "Playwright is not installed. Run `uv sync --extra browser` or use cURL import."
         ) from exc
 
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    resolved_profile_dir = profile_dir.expanduser()
+    resolved_profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if platform.system() != "Windows":
+        os.chmod(resolved_profile_dir, 0o700)
+
     pw: Any = sync_api.sync_playwright().start()
     ctx: Any = None
     try:
         ctx = pw.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir),
+            user_data_dir=str(resolved_profile_dir),
             headless=False,
         )
         pages: list[Any] = list(ctx.pages)
@@ -589,9 +646,11 @@ def bootstrap_session_via_headed_playwright(
 
         deadline = time.monotonic() + timeout_seconds
         csrf = ""
+        final_url = ""
         while time.monotonic() < deadline:
             current_url = str(getattr(page, "url", "") or "")
-            if _is_dashboard_url(current_url):
+            if is_dashboard_url(current_url):
+                final_url = current_url
                 with contextlib.suppress(Exception):
                     evaluated: Any = page.evaluate(
                         "() => (typeof window.csrf === 'string' && window.csrf) || ''"
@@ -622,7 +681,7 @@ def bootstrap_session_via_headed_playwright(
         return SessionState(
             csrf=csrf,
             cookies=records,
-            base_url=DEFAULT_API_BASE_URL,
+            base_url=_derive_base_url_from_cookies(records, current_url=final_url),
             user_agent=ua,
             saved_at_epoch=time.time(),
         )

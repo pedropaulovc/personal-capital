@@ -106,21 +106,22 @@ class SessionStore:
 
     def load(self) -> SessionState | None:
         """Load session from disk, returning None if absent or malformed."""
-        if not self._path.exists():
-            return None
-        if _has_insecure_posix_permissions(self._path):
-            raise EmpowerConfigurationError(
-                f"Refusing to load world/group-readable session file {self._path}. "
-                f"Run `chmod 600 {self._path}`."
-            )
         try:
+            if not self._path.exists():
+                return None
+            if _has_insecure_posix_permissions(self._path):
+                raise EmpowerConfigurationError(
+                    f"Refusing to load world/group-readable session file {self._path}. "
+                    f"Run `chmod 600 {self._path}`."
+                )
             decoded: object = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
         if not is_str_dict(decoded):
             return None
-        if decoded.get("version") != SESSION_SCHEMA_VERSION:
+        version_raw = decoded.get("version")
+        if isinstance(version_raw, bool) or version_raw != SESSION_SCHEMA_VERSION:
             return None
 
         raw_cookies = decoded.get("cookies")
@@ -171,13 +172,14 @@ class SessionStore:
         change_id = change_id_parsed if change_id_parsed is not None else -1
 
         saved_at_raw = decoded.get("saved_at_epoch")
-        saved_at = (
-            float(saved_at_raw)
-            if isinstance(saved_at_raw, (int, float))
-            and not isinstance(saved_at_raw, bool)
-            and math.isfinite(float(saved_at_raw))
-            else 0.0
-        )
+        saved_at = 0.0
+        if isinstance(saved_at_raw, (int, float)) and not isinstance(saved_at_raw, bool):
+            try:
+                candidate_saved_at = float(saved_at_raw)
+            except OverflowError:
+                candidate_saved_at = 0.0
+            if math.isfinite(candidate_saved_at):
+                saved_at = candidate_saved_at
         user_agent = _opt_str(decoded.get("user_agent"), default=DEFAULT_USER_AGENT).strip()
 
         return SessionState(
@@ -191,6 +193,13 @@ class SessionStore:
             saved_at_epoch=saved_at,
         )
 
+    def load_or_none_on_invalid(self) -> SessionState | None:
+        """Load existing session if valid, returning None if corrupt or insecure."""
+        try:
+            return self.load()
+        except EmpowerConfigurationError:
+            return None
+
     def save(self, state: SessionState) -> SessionState:
         """Persist SessionState atomically with owner-only (0600) permissions."""
         clean_base = state.base_url.rstrip("/")
@@ -200,7 +209,7 @@ class SessionStore:
             )
         fingerprint = state.device_fingerprint
         if not fingerprint:
-            existing = self.load()
+            existing = self.load_or_none_on_invalid()
             fingerprint = (
                 existing.device_fingerprint
                 if existing is not None and existing.device_fingerprint
@@ -263,7 +272,11 @@ class SessionStore:
         username_hint: str = "",
     ) -> SessionState:
         """Capture active transport cookies + RPC CSRF/change-id and save to disk."""
-        existing = self.load() if (not device_fingerprint or not username_hint) else None
+        existing = (
+            self.load_or_none_on_invalid()
+            if (not device_fingerprint or not username_hint)
+            else None
+        )
         fp = (
             device_fingerprint
             or (existing.device_fingerprint if existing is not None else "")
