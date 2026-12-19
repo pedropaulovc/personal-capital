@@ -214,3 +214,52 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
     )
     with pytest.raises(CassetteMissError):
         offline.send(missing_req)
+
+    # Second RECORD_ONCE process: reserves synthetic IDs from userAccountIds & balances maps,
+    # avoids remapping synthetic 100002 -> 100001, and never overwrites existing cassettes
+    second_store = CassetteStore(cassette_dir)
+    # Record 2 real accounts in second_store so real 6667890 maps to synthetic 100002
+    second_store.scrubber.scrub_value(
+        [{"userAccountId": 5551234}, {"userAccountId": 6667890}],
+    )
+    second_store.save(
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/account/getHistories",
+        request_payload={"userAccountIds": "[6667890]"},
+        status_code=200,
+        response_headers={"Content-Type": "application/json"},
+        response_body='{"spHeader":{"success":true},"spData":{"histories":[{"balances":{"6667890":99.0,"6667890Annotation":"STALE"}}]}}',
+    )
+    # Fresh RECORD_ONCE session loads cassette -> reserves 100002 -> allocates 100003 for new ID
+    third_store = CassetteStore(cassette_dir)
+    third_live = CountingLiveTransport(
+        HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text='{"spHeader":{"success":true},"spData":{"accounts":[{"userAccountId":7778889}]}}',
+            url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts",
+        )
+    )
+    third_rec = ReplayTransport(
+        mode=CassetteMode.RECORD_ONCE,
+        store=third_store,
+        inner=third_live,
+    )
+    cached_hist = third_rec.send(
+        HttpRequest(
+            method=HttpMethod.POST,
+            url="https://pc-api.empower-retirement.com/api/account/getHistories",
+            payload={"userAccountIds": "[100002]"},
+        )
+    )
+    assert "100002" in cached_hist.text
+    assert third_live.calls == 0
+
+    third_rec.send(
+        HttpRequest(
+            method=HttpMethod.POST,
+            url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts",
+        )
+    )
+    assert third_live.calls == 1
+    assert third_store.scrubber.scrub_value(7778889, field_name="userAccountId") == 100003

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import is_obj_list, is_obj_tuple, is_str_dict
-from personal_capital.enums import IdMappingMode, ScrubScope
+from personal_capital.enums import CassetteMode, IdMappingMode, ScrubScope
 from personal_capital.telemetry import NORMALIZED_SENSITIVE_KEYS, normalize_field_key, redact_text
 
 if TYPE_CHECKING:
@@ -51,16 +51,23 @@ _TRAILING_DIGITS_PATTERN = re.compile(r"\d{4,}")
 _MAX_SLUG_LENGTH = 80
 
 
+def _is_ascii_digits(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit()
+
+
 class FixtureScrubber:
     """In-memory pseudonymous scrubber mapping real upstream IDs to stable synthetic IDs."""
 
     def __init__(self) -> None:
         self._account_id_map: dict[str, int] = {}
         self._assigned_account_ids: set[str] = set()
+        self._next_account_id = 100001
         self._txn_id_map: dict[str, int] = {}
         self._assigned_txn_ids: set[str] = set()
+        self._next_txn_id = 900001
         self._person_id_map: dict[str, str] = {}
         self._assigned_person_ids: set[str] = set()
+        self._next_person_seq = 1
 
     def scrub_value(
         self,
@@ -92,49 +99,16 @@ class FixtureScrubber:
             return _TEXT_PII_FIELDS[norm_field]
 
         if norm_field in _ID_FIELDS_ACCOUNT and isinstance(value, (int, str)):
-            clean_val = str(value).strip()
-            if id_mode == IdMappingMode.PRESERVE_IDS:
-                return clean_val if isinstance(value, str) else value
-            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
-                peeked = self._account_id_map.get(clean_val)
-                if peeked is not None:
-                    return str(peeked) if isinstance(value, str) else peeked
-                return clean_val if isinstance(value, str) else value
-            mapped = self._map_int_id(
-                clean_val,
-                self._account_id_map,
-                self._assigned_account_ids,
-                base=100000,
-            )
-            return str(mapped) if isinstance(value, str) else mapped
+            return self._resolve_account_id(value, id_mode=id_mode)
 
         if norm_field == "useraccountids":
             return self._scrub_account_ids_field(value, scope=scope, id_mode=id_mode)
 
         if norm_field in _ID_FIELDS_TRANSACTION and isinstance(value, (int, str)):
-            clean_val = str(value).strip()
-            if id_mode == IdMappingMode.PRESERVE_IDS:
-                return clean_val if isinstance(value, str) else value
-            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
-                peeked = self._txn_id_map.get(clean_val)
-                if peeked is not None:
-                    return str(peeked) if isinstance(value, str) else peeked
-                return clean_val if isinstance(value, str) else value
-            mapped = self._map_int_id(
-                clean_val,
-                self._txn_id_map,
-                self._assigned_txn_ids,
-                base=900000,
-            )
-            return str(mapped) if isinstance(value, str) else mapped
+            return self._resolve_txn_id(value, id_mode=id_mode)
 
         if norm_field in _ID_FIELDS_PERSON and isinstance(value, (int, str)):
-            clean_val = str(value).strip()
-            if id_mode == IdMappingMode.PRESERVE_IDS:
-                return clean_val
-            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
-                return self._person_id_map.get(clean_val, clean_val)
-            return self._map_person_id(clean_val)
+            return self._resolve_person_id(str(value).strip(), id_mode=id_mode)
 
         if is_str_dict(value):
             return self._scrub_dict(
@@ -179,16 +153,7 @@ class FixtureScrubber:
                 for item in value
             ]
         if isinstance(value, int):
-            if id_mode == IdMappingMode.PRESERVE_IDS:
-                return value
-            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
-                return self._account_id_map.get(str(value), value)
-            return self._map_int_id(
-                str(value),
-                self._account_id_map,
-                self._assigned_account_ids,
-                base=100000,
-            )
+            return self._resolve_account_id(value, id_mode=id_mode)
         if not isinstance(value, str):
             return value
 
@@ -213,36 +178,12 @@ class FixtureScrubber:
                 return json.dumps(scrubbed_items, separators=(",", ":"))
         if "," in stripped:
             parts = [part.strip() for part in stripped.split(",") if part.strip()]
-            if parts and all(part.isdigit() for part in parts):
-                if id_mode == IdMappingMode.PRESERVE_IDS:
-                    return ",".join(parts)
-                if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
-                    return ",".join(str(self._account_id_map.get(p, p)) for p in parts)
-                mapped_parts = [
-                    str(
-                        self._map_int_id(
-                            part,
-                            self._account_id_map,
-                            self._assigned_account_ids,
-                            base=100000,
-                        )
-                    )
-                    for part in parts
-                ]
-                return ",".join(mapped_parts)
-        if stripped.isdigit():
-            if id_mode == IdMappingMode.PRESERVE_IDS:
-                return stripped
-            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
-                return str(self._account_id_map.get(stripped, stripped))
-            return str(
-                self._map_int_id(
-                    stripped,
-                    self._account_id_map,
-                    self._assigned_account_ids,
-                    base=100000,
+            if parts and all(_is_ascii_digits(part) for part in parts):
+                return ",".join(
+                    str(self._resolve_account_id(part, id_mode=id_mode)) for part in parts
                 )
-            )
+        if _is_ascii_digits(stripped):
+            return str(self._resolve_account_id(stripped, id_mode=id_mode))
         return redact_text(value)
 
     def _scrub_dict(
@@ -256,8 +197,8 @@ class FixtureScrubber:
         result: dict[str, Any] = {}
         for raw_key, raw_val in mapping.items():
             key_str = str(raw_key)
-            if parent_field == "balances" and id_mode == IdMappingMode.REMAP_IDS:
-                mapped_key = self._scrub_balance_map_key(key_str)
+            if parent_field == "balances" and id_mode != IdMappingMode.PRESERVE_IDS:
+                mapped_key = self._scrub_balance_map_key(key_str, id_mode=id_mode)
                 result[mapped_key] = self.scrub_value(
                     raw_val,
                     field_name=mapped_key,
@@ -275,26 +216,15 @@ class FixtureScrubber:
             )
         return result
 
-    def _scrub_balance_map_key(self, key: str) -> str:
+    def _scrub_balance_map_key(self, key: str, *, id_mode: IdMappingMode) -> str:
         if key.endswith("Annotation"):
             raw_id = key[: -len("Annotation")]
-            if raw_id.isdigit():
-                mapped = self._map_int_id(
-                    raw_id,
-                    self._account_id_map,
-                    self._assigned_account_ids,
-                    base=100000,
-                )
+            if _is_ascii_digits(raw_id):
+                mapped = self._resolve_account_id(raw_id, id_mode=id_mode)
                 return f"{mapped}Annotation"
             return key
-        if key.isdigit():
-            mapped = self._map_int_id(
-                key,
-                self._account_id_map,
-                self._assigned_account_ids,
-                base=100000,
-            )
-            return str(mapped)
+        if _is_ascii_digits(key):
+            return str(self._resolve_account_id(key, id_mode=id_mode))
         return key
 
     def _scrub_string(self, text: str, *, norm_field: str) -> str:
@@ -303,78 +233,107 @@ class FixtureScrubber:
             return _TRAILING_DIGITS_PATTERN.sub("0000", cleaned)
         return cleaned
 
+    def _resolve_account_id(self, value: int | str, *, id_mode: IdMappingMode) -> int | str:
+        resolved, self._next_account_id = self._resolve_int_id(
+            value,
+            table=self._account_id_map,
+            assigned_set=self._assigned_account_ids,
+            next_id=self._next_account_id,
+            id_mode=id_mode,
+        )
+        return resolved
+
+    def _resolve_txn_id(self, value: int | str, *, id_mode: IdMappingMode) -> int | str:
+        resolved, self._next_txn_id = self._resolve_int_id(
+            value,
+            table=self._txn_id_map,
+            assigned_set=self._assigned_txn_ids,
+            next_id=self._next_txn_id,
+            id_mode=id_mode,
+        )
+        return resolved
+
     @staticmethod
-    def _map_int_id(
-        raw_id: str,
+    def _resolve_int_id(
+        value: int | str,
+        *,
         table: dict[str, int],
         assigned_set: set[str],
-        *,
-        base: int,
-    ) -> int:
-        if raw_id in assigned_set:
-            return int(raw_id)
-        existing = table.get(raw_id)
-        if existing is not None:
-            return existing
-        assigned = base + len(table) + 1
-        while str(assigned) in assigned_set:
-            assigned += 1
-        table[raw_id] = assigned
-        assigned_set.add(str(assigned))
-        return assigned
+        next_id: int,
+        id_mode: IdMappingMode,
+    ) -> tuple[int | str, int]:
+        clean = str(value).strip()
+        if id_mode == IdMappingMode.PRESERVE_IDS:
+            return (clean if isinstance(value, str) else value), next_id
+        if id_mode == IdMappingMode.REGISTER_LOADED_IDS:
+            if _is_ascii_digits(clean):
+                assigned_set.add(clean)
+                numeric = int(clean)
+                if numeric >= next_id:
+                    next_id = numeric + 1
+            return (clean if isinstance(value, str) else value), next_id
+        if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
+            peeked = table.get(clean)
+            if peeked is None:
+                return (clean if isinstance(value, str) else value), next_id
+            return (str(peeked) if isinstance(value, str) else peeked), next_id
 
-    def _map_person_id(self, raw_id: str) -> str:
-        if raw_id in self._assigned_person_ids:
-            return raw_id
-        existing = self._person_id_map.get(raw_id)
+        # IdMappingMode.REMAP_IDS
+        if clean in assigned_set and _is_ascii_digits(clean):
+            mapped = int(clean)
+        else:
+            existing = table.get(clean)
+            if existing is not None:
+                mapped = existing
+            else:
+                while str(next_id) in assigned_set:
+                    next_id += 1
+                mapped = next_id
+                next_id += 1
+                table[clean] = mapped
+                assigned_set.add(str(mapped))
+        return (str(mapped) if isinstance(value, str) else mapped), next_id
+
+    def _resolve_person_id(self, clean_id: str, *, id_mode: IdMappingMode) -> str:
+        if id_mode == IdMappingMode.PRESERVE_IDS:
+            return clean_id
+        if id_mode == IdMappingMode.REGISTER_LOADED_IDS:
+            if clean_id:
+                self._assigned_person_ids.add(clean_id)
+                if clean_id.startswith("person-"):
+                    suffix = clean_id[len("person-") :]
+                    if _is_ascii_digits(suffix):
+                        seq = int(suffix)
+                        if seq >= self._next_person_seq:
+                            self._next_person_seq = seq + 1
+            return clean_id
+        if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
+            return self._person_id_map.get(clean_id, clean_id)
+        if clean_id in self._assigned_person_ids:
+            return clean_id
+        existing = self._person_id_map.get(clean_id)
         if existing is not None:
             return existing
-        seq = len(self._person_id_map) + 1
-        assigned = f"person-{seq:03d}"
-        while assigned in self._assigned_person_ids:
-            seq += 1
-            assigned = f"person-{seq:03d}"
-        self._person_id_map[raw_id] = assigned
+        while f"person-{self._next_person_seq:03d}" in self._assigned_person_ids:
+            self._next_person_seq += 1
+        assigned = f"person-{self._next_person_seq:03d}"
+        self._next_person_seq += 1
+        self._person_id_map[clean_id] = assigned
         self._assigned_person_ids.add(assigned)
         return assigned
 
-    def register_loaded_synthetic_ids(self, value: Any, *, field_name: str = "") -> None:
+    def register_loaded_synthetic_ids(
+        self,
+        value: Any,
+        *,
+        scope: ScrubScope = ScrubScope.RESPONSE,
+    ) -> None:
         """Reserve already-scrubbed synthetic IDs loaded from cached cassettes."""
-        norm = normalize_field_key(field_name)
-        if (
-            norm in _ID_FIELDS_ACCOUNT
-            and isinstance(value, (int, str))
-            and not isinstance(value, bool)
-        ):
-            clean = str(value).strip()
-            if clean.isdigit():
-                self._assigned_account_ids.add(clean)
-            return
-        if (
-            norm in _ID_FIELDS_TRANSACTION
-            and isinstance(value, (int, str))
-            and not isinstance(value, bool)
-        ):
-            clean = str(value).strip()
-            if clean.isdigit():
-                self._assigned_txn_ids.add(clean)
-            return
-        if (
-            norm in _ID_FIELDS_PERSON
-            and isinstance(value, (int, str))
-            and not isinstance(value, bool)
-        ):
-            clean = str(value).strip()
-            if clean:
-                self._assigned_person_ids.add(clean)
-            return
-        if is_str_dict(value):
-            for k, v in value.items():
-                self.register_loaded_synthetic_ids(v, field_name=str(k))
-            return
-        if is_obj_list(value) or is_obj_tuple(value):
-            for item in value:
-                self.register_loaded_synthetic_ids(item, field_name=field_name)
+        self.scrub_value(
+            value,
+            scope=scope,
+            id_mode=IdMappingMode.REGISTER_LOADED_IDS,
+        )
 
 
 _STATELESS_KEY_SCRUBBER = FixtureScrubber()
@@ -548,9 +507,9 @@ class CassetteStore:
         headers = {k: str(v) for k, v in headers_raw.items()} if is_str_dict(headers_raw) else {}
         req_raw = decoded.get("request_payload")
         req_payload: dict[str, Any] = dict(req_raw) if is_str_dict(req_raw) else {}
-        self._scrubber.register_loaded_synthetic_ids(req_payload)
+        self._scrubber.register_loaded_synthetic_ids(req_payload, scope=ScrubScope.REQUEST)
         if response_json is not None:
-            self._scrubber.register_loaded_synthetic_ids(response_json)
+            self._scrubber.register_loaded_synthetic_ids(response_json, scope=ScrubScope.RESPONSE)
         return CassetteEntry(
             key=str(decoded.get("key", key)),
             method=str(decoded.get("method", "POST")),
@@ -571,6 +530,7 @@ class CassetteStore:
         status_code: int,
         response_headers: dict[str, str],
         response_body: str,
+        mode: CassetteMode = CassetteMode.RECORD_OVERWRITE,
     ) -> CassetteEntry:
         self._directory.mkdir(parents=True, exist_ok=True)
         clean_url = redact_text(url)
@@ -584,6 +544,11 @@ class CassetteStore:
                 normalized_payload=scrubbed_payload_dict,
             )
         )
+        target = self.path_for_key(resolved_key)
+        if mode == CassetteMode.RECORD_ONCE and target.exists():
+            existing = self.load(resolved_key)
+            if existing is not None:
+                return existing
         scrubbed_headers: dict[str, str] = {}
         for h_key, h_val in response_headers.items():
             if normalize_field_key(h_key) in ("setcookie", "cfray"):
@@ -614,7 +579,6 @@ class CassetteStore:
         if response_json is None:
             record["response_body"] = scrubbed_body
 
-        target = self.path_for_key(resolved_key)
         target.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return CassetteEntry(
             key=resolved_key,

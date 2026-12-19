@@ -154,3 +154,17 @@ def test_unexpected_html_on_200_rpc_trips_breaker() -> None:
         breaker.inspect_rpc_response("/newaccount/getAccounts2", resp)
 
     assert breaker.snapshot().reason == CircuitTripReason.UNEXPECTED_HTML_CHALLENGE
+
+    # 202 WAF HTML interstitial is also rejected by is_recordable_response and trips breaker
+    from personal_capital.circuit_breaker import is_recordable_response
+
+    resp_202 = HttpResponse(
+        status_code=202,
+        headers={"Content-Type": "text/html"},
+        text="<html><body>Interstitial</body></html>",
+        url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+    )
+    assert not is_recordable_response(
+        resp_202,
+        url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+    )

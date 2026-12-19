@@ -71,6 +71,19 @@ def _same_origin(page_url: str, target_url: str) -> bool:
     return p1.scheme.lower() == p2.scheme.lower() and p1.netloc.lower() == p2.netloc.lower()
 
 
+def _extract_empower_cookie_domains(ctx: Any) -> set[str]:
+    empower_domains: set[str] = set()
+    raw_cookies: list[dict[str, Any]] = list(ctx.cookies())
+    for item in raw_cookies:
+        dom = str(item.get("domain") or "")
+        clean = dom.lstrip(".").lower()
+        if clean in ("empower-retirement.com", "personalcapital.com") or clean.endswith(
+            (".empower-retirement.com", ".personalcapital.com")
+        ):
+            empower_domains.add(dom)
+    return empower_domains
+
+
 class PlaywrightFetchTransport:
     """Executes HTTP calls via window.fetch inside a headed Playwright browser context.
 
@@ -185,6 +198,7 @@ class PlaywrightFetchTransport:
             "omit"
             if request.method == HttpMethod.GET
             and request.cookie_isolation == CookieIsolation.ISOLATED_IF_AUTHENTICATED
+            and bool(_extract_empower_cookie_domains(page.context))
             else "include"
         )
         try:
@@ -280,15 +294,7 @@ class PlaywrightFetchTransport:
         ctx: Any = self._page.context if self._page is not None else self._context
         if ctx is None:
             return
-        empower_domains: set[str] = set()
-        raw_cookies: list[dict[str, Any]] = list(ctx.cookies())
-        for item in raw_cookies:
-            dom = str(item.get("domain") or "")
-            clean = dom.lstrip(".").lower()
-            if clean in ("empower-retirement.com", "personalcapital.com") or clean.endswith(
-                (".empower-retirement.com", ".personalcapital.com")
-            ):
-                empower_domains.add(dom)
+        empower_domains = _extract_empower_cookie_domains(ctx)
         if not empower_domains:
             return
         for dom in empower_domains:

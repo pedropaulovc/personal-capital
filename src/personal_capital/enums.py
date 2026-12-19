@@ -242,10 +242,11 @@ class ScrubScope(StrEnum):
 
 
 class IdMappingMode(StrEnum):
-    """Controls whether FixtureScrubber remaps real IDs, peeks existing maps, or preserves IDs."""
+    """Controls whether FixtureScrubber remaps, peeks, registers, or preserves IDs."""
 
     REMAP_IDS = "remap_ids"
     PEEK_EXISTING_IDS = "peek_existing_ids"
+    REGISTER_LOADED_IDS = "register_loaded_ids"
     PRESERVE_IDS = "preserve_ids"
 
 

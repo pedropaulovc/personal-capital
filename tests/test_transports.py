@@ -174,6 +174,18 @@ def test_playwright_fetch_transport_and_raw_json_rpc() -> None:
     )
     assert resp.status_code == 200
     assert fake_page.last_eval_args["body"] == "csrf=abc"
+    assert fake_page.last_eval_args["credentialsMode"] == "include"
+
+    # Authenticated Empower cookie triggers credentialsMode="omit" on isolated landing GET
+    pw_transport.send(
+        HttpRequest(
+            method=HttpMethod.GET,
+            url="https://pc-api.empower-retirement.com/page/login/goHome",
+            encoding=PayloadEncoding.EMPTY,
+            cookie_isolation=CookieIsolation.ISOLATED_IF_AUTHENTICATED,
+        )
+    )
+    assert fake_page.last_eval_args["credentialsMode"] == "omit"
 
     # Empty import_cookies / clear_cookies clears Empower cookies without touching third-party ones
     fake_page.context.add_cookies(
@@ -182,6 +194,17 @@ def test_playwright_fetch_transport_and_raw_json_rpc() -> None:
     pw_transport.import_cookies(())
     remaining = pw_transport.export_cookies()
     assert [c.name for c in remaining] == ["other"]
+
+    # Unauthenticated context (even with third-party cookies) uses credentialsMode="include"
+    pw_transport.send(
+        HttpRequest(
+            method=HttpMethod.GET,
+            url="https://pc-api.empower-retirement.com/page/login/goHome",
+            encoding=PayloadEncoding.EMPTY,
+            cookie_isolation=CookieIsolation.ISOLATED_IF_AUTHENTICATED,
+        )
+    )
+    assert fake_page.last_eval_args["credentialsMode"] == "include"
     pw_transport.close()
 
     # Unopened PlaywrightFetchTransport.clear_cookies() must be a safe no-op (no browser launch)
@@ -216,9 +239,11 @@ def test_playwright_fetch_transport_and_raw_json_rpc() -> None:
     )
     assert auth_json["idToken"] == "jwt-123"
 
-    curl_tr = CurlCffiTransport()
+    curl_tr = CurlCffiTransport(frontend_origin="https://custom.empower-retirement.com")
     try:
         live_rpc = RpcClient(curl_tr)
+        # Default base_url preserves custom frontend_origin
+        assert curl_tr.frontend_origin == "https://custom.empower-retirement.com"
         live_rpc.set_base_url("https://home.personalcapital.com")
         assert live_rpc.base_url == "https://home.personalcapital.com"
         assert curl_tr.frontend_origin == "https://home.personalcapital.com"

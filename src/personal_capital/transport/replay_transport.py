@@ -143,6 +143,7 @@ class ReplayTransport:
                 status_code=live_resp.status_code,
                 response_headers=live_resp.headers,
                 response_body=live_resp.text,
+                mode=self._mode,
             )
         return live_resp
 
