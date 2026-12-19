@@ -1337,17 +1337,22 @@ def test_authenticate_username_mismatch_query_920_and_bad_sms_code(tmp_path: Pat
         err_svc.keepalive()
     assert err_rpc.csrf == ""
 
-    # 3) parse_dotenv_file preserves '#' inside quotes and treats 'KEY= # comment' as empty
+    # 3) parse_dotenv_file preserves '#' and Windows backslashes inside quotes, preserves
+    # unclosed leading quotes, and treats 'KEY= # comment' as empty
     tricky_env = tmp_path / "tricky.env"
     tricky_env.write_text(
-        'EMPOWER_PASSWORD="pw # hash inside" # trailing comment\n'
+        'EMPOWER_PASSWORD="pw # hash \\\\ and \\"quote\\"" # trailing comment\n'
+        'WIN_PATH="C:\\Users\\alice\\.personal-capital\\session.json"\n'
+        "UNCLOSED_QUOTE='p@ssword\n"
         "EMPTY_KEY= # inline comment only\n"
         "PC_SESSION_PATH=/first/path\n"
         "PC_SESSION_PATH=/second/path\n",
         encoding="utf-8",
     )
     parsed_tricky = parse_dotenv_file(tricky_env)
-    assert parsed_tricky["EMPOWER_PASSWORD"] == "pw # hash inside"
+    assert parsed_tricky["EMPOWER_PASSWORD"] == 'pw # hash \\ and "quote"'
+    assert parsed_tricky["WIN_PATH"] == r"C:\Users\alice\.personal-capital\session.json"
+    assert parsed_tricky["UNCLOSED_QUOTE"] == "'p@ssword"
     assert parsed_tricky["EMPTY_KEY"] == ""
     assert parsed_tricky["PC_SESSION_PATH"] == "/second/path"
 

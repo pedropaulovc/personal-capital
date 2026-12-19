@@ -17,9 +17,14 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from personal_capital._typing import is_obj_list, is_str_dict
-from personal_capital.enums import CookieSecurity, EndpointSafety, HeaderStatus
+from personal_capital.enums import (
+    CookieSecurity,
+    EndpointSafety,
+    HeaderStatus,
+    UnknownRoutePolicy,
+)
 from personal_capital.exceptions import EmpowerAuthError, EmpowerConfigurationError
-from personal_capital.routes import lookup_route
+from personal_capital.routes import lookup_route, normalize_rpc_path
 from personal_capital.rpc import parse_sp_header
 from personal_capital.session import (
     CLOUDFLARE_COOKIE_PREFIXES,
@@ -582,21 +587,22 @@ def _decode_har_response_text(content_obj: dict[str, Any]) -> str:
     if not isinstance(raw_text, str) or not raw_text.strip():
         return ""
     if str(content_obj.get("encoding") or "").strip().lower() != "base64":
-        return raw_text.strip()
+        return raw_text.lstrip("\ufeff").strip()
     try:
-        return base64.b64decode(raw_text).decode("utf-8", errors="replace").strip()
+        return base64.b64decode(raw_text).decode("utf-8-sig", errors="replace").strip()
     except (ValueError, binascii.Error):
         return ""
 
 
 def _evaluate_har_entry(entry: dict[str, Any], api_path: str) -> _HarEntryDisposition:
-    lower_path = api_path.lower().rstrip("/")
-    if lower_path == "/api/login/logout":
-        return _HarEntryDisposition.SKIP
     try:
-        spec = lookup_route(api_path)
+        norm_path = normalize_rpc_path(api_path)
     except EmpowerConfigurationError:
         return _HarEntryDisposition.SKIP
+    lower_norm = norm_path.lower()
+    if lower_norm == "/login/logout" or lower_norm.startswith(("/auth/", "/credential/")):
+        return _HarEntryDisposition.SKIP
+    spec = lookup_route(norm_path, unknown_policy=UnknownRoutePolicy.BLOCK_UNCATALOGED)
     if spec is not None and spec.safety == EndpointSafety.AUTH_FLOW:
         return _HarEntryDisposition.SKIP
 
@@ -625,7 +631,7 @@ def _evaluate_har_entry(entry: dict[str, Any], api_path: str) -> _HarEntryDispos
     parsed_hdr = parse_sp_header(sp_hdr)
     if parsed_hdr.status != HeaderStatus.SUCCESS:
         return _HarEntryDisposition.SKIP
-    if parsed_hdr.auth_level not in (None, "SESSION_AUTHENTICATED"):
+    if parsed_hdr.auth_level != "SESSION_AUTHENTICATED":
         return _HarEntryDisposition.SKIP
     return _HarEntryDisposition.ACCEPT
 

@@ -99,6 +99,13 @@ def sanitize_session_cookies(
     return tuple(sanitized)
 
 
+def _strip_unquoted_dotenv_comment(stripped: str) -> str:
+    match = re.search(r"\s+#", stripped)
+    if match is not None:
+        return stripped[: match.start()].strip()
+    return stripped
+
+
 def _parse_dotenv_value(raw_val: str) -> str:
     stripped = raw_val.strip()
     if not stripped or stripped.startswith("#"):
@@ -110,18 +117,22 @@ def _parse_dotenv_value(raw_val: str) -> str:
         while idx < len(stripped):
             ch = stripped[idx]
             if quote == '"' and ch == "\\" and idx + 1 < len(stripped):
-                chars.append(stripped[idx + 1])
-                idx += 2
+                nxt = stripped[idx + 1]
+                if nxt in ('"', "\\"):
+                    chars.append(nxt)
+                    idx += 2
+                    continue
+                chars.append(ch)
+                idx += 1
                 continue
             if ch == quote:
-                return "".join(chars)
+                trailing = stripped[idx + 1 :].strip()
+                if not trailing or trailing.startswith("#"):
+                    return "".join(chars)
+                break
             chars.append(ch)
             idx += 1
-        return "".join(chars)
-    match = re.search(r"\s+#", stripped)
-    if match is not None:
-        return stripped[: match.start()].strip()
-    return stripped
+    return _strip_unquoted_dotenv_comment(stripped)
 
 
 def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:

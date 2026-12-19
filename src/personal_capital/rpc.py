@@ -654,6 +654,7 @@ class RpcClient:
     def _raise_for_failed_header(self, route: RouteSpec, header: SpHeader) -> None:
         for err in header.errors:
             if str(err.code) == _MIGRATION_ERROR_CODE or "migrated" in err.message.lower():
+                self._csrf = ""
                 raise AccountMigratedError(
                     f"{route.path}: {err.message}",
                     destination_url=header.destination_url,
