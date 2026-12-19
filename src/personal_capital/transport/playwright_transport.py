@@ -71,15 +71,21 @@ def _same_origin(page_url: str, target_url: str) -> bool:
     return p1.scheme.lower() == p2.scheme.lower() and p1.netloc.lower() == p2.netloc.lower()
 
 
+def _empower_site_family(host: str) -> str | None:
+    clean = host.strip().lstrip(".").lower()
+    if clean == "empower-retirement.com" or clean.endswith(".empower-retirement.com"):
+        return "empower-retirement.com"
+    if clean == "personalcapital.com" or clean.endswith(".personalcapital.com"):
+        return "personalcapital.com"
+    return None
+
+
 def _extract_empower_cookie_domains(ctx: Any) -> set[str]:
     empower_domains: set[str] = set()
     raw_cookies: list[dict[str, Any]] = list(ctx.cookies())
     for item in raw_cookies:
         dom = str(item.get("domain") or "")
-        clean = dom.lstrip(".").lower()
-        if clean in ("empower-retirement.com", "personalcapital.com") or clean.endswith(
-            (".empower-retirement.com", ".personalcapital.com")
-        ):
+        if _empower_site_family(dom) is not None:
             empower_domains.add(dom)
     return empower_domains
 
@@ -92,10 +98,8 @@ def _resolve_fetch_credentials_mode(ctx: Any, request: HttpRequest) -> str:
         return "include"
 
     target_host = (urlparse(request.url).hostname or "").strip().lower().lstrip(".")
-    target_is_empower = target_host in (
-        "empower-retirement.com",
-        "personalcapital.com",
-    ) or target_host.endswith((".empower-retirement.com", ".personalcapital.com"))
+    if not target_host:
+        return "include"
 
     raw_cookies: list[dict[str, Any]] = list(ctx.cookies())
     for item in raw_cookies:
@@ -107,11 +111,6 @@ def _resolve_fetch_credentials_mode(ctx: Any, request: HttpRequest) -> str:
             continue
         dom = str(item.get("domain") or "").strip().lstrip(".").lower()
         if dom and (target_host == dom or target_host.endswith(f".{dom}")):
-            return "omit"
-        if target_is_empower and (
-            dom in ("empower-retirement.com", "personalcapital.com")
-            or dom.endswith((".empower-retirement.com", ".personalcapital.com"))
-        ):
             return "omit"
     return "include"
 

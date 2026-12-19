@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -162,14 +162,29 @@ def test_unknown_route_policy_blocking(tmp_path: Path) -> None:
         rpc.call("/experimental/brandNewEndpoint")
 
     # CassetteMissError flows cleanly through RpcClient telemetry error recording
+    from personal_capital._typing import is_str_dict
+    from personal_capital.telemetry import build_telemetry
+
+    recorded_outcomes: list[dict[str, Any]] = []
+    instruments = build_telemetry()
+    orig_add = instruments.rpc_requests.add
+
+    def _capture_add(amount: int | float, attributes: Any = None, context: Any = None) -> None:
+        if is_str_dict(attributes):
+            recorded_outcomes.append(dict(attributes))
+        orig_add(amount, attributes, context)
+
+    instruments.rpc_requests.add = _capture_add  # type: ignore[method-assign]
     miss_rpc = RpcClient(
         ReplayTransport(
             mode=CassetteMode.REPLAY_ONLY,
             store=CassetteStore(tmp_path / "empty_cassettes"),
-        )
+        ),
+        telemetry=instruments,
     )
     with pytest.raises(CassetteMissError):
         miss_rpc.call("/newaccount/getAccounts2")
+    assert any(attrs.get("pc.outcome") == "cassette_miss" for attrs in recorded_outcomes)
 
 
 def test_cli_routes_and_mcp_routes_tool(capsys: CaptureFixture[str]) -> None:

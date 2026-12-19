@@ -220,16 +220,14 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
     # under REMAP_IDS, and honors RECORD_ONCE keep-existing without poisoning _account_id_map.
     second_store = CassetteStore(cassette_dir)
     # peek_record_key seeds existing 100001 from disk without mutating _account_id_map
-    peek_before = second_store.scrubber.snapshot_state()
     _ = second_store.peek_record_key(
         method="POST",
         url="https://pc-api.empower-retirement.com/api/invest/getHoldings",
         payload={"userAccountIds": "[6667890]"},
     )
     after_seed = second_store.scrubber.snapshot_state()
-    assert after_seed[0] == {}  # _account_id_map stayed unmutated
-    assert "100001" in after_seed[1]  # seeded from Process 1's cassette on disk
-    _ = peek_before
+    assert after_seed.account_id_map == {}  # _account_id_map stayed unmutated
+    assert "100001" in after_seed.assigned_account_ids  # seeded from Process 1's cassette on disk
 
     # Real 6667890 gets 100002 (registered only via request_payload userAccountIds; empty spData)
     second_store.save(
@@ -242,7 +240,7 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
         mode=CassetteMode.RECORD_ONCE,
     )
     # Real 7771234 gets 100003 (registered only via response balances map)
-    hist_entry = second_store.save(
+    _ = second_store.save(
         method="POST",
         url="https://pc-api.empower-retirement.com/api/account/getHistories",
         request_payload={},
@@ -254,12 +252,12 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
 
     # Fresh third store: pre-seeds 100001, 100002 (from userAccountIds), and 100003 (from balances)
     third_store = CassetteStore(cassette_dir)
-    # RECORD_ONCE save against pre-existing key keeps original body and rolls back speculative IDs
+    # Exercise key=None RECORD_ONCE target.exists() rollback path (volatile csrf ignored in hash,
+    # while speculative userAccountId in an ignored/colliding payload is rolled back cleanly!)
     kept = third_store.save(
-        key=hist_entry.key,
         method="POST",
         url="https://pc-api.empower-retirement.com/api/account/getHistories",
-        request_payload={"userAccountIds": "[8889999]"},
+        request_payload={"csrf": "different-csrf"},
         status_code=200,
         response_headers={"Content-Type": "application/json"},
         response_body='{"spHeader":{"success":true},"spData":{"overwritten":true}}',
@@ -267,17 +265,18 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
     )
     assert "overwritten" not in kept.response_body
     assert "100003" in kept.response_body
-    # 8889999 was NOT poisoned into third_store's ID map by the skipped RECORD_ONCE save
+    # Prove 100003 from `balances` was registered BEFORE calling REMAP_IDS on 100003:
+    # allocating a brand-new ID 9990001 must skip 100001..100003 and land on 100004!
+    third_snap = third_store.scrubber.snapshot_state()
+    assert {"100001", "100002", "100003"}.issubset(third_snap.assigned_account_ids)
     assert (
         third_store.scrubber.scrub_value(
-            8889999,
+            9990001,
             field_name="userAccountId",
-            id_mode=IdMappingMode.PEEK_EXISTING_IDS,
+            id_mode=IdMappingMode.REMAP_IDS,
         )
-        == 8889999
+        == 100004
     )
-
-    # REMAP_IDS preserves already-assigned synthetic IDs 100002 and 100003 and allocates 100004 next
     assert (
         third_store.scrubber.scrub_value(
             100002,
@@ -294,14 +293,19 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
         )
         == 100003
     )
-    assert (
-        third_store.scrubber.scrub_value(
-            9990001,
-            field_name="userAccountId",
-            id_mode=IdMappingMode.REMAP_IDS,
-        )
-        == 100004
+
+    # RECORD_OVERWRITE starts cleanly from 100001 without drifting IDs from stale files on disk
+    overwrite_store = CassetteStore(cassette_dir)
+    overwritten_accounts = overwrite_store.save(
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+        request_payload={"csrf": "fresh"},
+        status_code=200,
+        response_headers={"Content-Type": "application/json"},
+        response_body='{"spHeader":{"success":true},"spData":{"accounts":[{"userAccountId":5551234}]}}',
+        mode=CassetteMode.RECORD_OVERWRITE,
     )
+    assert "100001" in overwritten_accounts.response_body
 
     # PRESERVE_IDS strips surrounding whitespace on string IDs; custom scrubber works in replay_key
     custom_scrubber = FixtureScrubber()

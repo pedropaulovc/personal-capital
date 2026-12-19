@@ -52,6 +52,21 @@ _TRAILING_DIGITS_PATTERN = re.compile(r"\d{4,}")
 _MAX_SLUG_LENGTH = 80
 
 
+@dataclass(frozen=True, slots=True)
+class ScrubberSnapshot:
+    """Point-in-time snapshot of FixtureScrubber ID mapping tables."""
+
+    account_id_map: dict[str, int]
+    assigned_account_ids: frozenset[str]
+    next_account_id: int
+    txn_id_map: dict[str, int]
+    assigned_txn_ids: frozenset[str]
+    next_txn_id: int
+    person_id_map: dict[str, str]
+    assigned_person_ids: frozenset[str]
+    next_person_seq: int
+
+
 def _is_ascii_digits(text: str) -> bool:
     return bool(text) and text.isascii() and text.isdigit()
 
@@ -324,67 +339,31 @@ class FixtureScrubber:
         self._assigned_person_ids.add(assigned)
         return assigned
 
-    def snapshot_state(
-        self,
-    ) -> tuple[
-        dict[str, int],
-        set[str],
-        int,
-        dict[str, int],
-        set[str],
-        int,
-        dict[str, str],
-        set[str],
-        int,
-    ]:
+    def snapshot_state(self) -> ScrubberSnapshot:
         """Capture a point-in-time snapshot of all in-memory ID mapping tables."""
-        return (
-            dict(self._account_id_map),
-            set(self._assigned_account_ids),
-            self._next_account_id,
-            dict(self._txn_id_map),
-            set(self._assigned_txn_ids),
-            self._next_txn_id,
-            dict(self._person_id_map),
-            set(self._assigned_person_ids),
-            self._next_person_seq,
+        return ScrubberSnapshot(
+            account_id_map=dict(self._account_id_map),
+            assigned_account_ids=frozenset(self._assigned_account_ids),
+            next_account_id=self._next_account_id,
+            txn_id_map=dict(self._txn_id_map),
+            assigned_txn_ids=frozenset(self._assigned_txn_ids),
+            next_txn_id=self._next_txn_id,
+            person_id_map=dict(self._person_id_map),
+            assigned_person_ids=frozenset(self._assigned_person_ids),
+            next_person_seq=self._next_person_seq,
         )
 
-    def restore_state(
-        self,
-        snapshot: tuple[
-            dict[str, int],
-            set[str],
-            int,
-            dict[str, int],
-            set[str],
-            int,
-            dict[str, str],
-            set[str],
-            int,
-        ],
-    ) -> None:
+    def restore_state(self, snapshot: ScrubberSnapshot) -> None:
         """Restore in-memory ID mapping tables from a prior snapshot."""
-        (
-            acct_map,
-            acct_set,
-            next_acct,
-            txn_map,
-            txn_set,
-            next_txn,
-            person_map,
-            person_set,
-            next_person,
-        ) = snapshot
-        self._account_id_map = dict(acct_map)
-        self._assigned_account_ids = set(acct_set)
-        self._next_account_id = next_acct
-        self._txn_id_map = dict(txn_map)
-        self._assigned_txn_ids = set(txn_set)
-        self._next_txn_id = next_txn
-        self._person_id_map = dict(person_map)
-        self._assigned_person_ids = set(person_set)
-        self._next_person_seq = next_person
+        self._account_id_map = dict(snapshot.account_id_map)
+        self._assigned_account_ids = set(snapshot.assigned_account_ids)
+        self._next_account_id = snapshot.next_account_id
+        self._txn_id_map = dict(snapshot.txn_id_map)
+        self._assigned_txn_ids = set(snapshot.assigned_txn_ids)
+        self._next_txn_id = snapshot.next_txn_id
+        self._person_id_map = dict(snapshot.person_id_map)
+        self._assigned_person_ids = set(snapshot.assigned_person_ids)
+        self._next_person_seq = snapshot.next_person_seq
 
     def register_loaded_synthetic_ids(
         self,
@@ -401,7 +380,6 @@ class FixtureScrubber:
         value: Any,
         *,
         field_name: str = "",
-        parent_field: str = "",
     ) -> None:
         if value is None or isinstance(value, bool):
             return
@@ -426,14 +404,14 @@ class FixtureScrubber:
         if is_str_dict(value):
             for raw_key, raw_val in value.items():
                 key_str = str(raw_key)
-                if parent_field == "balances":
+                if norm_field == "balances":
                     self._scrub_balance_map_key(key_str, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
-                self._walk_register_ids(raw_val, field_name=key_str, parent_field=norm_field)
+                self._walk_register_ids(raw_val, field_name=key_str)
             return
 
         if is_obj_list(value) or is_obj_tuple(value):
             for item in value:
-                self._walk_register_ids(item, field_name=field_name, parent_field=norm_field)
+                self._walk_register_ids(item, field_name=field_name)
 
     def _register_account_ids_field(self, value: Any) -> None:
         if is_obj_list(value) or is_obj_tuple(value):
@@ -540,6 +518,7 @@ class CassetteStore:
         self._directory = directory
         self._scrubber = scrubber if scrubber is not None else FixtureScrubber()
         self._seeded_files: set[Path] = set()
+        self._initial_scan_done = 0
 
     @property
     def directory(self) -> Path:
@@ -553,18 +532,21 @@ class CassetteStore:
         return self._directory / f"{key}.json"
 
     def _seed_existing_cassettes(self) -> None:
+        if self._initial_scan_done:
+            return
+        self._initial_scan_done = 1
         if not self._directory.is_dir():
             return
         for candidate in sorted(self._directory.glob("*.json")):
             if candidate in self._seeded_files:
                 continue
-            self._seeded_files.add(candidate)
             try:
                 decoded: object = json.loads(candidate.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if not is_str_dict(decoded):
                 continue
+            self._seeded_files.add(candidate)
             req_raw = decoded.get("request_payload")
             if is_str_dict(req_raw):
                 self._scrubber.register_loaded_synthetic_ids(req_raw, scope=ScrubScope.REQUEST)
@@ -574,7 +556,6 @@ class CassetteStore:
 
     def scrub_request_payload(self, payload: dict[str, Any] | None) -> dict[str, Any]:
         """Scrub a request payload using the store's in-memory relational ID mapper."""
-        self._seed_existing_cassettes()
         scrubbed = self._scrubber.scrub_value(
             payload or {},
             scope=ScrubScope.REQUEST,
@@ -662,10 +643,14 @@ class CassetteStore:
         headers = {k: str(v) for k, v in headers_raw.items()} if is_str_dict(headers_raw) else {}
         req_raw = decoded.get("request_payload")
         req_payload: dict[str, Any] = dict(req_raw) if is_str_dict(req_raw) else {}
-        self._seeded_files.add(target)
-        self._scrubber.register_loaded_synthetic_ids(req_payload, scope=ScrubScope.REQUEST)
-        if response_json is not None:
-            self._scrubber.register_loaded_synthetic_ids(response_json, scope=ScrubScope.RESPONSE)
+        if target not in self._seeded_files:
+            self._seeded_files.add(target)
+            self._scrubber.register_loaded_synthetic_ids(req_payload, scope=ScrubScope.REQUEST)
+            if response_json is not None:
+                self._scrubber.register_loaded_synthetic_ids(
+                    response_json,
+                    scope=ScrubScope.RESPONSE,
+                )
         return CassetteEntry(
             key=str(decoded.get("key", key)),
             method=str(decoded.get("method", "POST")),
@@ -694,16 +679,18 @@ class CassetteStore:
                 f"got {mode.value!r}."
             )
         self._directory.mkdir(parents=True, exist_ok=True)
-        self._seed_existing_cassettes()
-        if mode == CassetteMode.RECORD_ONCE and key is not None:
-            explicit_target = self.path_for_key(key)
-            if explicit_target.exists():
-                existing = self.load(key)
-                if existing is not None:
-                    return existing
+        if mode == CassetteMode.RECORD_ONCE:
+            self._seed_existing_cassettes()
+            if key is not None:
+                explicit_target = self.path_for_key(key)
+                if explicit_target.exists():
+                    existing = self.load(key)
+                    if existing is not None:
+                        return existing
 
         clean_url = redact_text(url)
         prior_scrubber_state = self._scrubber.snapshot_state()
+        prior_seeded = set(self._seeded_files)
         scrubbed_payload_dict = self.scrub_request_payload(request_payload)
         resolved_key = (
             key
@@ -717,6 +704,7 @@ class CassetteStore:
         target = self.path_for_key(resolved_key)
         if mode == CassetteMode.RECORD_ONCE and target.exists():
             self._scrubber.restore_state(prior_scrubber_state)
+            self._seeded_files = prior_seeded
             existing = self.load(resolved_key)
             if existing is not None:
                 return existing
