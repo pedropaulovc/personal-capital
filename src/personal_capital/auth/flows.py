@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -23,6 +24,7 @@ from personal_capital.enums import (
     UnknownRoutePolicy,
 )
 from personal_capital.exceptions import (
+    AccountMigratedError,
     EmpowerAuthError,
     EmpowerConfigurationError,
     InteractivePromptRequiredError,
@@ -39,6 +41,7 @@ from personal_capital.session import (
     generate_device_fingerprint,
     sanitize_session_cookies,
 )
+from personal_capital.telemetry import redact_sensitive, redact_text
 from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_API_BASE_URL,
     DEFAULT_USER_AGENT,
@@ -68,27 +71,44 @@ class Credentials:
         return "Credentials(username='***REDACTED***', password='***REDACTED***')"
 
 
+def _strip_unquoted_inline_comment(val: str) -> str:
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    match = re.search(r"\s+#", val)
+    if match is not None:
+        return val[: match.start()].strip()
+    return val
+
+
 def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
     """Parse simple KEY=VALUE lines from a local .env file without mutating os.environ."""
-    if not dotenv_path.exists():
+    try:
+        if not dotenv_path.is_file():
+            return {}
+        raw_lines = dotenv_path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
         return {}
     entries: dict[str, str] = {}
-    for raw_line in dotenv_path.read_text(encoding="utf-8-sig").splitlines():
+    for raw_line in raw_lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("export "):
-            line = line[len("export ") :].strip()
+        line = re.sub(r"^export\s+", "", line).strip()
         key, sep, val = line.partition("=")
         if not sep:
             continue
         clean_key = key.strip()
-        clean_val = val.strip()
-        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ("'", '"'):
-            clean_val = clean_val[1:-1]
+        clean_val = _strip_unquoted_inline_comment(val.strip())
         if clean_key:
             entries[clean_key] = clean_val
     return entries
+
+
+def _first_non_blank(*candidates: str | None) -> str:
+    for item in candidates:
+        if item is not None and item.strip():
+            return item.strip()
+    return ""
 
 
 def resolve_credentials(
@@ -98,18 +118,25 @@ def resolve_credentials(
     dotenv_path: Path | None = None,
 ) -> Credentials | None:
     """Resolve Empower credentials from explicit args, environment variables, or dotenv file."""
-    file_vars = parse_dotenv_file(dotenv_path) if dotenv_path is not None else {}
-    resolved_user = (
-        username
-        or os.environ.get("EMPOWER_USERNAME")
-        or os.environ.get("EMPOWER_EMAIL")
-        or file_vars.get("EMPOWER_USERNAME")
-        or file_vars.get("EMPOWER_EMAIL")
-        or ""
-    ).strip()
-    resolved_pass = (
-        password or os.environ.get("EMPOWER_PASSWORD") or file_vars.get("EMPOWER_PASSWORD") or ""
+    resolved_user = _first_non_blank(
+        username,
+        os.environ.get("EMPOWER_USERNAME"),
+        os.environ.get("EMPOWER_EMAIL"),
     )
+    resolved_pass = (
+        password
+        if password is not None and password != ""
+        else (os.environ.get("EMPOWER_PASSWORD") or "")
+    )
+    if (not resolved_user or not resolved_pass) and dotenv_path is not None:
+        file_vars = parse_dotenv_file(dotenv_path)
+        if not resolved_user:
+            resolved_user = _first_non_blank(
+                file_vars.get("EMPOWER_USERNAME"),
+                file_vars.get("EMPOWER_EMAIL"),
+            )
+        if not resolved_pass:
+            resolved_pass = file_vars.get("EMPOWER_PASSWORD") or ""
     if not resolved_user or not resolved_pass:
         return None
     return Credentials(username=resolved_user, password=resolved_pass)
@@ -200,6 +227,7 @@ class AuthService:
             state.cookies,
             default_domain=default_cookie_domain_for_base_url(clean_base),
         )
+        self._rpc.transport.clear_cookies()
         self._rpc.transport.import_cookies(sanitized)
         self._rpc.set_csrf(state.csrf)
         self._rpc.set_last_server_change_id(state.last_server_change_id)
@@ -236,8 +264,16 @@ class AuthService:
             device_fingerprint=self._device_fingerprint,
             username_hint=self._username_hint,
         )
+        self._device_fingerprint = saved.device_fingerprint
         self._last_persisted_session = saved
         return saved
+
+    def _expire_or_reset_state(self) -> None:
+        if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
+            self._state.transition(AuthPhase.SESSION_EXPIRED)
+            return
+        if self._state.phase not in (AuthPhase.UNAUTHENTICATED, AuthPhase.SESSION_EXPIRED):
+            self._state.reset()
 
     def query_session(self) -> SessionHealth:
         """Validate the current session via `/login/querySession` and persist rotated CSRF."""
@@ -247,8 +283,7 @@ class AuthService:
                 check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
             )
         except SessionExpiredError:
-            if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
-                self._state.transition(AuthPhase.SESSION_EXPIRED)
+            self._expire_or_reset_state()
             return SessionHealth(
                 phase=AuthPhase.SESSION_EXPIRED,
                 auth_level="NONE",
@@ -260,8 +295,7 @@ class AuthService:
             or env.header.auth_level not in _AUTHENTICATED_LEVELS
         ):
             self._rpc.set_csrf("")
-            if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
-                self._state.transition(AuthPhase.SESSION_EXPIRED)
+            self._expire_or_reset_state()
             return SessionHealth(
                 phase=AuthPhase.SESSION_EXPIRED,
                 auth_level=env.header.auth_level or "NONE",
@@ -287,18 +321,20 @@ class AuthService:
         """Extend the server-side session inactivity timer via `/login/keepalive`."""
         try:
             env = self._rpc.call("/login/keepalive")
-        except SessionExpiredError:
-            if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
-                self._state.transition(AuthPhase.SESSION_EXPIRED)
+        except (SessionExpiredError, AccountMigratedError):
+            self._expire_or_reset_state()
             raise
         if env.header.auth_level not in _AUTHENTICATED_LEVELS:
             self._rpc.set_csrf("")
-            if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
-                self._state.transition(AuthPhase.SESSION_EXPIRED)
+            self._expire_or_reset_state()
             raise SessionExpiredError(
                 f"/login/keepalive returned non-authenticated authLevel={env.header.auth_level!r}.",
                 endpoint="/login/keepalive",
             )
+        if self._state.phase == AuthPhase.REJECTED:
+            self._state.reset()
+        if self._state.phase != AuthPhase.SESSION_AUTHENTICATED:
+            self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
         self.persist_current_session()
         return env
 
@@ -466,14 +502,14 @@ class AuthService:
                 or sms_env.header.auth_level not in _AUTHENTICATED_LEVELS
             ):
                 self._state.transition(AuthPhase.REJECTED)
-                msg = (
+                msg = redact_text(
                     sms_env.header.errors[0].message
                     if sms_env.header.errors
                     else f"SMS verification rejected (authLevel={sms_env.header.auth_level!r})."
                 )
                 raise LoginRejectedError(
                     f"Empower SMS verification failed: {msg}",
-                    errors=tuple(e.raw for e in sms_env.header.errors),
+                    errors=_redact_sp_errors(sms_env.header),
                 )
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
             return self.persist_current_session()
@@ -517,7 +553,9 @@ class AuthService:
         id_token = auth_resp.get("idToken")
         if auth_resp.get("success") is not True or not isinstance(id_token, str) or not id_token:
             self._state.transition(AuthPhase.REJECTED)
-            err_detail = str(auth_resp.get("errorMessage") or auth_resp.get("status") or "rejected")
+            err_detail = redact_text(
+                str(auth_resp.get("errorMessage") or auth_resp.get("status") or "rejected")
+            )
             raise LoginRejectedError(
                 f"Empower MYERIRA multiauth rejected sign-in ({err_detail}).",
                 errors=({"message": err_detail},),
@@ -540,7 +578,7 @@ class AuthService:
             raise LoginRejectedError(
                 "Empower token exchange succeeded without an authenticated authLevel "
                 f"(authLevel={token_env.header.auth_level!r}).",
-                errors=tuple(e.raw for e in token_env.header.errors),
+                errors=_redact_sp_errors(token_env.header),
             )
 
         auth_required = any(
@@ -549,14 +587,14 @@ class AuthService:
         )
         if not auth_required or not self._rpc.csrf:
             self._state.transition(AuthPhase.REJECTED)
-            msg = (
+            msg = redact_text(
                 token_env.header.errors[0].message
                 if token_env.header.errors
                 else "Token exchange failed without MFA challenge."
             )
             raise LoginRejectedError(
                 f"Empower token exchange failed: {msg}",
-                errors=tuple(e.raw for e in token_env.header.errors),
+                errors=_redact_sp_errors(token_env.header),
             )
 
         self._state.transition(AuthPhase.TOKEN_ISSUED)
@@ -657,13 +695,26 @@ class AuthService:
 
     @staticmethod
     def _raise_legacy_rejection(header: SpHeader) -> None:
-        errors_tuple = tuple(e.raw for e in header.errors if is_str_dict(e.raw))
-        msg = header.errors[0].message if header.errors else "Sign-in rejected by Empower."
+        msg = redact_text(
+            header.errors[0].message if header.errors else "Sign-in rejected by Empower."
+        )
+        dest = redact_text(header.destination_url) if header.destination_url else None
         raise LoginRejectedError(
             f"Empower rejected sign-in: {msg}",
-            errors=errors_tuple,
-            destination_url=header.destination_url,
+            errors=_redact_sp_errors(header),
+            destination_url=dest,
         )
+
+
+def _redact_sp_errors(header: SpHeader) -> tuple[dict[str, Any], ...]:
+    redacted_list: list[dict[str, Any]] = []
+    for err in header.errors:
+        if not is_str_dict(err.raw):
+            continue
+        cleaned = redact_sensitive(err.raw)
+        if is_str_dict(cleaned):
+            redacted_list.append(dict(cleaned))
+    return tuple(redacted_list)
 
 
 def _prompt_sms_code_stderr() -> str:

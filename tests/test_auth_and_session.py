@@ -1130,3 +1130,84 @@ def test_authenticate_username_mismatch_query_920_and_bad_sms_code(tmp_path: Pat
     assert resolve_token_endpoint("https://bad[host/api/credential/authenticateToken") == (
         "/credential/authenticateToken"
     )
+
+    # HAR importer skips trailing 401/pre-auth entries and picks the valid 200 authenticated call
+    har_file = tmp_path / "capture.har"
+    har_file.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps(
+            {
+                "log": {
+                    "entries": [
+                        {
+                            "request": {
+                                "url": "https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+                                "headers": [{"name": "Cookie", "value": "JSESSIONID=good-sid"}],
+                                "postData": {"text": "csrf=good-har-csrf"},
+                            },
+                            "response": {
+                                "status": 200,
+                                "content": {
+                                    "text": (
+                                        '{"spHeader":{"success":true,'
+                                        '"authLevel":"SESSION_AUTHENTICATED"}}'
+                                    )
+                                },
+                            },
+                        },
+                        {
+                            "request": {
+                                "url": "https://pc-api.empower-retirement.com/api/login/identifyUser",
+                                "headers": [{"name": "Cookie", "value": "JSESSIONID=preauth"}],
+                                "postData": {"text": "csrf=preauth-csrf"},
+                            },
+                            "response": {"status": 200},
+                        },
+                        {
+                            "request": {
+                                "url": "https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+                                "headers": [{"name": "Cookie", "value": "JSESSIONID=expired"}],
+                                "postData": {"text": "csrf=expired-csrf"},
+                            },
+                            "response": {"status": 401},
+                        },
+                    ]
+                }
+            }
+        ).encode("utf-8")
+    )
+    from personal_capital.auth.importers import import_session_from_har
+
+    har_sess = import_session_from_har(har_file)
+    assert har_sess.csrf == "good-har-csrf"
+
+    # cURL --json + --noproxy flag argument + UTF-8 BOM
+    json_curl = import_session_from_curl(
+        "\ufeffcurl --noproxy .empower-retirement.com "
+        "'https://home.personalcapital.com/api/newaccount/getAccounts2' "
+        "-H 'Cookie: JSESSIONID=pc-json' --json '{\"csrf\":\"json-csrf-123\"}'"
+    )
+    assert json_curl.base_url == "https://home.personalcapital.com"
+    assert json_curl.csrf == "json-csrf-123"
+
+    # SessionStore.load normalizes non-positive expires_epoch (-1 / 0) to None
+    neg_exp_path = tmp_path / "neg_exp.json"
+    write_private_atomic(
+        neg_exp_path,
+        json.dumps(
+            {
+                "version": 1,
+                "csrf": "c-exp",
+                "cookies": [
+                    {
+                        "name": "JSESSIONID",
+                        "value": "s1",
+                        "domain": ".empower-retirement.com",
+                        "expires_epoch": -1,
+                    }
+                ],
+            }
+        ),
+    )
+    loaded_exp = SessionStore(neg_exp_path).load()
+    assert loaded_exp is not None and loaded_exp.cookies[0].expires_epoch is None

@@ -174,8 +174,11 @@ def _build_live_auth_service(
 
 
 def _handle_auth(args: argparse.Namespace) -> int:
+    dotenv_arg: Path | None = getattr(args, "dotenv", None)
     session_path: Path = (
-        args.session.expanduser() if args.session is not None else resolve_default_session_path()
+        args.session.expanduser()
+        if args.session is not None
+        else resolve_default_session_path(dotenv_path=dotenv_arg)
     )
     circuit_path: Path = args.circuit_file.expanduser()
     store = SessionStore(session_path)
@@ -212,7 +215,9 @@ def _handle_auth(args: argparse.Namespace) -> int:
     if subcmd == "import-curl":
         source_file: Path | None = args.file.expanduser() if args.file is not None else None
         raw_text = (
-            source_file.read_text(encoding="utf-8") if source_file is not None else sys.stdin.read()
+            source_file.read_text(encoding="utf-8-sig")
+            if source_file is not None
+            else sys.stdin.read()
         )
         imported = import_session_from_curl(raw_text)
         saved = store.save(imported)

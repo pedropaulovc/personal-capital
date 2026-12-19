@@ -85,24 +85,54 @@ def sanitize_session_cookies(
         clean_dom = c.domain.strip().lower() or default_domain
         if not is_trusted_empower_domain(clean_dom):
             continue
+        norm_exp = c.expires_epoch if c.expires_epoch is not None and c.expires_epoch > 0 else None
         sanitized.append(
             CookieRecord(
                 name=clean_name,
                 value=c.value,
                 domain=clean_dom,
                 path=c.path or "/",
-                expires_epoch=c.expires_epoch,
+                expires_epoch=norm_exp,
                 security=c.security,
             )
         )
     return tuple(sanitized)
 
 
-def resolve_default_session_path() -> Path:
-    """Resolve session path from PC_SESSION_PATH env var or ~/.personal-capital/session.json."""
+def _read_dotenv_session_override(dotenv_path: Path) -> str:
+    try:
+        if not dotenv_path.is_file():
+            return ""
+        text = dotenv_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"^export\s+", "", line)
+        key, sep, val = line.partition("=")
+        if not sep or key.strip() != "PC_SESSION_PATH":
+            continue
+        clean_val = val.strip()
+        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ("'", '"'):
+            return clean_val[1:-1].strip()
+        comment_idx = re.search(r"\s+#", clean_val)
+        if comment_idx is not None:
+            clean_val = clean_val[: comment_idx.start()].strip()
+        return clean_val
+    return ""
+
+
+def resolve_default_session_path(dotenv_path: Path | None = None) -> Path:
+    """Resolve session path from PC_SESSION_PATH env, .env, or ~/.personal-capital/session.json."""
     override = os.environ.get("PC_SESSION_PATH", "").strip()
     if override:
         return Path(override).expanduser()
+    candidate_dotenv = dotenv_path if dotenv_path is not None else Path(".env")
+    dotenv_override = _read_dotenv_session_override(candidate_dotenv.expanduser())
+    if dotenv_override:
+        return Path(dotenv_override).expanduser()
     return DEFAULT_SESSION_PATH
 
 
@@ -184,7 +214,7 @@ class SessionStore:
                     f"Refusing to load world/group-readable session file {self._path}. "
                     f"Run `chmod 600 {self._path}`."
                 )
-            decoded: object = json.loads(self._path.read_text(encoding="utf-8"))
+            decoded: object = json.loads(self._path.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
@@ -205,7 +235,8 @@ class SessionStore:
             name = _opt_str(entry.get("name")).strip()
             if not name:
                 continue
-            expires_val = parse_finite_int(entry.get("expires_epoch"))
+            parsed_exp = parse_finite_int(entry.get("expires_epoch"))
+            expires_val = parsed_exp if parsed_exp is not None and parsed_exp > 0 else None
             sec_raw = _opt_str(entry.get("security"), default=CookieSecurity.SECURE_ONLY.value)
             security = (
                 CookieSecurity(sec_raw)
@@ -356,17 +387,11 @@ class SessionStore:
         username_hint: str = "",
     ) -> SessionState:
         """Capture active transport cookies + RPC CSRF/change-id and save to store."""
-        existing = self.load_or_none_on_invalid() if not device_fingerprint else None
-        fp = (
-            device_fingerprint
-            or (existing.device_fingerprint if existing is not None else "")
-            or generate_device_fingerprint()
-        )
         state = SessionState(
             csrf=csrf,
             cookies=transport.export_cookies(),
             last_server_change_id=last_server_change_id,
-            device_fingerprint=fp,
+            device_fingerprint=device_fingerprint,
             base_url=base_url,
             user_agent=user_agent,
             username_hint=username_hint,
