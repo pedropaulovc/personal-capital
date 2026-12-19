@@ -172,6 +172,13 @@ class CookieSecurity(StrEnum):
     ANY_SCHEME = "any_scheme"
 
 
+class SessionPersistence(StrEnum):
+    """Controls whether SessionStore persists state to disk or keeps it strictly in memory."""
+
+    DISK = "disk"
+    MEMORY = "memory"
+
+
 class BalanceNature(StrEnum):
     """Financial sign classification of an account."""
 
