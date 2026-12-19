@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import os
-from datetime import date
-from decimal import Decimal, InvalidOperation
+import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import is_str_dict
 from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.client import EmpowerClient
 from personal_capital.discovery import scan_bundle_paths
+from personal_capital.domain._validation import (
+    parse_enum_string,
+    parse_finite_decimal_string,
+    parse_iso_date_string,
+)
 from personal_capital.enums import (
     BalanceNature,
     CashflowDirection,
@@ -27,12 +32,16 @@ from personal_capital.enums import (
     RefreshDetailMode,
     SortOrder,
     SpendingInterval,
+    TransportKind,
+    UnknownRoutePolicy,
 )
 from personal_capital.exceptions import (
     EmpowerConfigurationError,
     EmpowerError,
     MutationBlockedError,
+    SessionExpiredError,
 )
+from personal_capital.pacing import PacingController
 from personal_capital.routes import lookup_route, normalize_rpc_path, serialize_routes
 from personal_capital.serialization import serialize_model
 from personal_capital.session import (
@@ -40,10 +49,11 @@ from personal_capital.session import (
     SessionStore,
     resolve_default_session_path,
 )
-from personal_capital.telemetry import redact_text
+from personal_capital.telemetry import build_telemetry, redact_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
+    from decimal import Decimal
 
     from mcp.server import MCPServer
 
@@ -52,10 +62,6 @@ _POLICY_RANK: dict[MutationPolicy, int] = {
     MutationPolicy.DRY_RUN: 1,
     MutationPolicy.LIVE_WRITE: 2,
 }
-
-
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
 
 
 def _load_mcp_classes() -> tuple[Any, type[Exception]]:
@@ -69,35 +75,10 @@ def _load_mcp_classes() -> tuple[Any, type[Exception]]:
     return MCPServer, ToolError
 
 
-def _parse_iso_date(raw: str, *, field_name: str) -> date:
-    cleaned = raw.strip()
-    if len(cleaned) != 10:
-        raise EmpowerConfigurationError(
-            f"{field_name} must be an ISO-8601 YYYY-MM-DD date string, got {raw!r}."
-        )
-    try:
-        return date.fromisoformat(cleaned)
-    except ValueError as exc:
-        raise EmpowerConfigurationError(
-            f"{field_name} must be an ISO-8601 YYYY-MM-DD date string, got {raw!r}."
-        ) from exc
-
-
-def _parse_decimal(raw: str, *, field_name: str) -> Decimal:
-    cleaned = raw.strip().replace(",", "")
-    if not cleaned:
-        raise EmpowerConfigurationError(f"{field_name} must be a finite decimal string.")
-    try:
-        val = Decimal(cleaned)
-    except InvalidOperation as exc:
-        raise EmpowerConfigurationError(
-            f"{field_name} must be a finite decimal string, got {raw!r}."
-        ) from exc
-    if not val.is_finite():
-        raise EmpowerConfigurationError(
-            f"{field_name} must be a finite decimal string, got {raw!r}."
-        )
-    return val
+def _require_decimal_arg(raw: str | None, *, field_name: str, action: str) -> Decimal:
+    if raw is None:
+        raise EmpowerConfigurationError(f"{field_name} is required when action={action!r}.")
+    return parse_finite_decimal_string(raw, field_name=field_name)
 
 
 def _resolve_requested_write_policy(
@@ -138,12 +119,31 @@ def create_mcp_server(
     pacing_profile: PacingProfile = PacingProfile.STEALTH,
 ) -> MCPServer[Any]:
     """Create the policy-gated `personal-capital` MCPServer instance."""
+    if client_factory is None and pacing_profile == PacingProfile.OFF:
+        raise EmpowerConfigurationError(
+            "PacingProfile.OFF is forbidden for live Empower MCP sessions."
+        )
     mcp_cls, tool_error_cls = _load_mcp_classes()
     server: MCPServer[Any] = mcp_cls("personal-capital")
 
-    def _register_tool(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    shared_telemetry = build_telemetry()
+    effective_profile = (
+        pacing_profile if pacing_profile != PacingProfile.OFF else PacingProfile.STEALTH
+    )
+    shared_pacing = PacingController(
+        effective_profile,
+        transport_kind=TransportKind.CURL_CFFI,
+        telemetry=shared_telemetry,
+    )
+    shared_breaker = CircuitBreaker(
+        state_path=circuit_state_path.expanduser(),
+        telemetry=shared_telemetry,
+    )
+    client_lock = threading.RLock()
+
+    def _register_tool[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
         @functools.wraps(fn)
-        def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        def _wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
             try:
                 return fn(*args, **kwargs)
             except (EmpowerError, OSError, UnicodeDecodeError) as exc:
@@ -152,15 +152,49 @@ def create_mcp_server(
         server.tool()(_wrapped)
         return _wrapped
 
-    def _open_client(policy: MutationPolicy) -> EmpowerClient:
-        if client_factory is not None:
-            return client_factory(policy)
-        return EmpowerClient.from_cached_session(
-            session_path=session_path,
-            circuit_state_path=circuit_state_path,
-            mutation_policy=policy,
-            pacing_profile=pacing_profile,
-        )
+    @contextlib.contextmanager
+    def _client_session(
+        policy: MutationPolicy,
+        *,
+        unknown_route_policy: UnknownRoutePolicy = UnknownRoutePolicy.TREAT_AS_DASHBOARD_MUTATION,
+    ) -> Generator[EmpowerClient]:
+        with client_lock:
+            if client_factory is not None:
+                with client_factory(policy) as injected_client:
+                    yield injected_client
+                return
+
+            resolved_sess = (
+                session_path.expanduser()
+                if session_path is not None
+                else resolve_default_session_path()
+            )
+            store = SessionStore(resolved_sess)
+            cached = store.load()
+            if cached is None:
+                raise SessionExpiredError(
+                    f"No cached Empower session found at {store.path}. "
+                    "Run `pc auth browser`, `pc auth import-curl`, or `pc auth login` first.",
+                    endpoint="/login/querySession",
+                )
+            client = EmpowerClient(
+                base_url=cached.base_url,
+                mutation_policy=policy,
+                unknown_route_policy=unknown_route_policy,
+                pacing=shared_pacing,
+                circuit_breaker=shared_breaker,
+                session_store=store,
+                telemetry=shared_telemetry,
+            )
+            applied = False
+            try:
+                client.auth.apply_session_state(cached)
+                applied = True
+                yield client
+            finally:
+                if applied and client.rpc.csrf:
+                    client.auth.persist_current_session()
+                client.close()
 
     @_register_tool
     def list_cataloged_routes(domain: str = "") -> list[dict[str, str]]:
@@ -182,11 +216,20 @@ def create_mcp_server(
             else resolve_default_session_path()
         )
         store = SessionStore(resolved_sess)
-        cached = store.load_or_none_on_invalid()
-        snap = CircuitBreaker(state_path=circuit_state_path.expanduser()).snapshot()
+        session_error = ""
+        try:
+            cached = store.load()
+            session_status = "present" if cached is not None else "missing"
+        except EmpowerConfigurationError as exc:
+            cached = None
+            session_status = "invalid"
+            session_error = redact_text(str(exc))
+
+        snap = shared_breaker.snapshot()
         return {
             "session_path": str(store.path),
-            "session_status": "present" if cached is not None else "missing",
+            "session_status": session_status,
+            "session_error": session_error,
             "cookie_count": len(cached.cookies) if cached is not None else 0,
             "base_url": cached.base_url if cached is not None else "",
             "circuit_state": snap.state.value,
@@ -197,15 +240,15 @@ def create_mcp_server(
     @_register_tool
     def list_accounts() -> dict[str, Any]:
         """Fetch linked and manual Empower accounts plus net-worth totals."""
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return _serialize_dict(client.accounts.list_accounts())
 
     @_register_tool
     def get_net_worth_history(start_date: str, end_date: str) -> dict[str, Any]:
         """Fetch daily net-worth trajectory between `start_date` and `end_date` (YYYY-MM-DD)."""
-        s_dt = _parse_iso_date(start_date, field_name="start_date")
-        e_dt = _parse_iso_date(end_date, field_name="end_date")
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        s_dt = parse_iso_date_string(start_date, field_name="start_date")
+        e_dt = parse_iso_date_string(end_date, field_name="end_date")
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return _serialize_dict(client.histories.get_net_worth(s_dt, e_dt))
 
     @_register_tool
@@ -215,9 +258,9 @@ def create_mcp_server(
         account_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """Fetch daily per-account balances with interpolation/stale precision annotations."""
-        s_dt = _parse_iso_date(start_date, field_name="start_date")
-        e_dt = _parse_iso_date(end_date, field_name="end_date")
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        s_dt = parse_iso_date_string(start_date, field_name="start_date")
+        e_dt = parse_iso_date_string(end_date, field_name="end_date")
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return _serialize_dict(
                 client.histories.get_account_balances(s_dt, e_dt, account_ids=account_ids)
             )
@@ -228,8 +271,8 @@ def create_mcp_server(
         consolidation: str = "per_account",
     ) -> dict[str, Any]:
         """Fetch investment holdings (`consolidation`: 'per_account' or 'consolidated')."""
-        mode = ConsolidationMode(consolidation.strip().lower())
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        mode = parse_enum_string(consolidation, ConsolidationMode, field_name="consolidation")
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return _serialize_dict(
                 client.investments.list_holdings(account_ids=account_ids, consolidation=mode)
             )
@@ -241,9 +284,9 @@ def create_mcp_server(
         account_ids: list[int],
     ) -> dict[str, Any]:
         """Fetch cumulative investment return, benchmarks, and per-account performance summaries."""
-        s_dt = _parse_iso_date(start_date, field_name="start_date")
-        e_dt = _parse_iso_date(end_date, field_name="end_date")
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        s_dt = parse_iso_date_string(start_date, field_name="start_date")
+        e_dt = parse_iso_date_string(end_date, field_name="end_date")
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return _serialize_dict(
                 client.investments.get_performance(s_dt, e_dt, account_ids=account_ids)
             )
@@ -255,9 +298,9 @@ def create_mcp_server(
         account_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """Fetch You-Index vs S&P 500 comparison curve and market quotes."""
-        s_dt = _parse_iso_date(start_date, field_name="start_date")
-        e_dt = _parse_iso_date(end_date, field_name="end_date")
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        s_dt = parse_iso_date_string(start_date, field_name="start_date")
+        e_dt = parse_iso_date_string(end_date, field_name="end_date")
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return _serialize_dict(
                 client.investments.get_quotes(s_dt, e_dt, account_ids=account_ids)
             )
@@ -270,10 +313,10 @@ def create_mcp_server(
         sort_order: str = "descending",
     ) -> dict[str, Any]:
         """Fetch account and investment transactions across `start_date..end_date`."""
-        s_dt = _parse_iso_date(start_date, field_name="start_date")
-        e_dt = _parse_iso_date(end_date, field_name="end_date")
-        order = SortOrder(sort_order.strip().lower())
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        s_dt = parse_iso_date_string(start_date, field_name="start_date")
+        e_dt = parse_iso_date_string(end_date, field_name="end_date")
+        order = parse_enum_string(sort_order, SortOrder, field_name="sort_order")
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return _serialize_dict(
                 client.transactions.list_transactions(
                     s_dt,
@@ -286,21 +329,21 @@ def create_mcp_server(
     @_register_tool
     def list_categories() -> dict[str, Any]:
         """Fetch system and custom transaction categories."""
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return _serialize_dict(client.categories.list_categories())
 
     @_register_tool
     def list_tags() -> dict[str, Any]:
         """Fetch custom user transaction tags."""
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return _serialize_dict(client.tags.list_tags())
 
     @_register_tool
     def get_spending_and_savings_summary(start_date: str, end_date: str) -> dict[str, Any]:
         """Fetch spending vs budget intervals, savings target, and read-only recent transfers."""
-        s_dt = _parse_iso_date(start_date, field_name="start_date")
-        e_dt = _parse_iso_date(end_date, field_name="end_date")
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        s_dt = parse_iso_date_string(start_date, field_name="start_date")
+        e_dt = parse_iso_date_string(end_date, field_name="end_date")
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return {
                 "spending": serialize_model(client.cashflow.get_user_spending(s_dt, e_dt)),
                 "savings_target": serialize_model(client.cashflow.get_savings_target()),
@@ -310,7 +353,7 @@ def create_mcp_server(
     @_register_tool
     def get_planners_summary() -> dict[str, Any]:
         """Fetch retirement plans, retirement goals, and financial planner overview."""
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return {
                 "retirement_plans": serialize_model(client.planners.list_retirement_plans()),
                 "retirement_goals": serialize_model(client.planners.list_retirement_goals()),
@@ -320,7 +363,7 @@ def create_mcp_server(
     @_register_tool
     def get_profile_summary() -> dict[str, Any]:
         """Fetch user profile, household persons, bound devices, and inbox messages."""
-        with _open_client(MutationPolicy.READ_ONLY) as client:
+        with _client_session(MutationPolicy.READ_ONLY) as client:
             return {
                 "profile": serialize_model(client.profile.get_user_profile()),
                 "persons": serialize_model(client.profile.list_persons()),
@@ -337,50 +380,59 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Create, update, or delete a custom tag (`action`: 'create' | 'update' | 'delete')."""
         act = action.strip().lower()
+        if act not in ("create", "update", "delete"):
+            raise EmpowerConfigurationError(
+                f"Unknown tag action {action!r}; expected 'create', 'update', or 'delete'."
+            )
         policy = _resolve_requested_write_policy(
             execution_mode,
             max_policy=max_mutation_policy,
             endpoint_hint="/transactiontag/addTag",
         )
-        with _open_client(policy) as client:
+        with _client_session(policy) as client:
             if act == "create":
                 return _serialize_dict(client.tags.create_tag(name))
             if act == "update":
                 return _serialize_dict(client.tags.update_tag(tag_id, name=name))
-            if act == "delete":
-                return _serialize_dict(client.tags.delete_tag(tag_id))
-        raise EmpowerConfigurationError(
-            f"Unknown tag action {action!r}; expected 'create', 'update', or 'delete'."
-        )
+            return _serialize_dict(client.tags.delete_tag(tag_id))
 
     @_register_tool
     def manage_category(
         action: str,
         name: str = "",
-        kind: str = "expense",
+        kind: str | None = None,
         category_id: int = 0,
         execution_mode: str = "dry_run",
     ) -> dict[str, Any]:
         """Create, update, or delete a custom category (`action`: 'create'|'update'|'delete')."""
         act = action.strip().lower()
+        if act not in ("create", "update", "delete"):
+            raise EmpowerConfigurationError(
+                f"Unknown category action {action!r}; expected 'create', 'update', or 'delete'."
+            )
         policy = _resolve_requested_write_policy(
             execution_mode,
             max_policy=max_mutation_policy,
             endpoint_hint="/transactioncategory/addCategory",
         )
-        cat_kind = CategoryKind(kind.strip().lower())
-        with _open_client(policy) as client:
+        with _client_session(policy) as client:
             if act == "create":
-                return _serialize_dict(client.categories.create_category(name, kind=cat_kind))
-            if act == "update":
-                return _serialize_dict(
-                    client.categories.update_category(category_id, name=name, kind=cat_kind)
+                create_kind = (
+                    parse_enum_string(kind, CategoryKind, field_name="kind")
+                    if kind is not None
+                    else CategoryKind.EXPENSE
                 )
-            if act == "delete":
-                return _serialize_dict(client.categories.delete_category(category_id))
-        raise EmpowerConfigurationError(
-            f"Unknown category action {action!r}; expected 'create', 'update', or 'delete'."
-        )
+                return _serialize_dict(client.categories.create_category(name, kind=create_kind))
+            if act == "update":
+                update_kind = (
+                    parse_enum_string(kind, CategoryKind, field_name="kind")
+                    if kind is not None
+                    else None
+                )
+                return _serialize_dict(
+                    client.categories.update_category(category_id, name=name, kind=update_kind)
+                )
+            return _serialize_dict(client.categories.delete_category(category_id))
 
     @_register_tool
     def update_transaction(
@@ -397,7 +449,7 @@ def create_mcp_server(
             max_policy=max_mutation_policy,
             endpoint_hint="/transaction/updateUserTransaction2",
         )
-        with _open_client(policy) as client:
+        with _client_session(policy) as client:
             return _serialize_dict(
                 client.transactions.update_transaction(
                     user_transaction_id,
@@ -425,10 +477,10 @@ def create_mcp_server(
             max_policy=max_mutation_policy,
             endpoint_hint="/transaction/createUserTransaction",
         )
-        tx_date = _parse_iso_date(transaction_date, field_name="transaction_date")
-        tx_amt = _parse_decimal(amount, field_name="amount")
-        tx_dir = CashflowDirection(direction.strip().lower())
-        with _open_client(policy) as client:
+        tx_date = parse_iso_date_string(transaction_date, field_name="transaction_date")
+        tx_amt = parse_finite_decimal_string(amount, field_name="amount")
+        tx_dir = parse_enum_string(direction, CashflowDirection, field_name="direction")
+        with _client_session(policy) as client:
             return _serialize_dict(
                 client.transactions.create_manual_transaction(
                     user_account_id=user_account_id,
@@ -453,8 +505,8 @@ def create_mcp_server(
             max_policy=max_mutation_policy,
             endpoint_hint="/newaccount/refreshAccounts",
         )
-        mode = RefreshDetailMode(detail_mode.strip().lower())
-        with _open_client(policy) as client:
+        mode = parse_enum_string(detail_mode, RefreshDetailMode, field_name="detail_mode")
+        with _client_session(policy) as client:
             return _serialize_dict(
                 client.accounts.refresh_accounts(account_ids=account_ids, detail_mode=mode)
             )
@@ -462,24 +514,31 @@ def create_mcp_server(
     @_register_tool
     def manage_manual_account(
         action: str,
-        name: str = "",
+        name: str | None = None,
         account_type: str = "CASH",
-        balance: str = "0",
+        balance: str | None = None,
         nature: str = "asset",
         user_account_id: int = 0,
         execution_mode: str = "dry_run",
     ) -> dict[str, Any]:
         """Create, update, close, reopen, or remove a manual account (`dry_run` by default)."""
         act = action.strip().lower()
+        if act not in ("create", "update", "close", "reopen", "remove"):
+            raise EmpowerConfigurationError(
+                f"Unknown manual account action {action!r}; expected 'create', 'update', "
+                "'close', 'reopen', or 'remove'."
+            )
         policy = _resolve_requested_write_policy(
             execution_mode,
             max_policy=max_mutation_policy,
             endpoint_hint="/newaccount/createAccounts2",
         )
-        with _open_client(policy) as client:
+        with _client_session(policy) as client:
             if act == "create":
-                bal = _parse_decimal(balance, field_name="balance")
-                nat = BalanceNature(nature.strip().lower())
+                if name is None:
+                    raise EmpowerConfigurationError("name is required when action='create'.")
+                bal = _require_decimal_arg(balance, field_name="balance", action="create")
+                nat = parse_enum_string(nature, BalanceNature, field_name="nature")
                 return _serialize_dict(
                     client.accounts.create_manual_account(
                         name=name,
@@ -489,25 +548,23 @@ def create_mcp_server(
                     )
                 )
             if act == "update":
-                bal_opt = _parse_decimal(balance, field_name="balance") if balance.strip() else None
-                name_opt = name if name.strip() else None
+                bal_opt = (
+                    parse_finite_decimal_string(balance, field_name="balance")
+                    if balance is not None
+                    else None
+                )
                 return _serialize_dict(
                     client.accounts.update_manual_account(
                         user_account_id,
                         balance=bal_opt,
-                        name=name_opt,
+                        name=name,
                     )
                 )
             if act == "close":
                 return _serialize_dict(client.accounts.close_account(user_account_id))
             if act == "reopen":
                 return _serialize_dict(client.accounts.reopen_account(user_account_id))
-            if act == "remove":
-                return _serialize_dict(client.accounts.remove_manual_accounts([user_account_id]))
-        raise EmpowerConfigurationError(
-            f"Unknown manual account action {action!r}; expected 'create', 'update', 'close', "
-            "'reopen', or 'remove'."
-        )
+            return _serialize_dict(client.accounts.remove_manual_accounts([user_account_id]))
 
     @_register_tool
     def manage_manual_holding(
@@ -515,33 +572,39 @@ def create_mcp_server(
         user_account_id: int,
         ticker: str = "",
         description: str = "",
-        quantity: str = "0",
-        price: str = "0",
+        quantity: str | None = None,
+        price: str | None = None,
+        cash_amount: str | None = None,
         cost_basis: str | None = None,
         holding_id: str = "",
         execution_mode: str = "dry_run",
     ) -> dict[str, Any]:
-        """Add, update, set_cash, or remove a manual holding (`dry_run` by default)."""
+        """Add, update, set_cash (`cash_amount`), or remove a manual holding (`dry_run` default)."""
         act = action.strip().lower()
+        if act not in ("add", "update", "set_cash", "remove"):
+            raise EmpowerConfigurationError(
+                f"Unknown manual holding action {action!r}; expected 'add', 'update', "
+                "'set_cash', or 'remove'."
+            )
         policy = _resolve_requested_write_policy(
             execution_mode,
             max_policy=max_mutation_policy,
             endpoint_hint="/account/addHolding",
         )
         basis_dec = (
-            _parse_decimal(cost_basis, field_name="cost_basis")
-            if cost_basis is not None and cost_basis.strip()
+            parse_finite_decimal_string(cost_basis, field_name="cost_basis")
+            if cost_basis is not None
             else None
         )
-        with _open_client(policy) as client:
+        with _client_session(policy) as client:
             if act == "add":
                 return _serialize_dict(
                     client.investments.add_manual_holding(
                         user_account_id=user_account_id,
                         ticker=ticker,
                         description=description,
-                        quantity=_parse_decimal(quantity, field_name="quantity"),
-                        price=_parse_decimal(price, field_name="price"),
+                        quantity=_require_decimal_arg(quantity, field_name="quantity", action=act),
+                        price=_require_decimal_arg(price, field_name="price", action=act),
                         cost_basis=basis_dec,
                     )
                 )
@@ -551,8 +614,8 @@ def create_mcp_server(
                         user_account_id=user_account_id,
                         ticker=ticker,
                         description=description,
-                        quantity=_parse_decimal(quantity, field_name="quantity"),
-                        price=_parse_decimal(price, field_name="price"),
+                        quantity=_require_decimal_arg(quantity, field_name="quantity", action=act),
+                        price=_require_decimal_arg(price, field_name="price", action=act),
                         cost_basis=basis_dec,
                         holding_id=holding_id,
                     )
@@ -561,21 +624,20 @@ def create_mcp_server(
                 return _serialize_dict(
                     client.investments.update_manual_cash_balance(
                         user_account_id=user_account_id,
-                        cash_amount=_parse_decimal(quantity, field_name="quantity"),
+                        cash_amount=_require_decimal_arg(
+                            cash_amount,
+                            field_name="cash_amount",
+                            action=act,
+                        ),
                     )
                 )
-            if act == "remove":
-                return _serialize_dict(
-                    client.investments.remove_manual_holding(
-                        user_account_id=user_account_id,
-                        holding_id=holding_id,
-                        ticker=ticker,
-                    )
+            return _serialize_dict(
+                client.investments.remove_manual_holding(
+                    user_account_id=user_account_id,
+                    holding_id=holding_id,
+                    ticker=ticker,
                 )
-        raise EmpowerConfigurationError(
-            f"Unknown manual holding action {action!r}; expected 'add', 'update', 'set_cash', "
-            "or 'remove'."
-        )
+            )
 
     @_register_tool
     def set_budget_or_savings_target(
@@ -586,21 +648,21 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Configure spending budget or savings target (`target_kind`: 'spending'|'savings')."""
         kind = target_kind.strip().lower()
+        if kind not in ("spending", "savings"):
+            raise EmpowerConfigurationError(
+                f"Unknown target_kind {target_kind!r}; expected 'spending' or 'savings'."
+            )
         policy = _resolve_requested_write_policy(
             execution_mode,
             max_policy=max_mutation_policy,
             endpoint_hint="/account/setTargetSpending",
         )
-        amt = _parse_decimal(amount, field_name="amount")
-        with _open_client(policy) as client:
+        amt = parse_finite_decimal_string(amount, field_name="amount")
+        with _client_session(policy) as client:
             if kind == "spending":
-                iv = SpendingInterval(interval.strip().upper())
+                iv = parse_enum_string(interval, SpendingInterval, field_name="interval")
                 return _serialize_dict(client.cashflow.set_target_spending(amt, interval=iv))
-            if kind == "savings":
-                return _serialize_dict(client.cashflow.set_target_saving(amt))
-        raise EmpowerConfigurationError(
-            f"Unknown target_kind {target_kind!r}; expected 'spending' or 'savings'."
-        )
+            return _serialize_dict(client.cashflow.set_target_saving(amt))
 
     @_register_tool
     def mark_messages_read_status(
@@ -614,8 +676,8 @@ def create_mcp_server(
             max_policy=max_mutation_policy,
             endpoint_hint="/message/updateUserMessages",
         )
-        status = MessageReadStatus(read_status.strip().lower())
-        with _open_client(policy) as client:
+        status = parse_enum_string(read_status, MessageReadStatus, field_name="read_status")
+        with _client_session(policy) as client:
             return _serialize_dict(client.profile.update_messages(message_ids, read_status=status))
 
     @_register_tool
@@ -624,14 +686,28 @@ def create_mcp_server(
         payload: dict[str, Any] | None = None,
         execution_mode: str = "read_only",
     ) -> dict[str, Any]:
-        """Invoke any cataloged read or dashboard-mutation RPC (blocks real-money transfers)."""
+        """Invoke any cataloged read or dashboard-mutation RPC (blocks auth/money/unknown)."""
         canonical = normalize_rpc_path(endpoint)
-        spec = lookup_route(canonical)
-        if spec is not None and spec.safety == EndpointSafety.FORBIDDEN_MONEY_MOVEMENT:
+        spec = lookup_route(canonical, unknown_policy=UnknownRoutePolicy.BLOCK_UNCATALOGED)
+        if spec is None:
+            raise MutationBlockedError(
+                f"Endpoint {canonical} is not in ROUTE_CATALOG and cannot run via MCP.",
+                endpoint=canonical,
+                safety=EndpointSafety.DASHBOARD_MUTATION,
+                policy=max_mutation_policy,
+            )
+        if spec.safety == EndpointSafety.FORBIDDEN_MONEY_MOVEMENT:
             raise MutationBlockedError(
                 f"Endpoint {canonical} is classified as FORBIDDEN_MONEY_MOVEMENT and cannot run.",
                 endpoint=canonical,
                 safety=EndpointSafety.FORBIDDEN_MONEY_MOVEMENT,
+                policy=max_mutation_policy,
+            )
+        if spec.safety == EndpointSafety.AUTH_FLOW:
+            raise MutationBlockedError(
+                f"Endpoint {canonical} is classified as AUTH_FLOW and cannot run via MCP.",
+                endpoint=canonical,
+                safety=EndpointSafety.AUTH_FLOW,
                 policy=max_mutation_policy,
             )
         norm_mode = execution_mode.strip().lower()
@@ -644,15 +720,16 @@ def create_mcp_server(
                 endpoint_hint=canonical,
             )
         )
-        with _open_client(policy) as client:
+        with _client_session(
+            policy,
+            unknown_route_policy=UnknownRoutePolicy.BLOCK_UNCATALOGED,
+        ) as client:
             return _serialize_dict(client.raw_call(canonical, payload))
 
     return server
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    """CLI entrypoint for `personal-capital-mcp`."""
-    env_policy = os.environ.get("EMPOWER_MCP_MUTATION_POLICY", MutationPolicy.DRY_RUN.value)
+def build_mcp_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="personal-capital-mcp",
         description="Policy-gated MCP server for Empower Personal Dashboard",
@@ -660,7 +737,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--mutation-policy",
         choices=[p.value for p in MutationPolicy],
-        default=env_policy,
+        default=None,
         help="Maximum mutation policy permitted by MCP write tools (default: dry_run)",
     )
     parser.add_argument(
@@ -681,9 +758,36 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=PacingProfile.STEALTH.value,
         help="Live request pacing profile (default: stealth)",
     )
+    return parser
+
+
+def resolve_mcp_cli_policy(
+    parser: argparse.ArgumentParser,
+    cli_policy: str | None,
+) -> MutationPolicy:
+    """Resolve and validate `--mutation-policy` or `EMPOWER_MCP_MUTATION_POLICY`."""
+    if cli_policy is not None:
+        return parse_enum_string(cli_policy, MutationPolicy, field_name="--mutation-policy")
+    raw_env = os.environ.get("EMPOWER_MCP_MUTATION_POLICY", "").strip()
+    if not raw_env:
+        return MutationPolicy.DRY_RUN
+    try:
+        return parse_enum_string(
+            raw_env,
+            MutationPolicy,
+            field_name="EMPOWER_MCP_MUTATION_POLICY",
+        )
+    except EmpowerConfigurationError as exc:
+        parser.error(str(exc))
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """CLI entrypoint for `personal-capital-mcp`."""
+    parser = build_mcp_arg_parser()
     args = parser.parse_args(argv)
+    resolved_policy = resolve_mcp_cli_policy(parser, args.mutation_policy)
     server = create_mcp_server(
-        max_mutation_policy=MutationPolicy(str(args.mutation_policy)),
+        max_mutation_policy=resolved_policy,
         session_path=args.session,
         circuit_state_path=args.circuit_file,
         pacing_profile=PacingProfile(str(args.pacing)),

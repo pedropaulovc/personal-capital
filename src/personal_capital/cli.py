@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
-from datetime import date
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +21,10 @@ from personal_capital.auth import (
 from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.client import EmpowerClient
 from personal_capital.discovery import scan_bundle_paths
+from personal_capital.domain._validation import (
+    parse_finite_decimal_string,
+    parse_iso_date_string,
+)
 from personal_capital.enums import (
     AuthFlowKind,
     BalanceNature,
@@ -35,6 +38,7 @@ from personal_capital.enums import (
     PromptPolicy,
     RawFieldInclusion,
     RefreshDetailMode,
+    SessionPersistence,
     SortOrder,
     SpendingInterval,
 )
@@ -42,56 +46,30 @@ from personal_capital.exceptions import EmpowerConfigurationError, EmpowerError
 from personal_capital.pacing import PacingController
 from personal_capital.routes import serialize_routes
 from personal_capital.rpc import RpcClient
+from personal_capital.scrubber import CassetteStore
 from personal_capital.serialization import serialize_model
 from personal_capital.session import (
     DEFAULT_BROWSER_PROFILE_DIR,
     DEFAULT_CIRCUIT_PATH,
+    SessionState,
     SessionStore,
     resolve_default_session_path,
 )
 from personal_capital.telemetry import TelemetryInstruments, build_telemetry, redact_text
 from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
+from personal_capital.transport.replay_transport import ReplayTransport
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 
 def _emit_json(
-    payload: Any, *, raw_inclusion: RawFieldInclusion = RawFieldInclusion.OMIT_RAW
+    payload: Any,
+    *,
+    raw_inclusion: RawFieldInclusion = RawFieldInclusion.OMIT_RAW,
 ) -> None:
     serialized = serialize_model(payload, raw_inclusion=raw_inclusion)
     sys.stdout.write(json.dumps(serialized, indent=2) + "\n")
-
-
-def _parse_iso_date(raw: str, *, field_name: str) -> date:
-    cleaned = raw.strip()
-    if len(cleaned) != 10:
-        raise EmpowerConfigurationError(
-            f"{field_name} must be an ISO-8601 YYYY-MM-DD date, got {raw!r}."
-        )
-    try:
-        return date.fromisoformat(cleaned)
-    except ValueError as exc:
-        raise EmpowerConfigurationError(
-            f"{field_name} must be an ISO-8601 YYYY-MM-DD date, got {raw!r}."
-        ) from exc
-
-
-def _parse_decimal(raw: str, *, field_name: str) -> Decimal:
-    cleaned = raw.strip().replace(",", "")
-    if not cleaned:
-        raise EmpowerConfigurationError(f"{field_name} must be a finite decimal number.")
-    try:
-        val = Decimal(cleaned)
-    except InvalidOperation as exc:
-        raise EmpowerConfigurationError(
-            f"{field_name} must be a finite decimal number, got {raw!r}."
-        ) from exc
-    if not val.is_finite():
-        raise EmpowerConfigurationError(
-            f"{field_name} must be a finite decimal number, got {raw!r}."
-        )
-    return val
 
 
 def _resolve_cli_mutation_policy(args: argparse.Namespace) -> MutationPolicy:
@@ -557,15 +535,44 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _build_live_auth_service(
+def _build_auth_service(
     args: argparse.Namespace,
     store: SessionStore,
     *,
+    cached: SessionState | None = None,
     breaker: CircuitBreaker | None = None,
     telemetry: TelemetryInstruments | None = None,
 ) -> AuthService:
     resolved_telemetry = telemetry if telemetry is not None else build_telemetry()
-    transport = CurlCffiTransport()
+    replay_dir: Path | None = args.replay_cassettes
+    if replay_dir is not None:
+        mem_store = SessionStore(persistence=SessionPersistence.MEMORY)
+        if cached is not None:
+            mem_store.save(cached)
+        replay_tr = ReplayTransport(
+            mode=CassetteMode.REPLAY_ONLY,
+            store=CassetteStore(replay_dir.expanduser()),
+        )
+        replay_rpc = RpcClient(replay_tr, telemetry=resolved_telemetry)
+        return AuthService(replay_rpc, session_store=mem_store)
+
+    live_transport = CurlCffiTransport()
+    record_dir: Path | None = args.record_cassettes
+    transport = (
+        ReplayTransport(
+            mode=CassetteMode.RECORD_ONCE,
+            store=CassetteStore(record_dir.expanduser()),
+            inner=live_transport,
+        )
+        if record_dir is not None
+        else live_transport
+    )
+    runtime_store = store
+    if record_dir is not None:
+        runtime_store = SessionStore(persistence=SessionPersistence.MEMORY)
+        if cached is not None:
+            runtime_store.save(cached)
+
     pacing_profile = PacingProfile(str(args.pacing))
     pacer = PacingController(
         pacing_profile,
@@ -584,7 +591,7 @@ def _build_live_auth_service(
         circuit_breaker=resolved_breaker,
         telemetry=resolved_telemetry,
     )
-    return AuthService(rpc, session_store=store)
+    return AuthService(rpc, session_store=runtime_store)
 
 
 def _open_cli_client(
@@ -616,6 +623,25 @@ def _open_cli_client(
     )
 
 
+@contextlib.contextmanager
+def _cli_client_session(
+    args: argparse.Namespace,
+    *,
+    client_factory: Callable[[MutationPolicy], EmpowerClient] | None = None,
+) -> Generator[EmpowerClient]:
+    client = _open_cli_client(args, client_factory=client_factory)
+    try:
+        yield client
+    finally:
+        if (
+            client_factory is None
+            and client.auth.session_store.persistence == SessionPersistence.DISK
+            and client.rpc.csrf
+        ):
+            client.auth.persist_current_session()
+        client.close()
+
+
 def _handle_auth(
     args: argparse.Namespace,
     *,
@@ -626,6 +652,7 @@ def _handle_auth(
     )
     circuit_path: Path = args.circuit_file.expanduser()
     store = SessionStore(session_path)
+    raw_inc = _resolve_raw_inclusion(args)
 
     subcmd = args.auth_command
     if subcmd == "status":
@@ -643,10 +670,17 @@ def _handle_auth(
             "circuit_reason": circuit_snap.reason.value,
             "circuit_cooldown_until_epoch": circuit_snap.cooldown_until_epoch,
         }
-        if args.verify and cached is not None:
-            svc = _build_live_auth_service(args, store, breaker=breaker, telemetry=telemetry)
+        if args.verify and (cached is not None or args.replay_cassettes is not None):
+            svc = _build_auth_service(
+                args,
+                store,
+                cached=cached,
+                breaker=breaker,
+                telemetry=telemetry,
+            )
             try:
-                svc.apply_session_state(cached)
+                if cached is not None:
+                    svc.apply_session_state(cached)
                 health = svc.query_session()
                 result["verified_phase"] = health.phase.value
                 result["verified_auth_level"] = health.auth_level
@@ -705,6 +739,11 @@ def _handle_auth(
         return 0
 
     if subcmd == "browser":
+        if args.replay_cassettes is not None or args.record_cassettes is not None:
+            raise EmpowerConfigurationError(
+                "Interactive `auth browser` cannot be combined with "
+                "--replay-cassettes or --record-cassettes."
+            )
         captured = bootstrap_session_via_headed_playwright(
             profile_dir=args.profile_dir.expanduser(),
             timeout_seconds=float(args.timeout),
@@ -732,7 +771,8 @@ def _handle_auth(
             if sys.stdin and sys.stdin.isatty()
             else PromptPolicy.NON_INTERACTIVE
         )
-        svc = _build_live_auth_service(args, store)
+        cached = store.load()
+        svc = _build_auth_service(args, store, cached=cached)
         try:
             saved = svc.authenticate(
                 creds,
@@ -752,9 +792,9 @@ def _handle_auth(
         return 0
 
     if subcmd == "keepalive":
-        with _open_cli_client(args, client_factory=client_factory) as client:
-            health = client.auth.keepalive()
-            _emit_json(health)
+        with _cli_client_session(args, client_factory=client_factory) as client:
+            env = client.auth.keepalive()
+            _emit_json(env, raw_inclusion=raw_inc)
             return 0
 
     if subcmd == "reset-circuit":
@@ -784,7 +824,7 @@ def _dispatch_domain_command(
 
     if cmd == "raw":
         payload = _parse_raw_payload(args)
-        with _open_cli_client(args, client_factory=client_factory) as client:
+        with _cli_client_session(args, client_factory=client_factory) as client:
             env = client.raw_call(str(args.endpoint), payload)
             _emit_json(env, raw_inclusion=raw_inc)
             return 0
@@ -796,7 +836,7 @@ def _dispatch_domain_command(
             help_parser.print_help(sys.stderr)
         return 1
 
-    with _open_cli_client(args, client_factory=client_factory) as client:
+    with _cli_client_session(args, client_factory=client_factory) as client:
         result = _execute_client_subcommand(client, cmd, subcmd, args)
         _emit_json(result, raw_inclusion=raw_inc)
         return 0
@@ -843,13 +883,13 @@ def _run_accounts_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespa
         return client.accounts.create_manual_account(
             name=str(args.name),
             account_type=str(args.account_type),
-            balance=_parse_decimal(str(args.balance), field_name="balance"),
+            balance=parse_finite_decimal_string(str(args.balance), field_name="balance"),
             nature=BalanceNature(str(args.nature)),
             firm_name=str(args.firm),
         )
     if subcmd == "update-manual":
         bal = (
-            _parse_decimal(str(args.balance), field_name="balance")
+            parse_finite_decimal_string(str(args.balance), field_name="balance")
             if args.balance is not None
             else None
         )
@@ -877,7 +917,7 @@ def _run_holdings_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespa
         return client.investments.search_securities(str(args.query))
     if subcmd == "add-manual":
         basis = (
-            _parse_decimal(str(args.cost_basis), field_name="cost_basis")
+            parse_finite_decimal_string(str(args.cost_basis), field_name="cost_basis")
             if args.cost_basis is not None
             else None
         )
@@ -885,21 +925,21 @@ def _run_holdings_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespa
             user_account_id=int(args.account_id),
             ticker=str(args.ticker),
             description=str(args.description),
-            quantity=_parse_decimal(str(args.quantity), field_name="quantity"),
-            price=_parse_decimal(str(args.price), field_name="price"),
+            quantity=parse_finite_decimal_string(str(args.quantity), field_name="quantity"),
+            price=parse_finite_decimal_string(str(args.price), field_name="price"),
             cost_basis=basis,
         )
     if subcmd == "update-manual":
         basis = (
-            _parse_decimal(str(args.cost_basis), field_name="cost_basis")
+            parse_finite_decimal_string(str(args.cost_basis), field_name="cost_basis")
             if args.cost_basis is not None
             else None
         )
         return client.investments.update_manual_holding(
             user_account_id=int(args.account_id),
             ticker=str(args.ticker),
-            quantity=_parse_decimal(str(args.quantity), field_name="quantity"),
-            price=_parse_decimal(str(args.price), field_name="price"),
+            quantity=parse_finite_decimal_string(str(args.quantity), field_name="quantity"),
+            price=parse_finite_decimal_string(str(args.price), field_name="price"),
             cost_basis=basis,
             holding_id=str(args.holding_id),
             description=str(args.description),
@@ -907,7 +947,7 @@ def _run_holdings_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespa
     if subcmd == "set-cash":
         return client.investments.update_manual_cash_balance(
             user_account_id=int(args.account_id),
-            cash_amount=_parse_decimal(str(args.amount), field_name="amount"),
+            cash_amount=parse_finite_decimal_string(str(args.amount), field_name="amount"),
         )
     return client.investments.remove_manual_holding(
         user_account_id=int(args.account_id),
@@ -917,8 +957,8 @@ def _run_holdings_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespa
 
 
 def _run_histories_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
-    s_dt = _parse_iso_date(str(args.start), field_name="start")
-    e_dt = _parse_iso_date(str(args.end), field_name="end")
+    s_dt = parse_iso_date_string(str(args.start), field_name="start")
+    e_dt = parse_iso_date_string(str(args.end), field_name="end")
     if subcmd == "net-worth":
         return client.histories.get_net_worth(s_dt, e_dt)
     if subcmd == "balances":
@@ -935,16 +975,16 @@ def _run_histories_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namesp
 def _run_transactions_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
     if subcmd == "list":
         return client.transactions.list_transactions(
-            _parse_iso_date(str(args.start), field_name="start"),
-            _parse_iso_date(str(args.end), field_name="end"),
+            parse_iso_date_string(str(args.start), field_name="start"),
+            parse_iso_date_string(str(args.end), field_name="end"),
             account_ids=args.account_id,
             sort_order=SortOrder(str(args.sort)),
         )
     if subcmd == "create":
         return client.transactions.create_manual_transaction(
             user_account_id=int(args.account_id),
-            transaction_date=_parse_iso_date(str(args.date), field_name="date"),
-            amount=_parse_decimal(str(args.amount), field_name="amount"),
+            transaction_date=parse_iso_date_string(str(args.date), field_name="date"),
+            amount=parse_finite_decimal_string(str(args.amount), field_name="amount"),
             description=str(args.description),
             category_id=args.category_id,
             merchant=str(args.merchant),
@@ -992,19 +1032,19 @@ def _run_tags_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) 
 def _run_cashflow_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
     if subcmd == "spending":
         return client.cashflow.get_user_spending(
-            _parse_iso_date(str(args.start), field_name="start"),
-            _parse_iso_date(str(args.end), field_name="end"),
+            parse_iso_date_string(str(args.start), field_name="start"),
+            parse_iso_date_string(str(args.end), field_name="end"),
         )
     if subcmd == "set-spending-target":
         return client.cashflow.set_target_spending(
-            _parse_decimal(str(args.amount), field_name="amount"),
+            parse_finite_decimal_string(str(args.amount), field_name="amount"),
             interval=SpendingInterval(str(args.interval)),
         )
     if subcmd == "savings-target":
         return client.cashflow.get_savings_target()
     if subcmd == "set-savings-target":
         return client.cashflow.set_target_saving(
-            _parse_decimal(str(args.amount), field_name="amount")
+            parse_finite_decimal_string(str(args.amount), field_name="amount")
         )
     if subcmd == "annual":
         return client.cashflow.get_annual_cashflow(year=args.year)

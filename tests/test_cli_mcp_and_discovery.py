@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -166,7 +167,11 @@ def _stub_client_factory(policy: MutationPolicy) -> EmpowerClient:
             headers={"Content-Type": "application/json"},
             text=json.dumps(
                 {
-                    "spHeader": {"success": True, "authLevel": "SESSION_AUTHENTICATED"},
+                    "spHeader": {
+                        "success": True,
+                        "authLevel": "SESSION_AUTHENTICATED",
+                        "csrf": "live-secret-csrf-999",
+                    },
                     "spData": payload_map,
                 }
             ),
@@ -184,10 +189,14 @@ def test_static_spa_route_discovery_and_serialization(tmp_path: Path) -> None:
         """
         const A = "https://pc-api.empower-retirement.com/api/newaccount/getAccounts2";
         const B = '/api/NewAccount/GetAccounts';
+        const B2 = "/NewAccount/getAccounts2";
+        const B_MISMATCH = "/newaccount/shouldNotMatchMismatchedQuote';
         const C = `invest/getBrandNewAnalyticsV4`;
         const D = "/api/transfer/submitTransferV9";
         const E = "/api/unknownsvc/notEmpower";
         const F = "/api/credential/authenticatePasskey";
+        const G = "/api/fptopicuser/getUserTopics";
+        const H = "/api/sponsor/createMoneyTransfer";
         """,
         encoding="utf-8",
     )
@@ -197,8 +206,12 @@ def test_static_spa_route_discovery_and_serialization(tmp_path: Path) -> None:
     extracted = extract_routes_from_js_text(js_file.read_text(encoding="utf-8"))
     assert "/newaccount/getAccounts2" in extracted
     assert "/NewAccount/GetAccounts" in extracted
+    assert "/NewAccount/getAccounts2" in extracted
+    assert "/newaccount/shouldNotMatchMismatchedQuote" not in extracted
     assert "/invest/getBrandNewAnalyticsV4" in extracted
     assert "/transfer/submitTransferV9" in extracted
+    assert "/fptopicuser/getUserTopics" in extracted
+    assert "/sponsor/createMoneyTransfer" in extracted
     assert "/unknownsvc/notEmpower" not in extracted
 
     assert (
@@ -238,7 +251,18 @@ def test_static_spa_route_discovery_and_serialization(tmp_path: Path) -> None:
 
     assert serialize_model(Decimal("12.30")) == "12.30"
     assert serialize_model(Decimal("NaN")) is None
+    assert serialize_model(0.0) == 0.0 and isinstance(serialize_model(0.0), float)
+    assert serialize_model(float("nan")) is None
+    assert serialize_model(float("inf")) is None
+    assert type(serialize_model(EndpointSafety.READ)) is str
     assert serialize_model(Path("a/b")) == str(Path("a/b"))
+
+    (bundle_dir / "second.js").write_text('const X = "/api/invest/getQuotes";', encoding="utf-8")
+    with pytest.raises(EmpowerConfigurationError, match="max_files"):
+        scan_bundle_paths([bundle_dir], max_files=1)
+    (bundle_dir / "second.js").unlink()
+    with pytest.raises(EmpowerConfigurationError, match="Unsupported bundle file extension"):
+        scan_bundle_paths([bundle_dir / "logo.png"])
     with _stub_client_factory(MutationPolicy.READ_ONLY) as cl:
         acct = cl.accounts.list_accounts().accounts[0]
         assert "raw" not in serialize_model(acct, raw_inclusion=RawFieldInclusion.OMIT_RAW)
@@ -431,6 +455,70 @@ def test_cli_full_domain_coverage_dry_run_live_write_and_vcr_replay(
     vcr_out = json.loads(capsys.readouterr().out)
     assert vcr_out["summary"]["networth"] == "777.00"
 
+    # Offline --replay-cassettes auth status --verify works offline and preserves float types
+    store.save(
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/login/querySession",
+        request_payload={"apiClient": "WEB"},
+        status_code=200,
+        response_headers={"Content-Type": "application/json"},
+        response_body=json.dumps(
+            {
+                "spHeader": {
+                    "success": True,
+                    "authLevel": "SESSION_AUTHENTICATED",
+                    "SP_HEADER_VERSION": 88,
+                },
+                "spData": {},
+            }
+        ),
+    )
+    assert (
+        cli_main(
+            [
+                "--session",
+                str(tmp_path / "absent_sess.json"),
+                "--circuit-file",
+                str(tmp_path / "absent_cb.json"),
+                "--replay-cassettes",
+                str(cassette_dir),
+                "auth",
+                "status",
+                "--verify",
+            ]
+        )
+        == 0
+    )
+    status_vcr = json.loads(capsys.readouterr().out)
+    assert status_vcr["verified_auth_level"] == "SESSION_AUTHENTICATED"
+    assert isinstance(status_vcr["saved_at_epoch"], float)
+
+    # CLI keepalive and --include-raw raw must redact header.csrf and header.raw.csrf
+    assert (
+        cli_main(["--include-raw", "auth", "keepalive"], client_factory=_stub_client_factory) == 0
+    )
+    ka_out = json.loads(capsys.readouterr().out)
+    assert ka_out["header"]["csrf"] == "***REDACTED***"
+    assert ka_out["header"]["raw"]["csrf"] == "***REDACTED***"
+
+    # Strict ISO date & decimal parsing guards
+    assert (
+        cli_main(
+            ["histories", "net-worth", "--start", "2026-W01-1", "--end", "2026-12-19"],
+            client_factory=_stub_client_factory,
+        )
+        == 1
+    )
+    assert "YYYY-MM-DD" in capsys.readouterr().err
+    assert (
+        cli_main(
+            ["--dry-run", "cashflow", "set-spending-target", "12,50"],
+            client_factory=_stub_client_factory,
+        )
+        == 1
+    )
+    assert "ambiguous comma" in capsys.readouterr().err
+
 
 def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
     js_bundle = tmp_path / "mcp_bundle.js"
@@ -552,7 +640,7 @@ def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
                 {
                     "action": "set_cash",
                     "user_account_id": 1001,
-                    "quantity": "500.00",
+                    "cash_amount": "500.00",
                     "execution_mode": "live_write",
                 },
             ),
@@ -586,4 +674,167 @@ def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
                 },
             )
 
+        # Uncataloged and AUTH_FLOW endpoints are also blocked on call_cataloged_rpc
+        with pytest.raises(ToolError, match="not in ROUTE_CATALOG"):
+            await live_server.call_tool(
+                "call_cataloged_rpc",
+                {
+                    "endpoint": "/transfer/submitTransferV99",
+                    "execution_mode": "live_write",
+                },
+            )
+        with pytest.raises(ToolError, match="AUTH_FLOW"):
+            await live_server.call_tool(
+                "call_cataloged_rpc",
+                {
+                    "endpoint": "/credential/challengeSms",
+                    "execution_mode": "read_only",
+                },
+            )
+
+        # Invalid enum string converts cleanly into redacted ToolError (no raw ValueError crash)
+        with pytest.raises(ToolError, match="Invalid consolidation"):
+            await live_server.call_tool("list_holdings", {"consolidation": "bogus"})
+
+        # Omitting balance on manual account rename and omitting kind on category rename
+        # must NOT inject balance="0" or type="EXPENSE"
+        acct_rename_dry = await live_server.call_tool(
+            "manage_manual_account",
+            {
+                "action": "update",
+                "user_account_id": 1001,
+                "name": "Emergency Fund",
+                "execution_mode": "dry_run",
+            },
+        )
+        acct_txt = str(acct_rename_dry)
+        assert "Emergency Fund" in acct_txt
+        assert '"balance"' not in acct_txt
+
+        cat_rename_dry = await live_server.call_tool(
+            "manage_category",
+            {
+                "action": "update",
+                "category_id": 501,
+                "name": "Bonus",
+                "execution_mode": "dry_run",
+            },
+        )
+        cat_txt = str(cat_rename_dry)
+        assert "Bonus" in cat_txt
+        assert "EXPENSE" not in cat_txt
+
+        # Omitting cash_amount on set_cash or omitting quantity on holding update raises ToolError
+        with pytest.raises(ToolError, match="cash_amount is required"):
+            await live_server.call_tool(
+                "manage_manual_holding",
+                {"action": "set_cash", "user_account_id": 1001, "price": "500.00"},
+            )
+        with pytest.raises(ToolError, match="quantity is required"):
+            await live_server.call_tool(
+                "manage_manual_holding",
+                {"action": "update", "user_account_id": 1001, "ticker": "VTI", "price": "300.00"},
+            )
+
+        # call_cataloged_rpc redacts header.csrf
+        raw_res = await live_server.call_tool(
+            "call_cataloged_rpc",
+            {"endpoint": "/transactiontag/getTags", "execution_mode": "read_only"},
+        )
+        assert "live-secret-csrf-999" not in str(raw_res)
+
     anyio.run(_exercise_live_server)
+
+    # Corrupt/untrusted session file reports session_status="invalid" (not "missing")
+    from personal_capital.mcp_server import build_mcp_arg_parser, resolve_mcp_cli_policy
+    from personal_capital.session import (
+        CookieRecord,
+        SessionState,
+        SessionStore,
+        write_private_atomic,
+    )
+
+    bad_sess = tmp_path / "bad_session.json"
+    write_private_atomic(
+        bad_sess,
+        json.dumps(
+            {"version": 1, "csrf": "tok", "base_url": "https://evil.example", "cookies": []}
+        ),
+    )
+    bad_server = create_mcp_server(session_path=bad_sess, circuit_state_path=tmp_path / "cb2.json")
+
+    async def _check_invalid_status() -> None:
+        res = await bad_server.call_tool("get_session_status", {})
+        assert "invalid" in str(res)
+
+    anyio.run(_check_invalid_status)
+
+    # EMPOWER_MCP_MUTATION_POLICY validation (case-insensitive valid, SystemExit on invalid)
+    mcp_parser = build_mcp_arg_parser()
+    old_env = os.environ.get("EMPOWER_MCP_MUTATION_POLICY")
+    try:
+        os.environ["EMPOWER_MCP_MUTATION_POLICY"] = " LIVE_WRITE "
+        assert resolve_mcp_cli_policy(mcp_parser, None) == MutationPolicy.LIVE_WRITE
+        os.environ["EMPOWER_MCP_MUTATION_POLICY"] = "not_a_policy"
+        with pytest.raises(SystemExit):
+            resolve_mcp_cli_policy(mcp_parser, None)
+    finally:
+        os.environ.pop("EMPOWER_MCP_MUTATION_POLICY", None)
+        if old_env is not None:
+            os.environ["EMPOWER_MCP_MUTATION_POLICY"] = old_env
+
+    # Live-path MCP _client_session persists rotated spHeader.csrf back to SessionStore
+    live_sess_path = tmp_path / "live_mcp_sess.json"
+    SessionStore(live_sess_path).save(
+        SessionState(
+            csrf="initial-csrf-1",
+            cookies=(
+                CookieRecord(name="JSESSIONID", value="s1", domain=".empower-retirement.com"),
+            ),
+        )
+    )
+    # Monkeypatch EmpowerClient inside mcp_server to inject stub transport with real SessionStore
+    orig_cls = EmpowerClient
+
+    def _fake_empower_client(**kwargs: Any) -> EmpowerClient:
+        def _rot_responder(req: HttpRequest) -> HttpResponse:
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=json.dumps(
+                    {
+                        "spHeader": {
+                            "success": True,
+                            "authLevel": "SESSION_AUTHENTICATED",
+                            "csrf": "rotated-csrf-2",
+                            "SP_HEADER_VERSION": 55,
+                        },
+                        "spData": {"tags": []},
+                    }
+                ),
+                url=req.url,
+            )
+
+        return orig_cls(ReplayTransport(stub_handler=_rot_responder), **kwargs)
+
+    import personal_capital.mcp_server as mcp_mod
+
+    orig_mod_cls = mcp_mod.EmpowerClient
+    mcp_mod.EmpowerClient = _fake_empower_client  # type: ignore[misc]
+    try:
+        persisting_srv = create_mcp_server(
+            session_path=live_sess_path,
+            circuit_state_path=tmp_path / "cb3.json",
+        )
+
+        async def _call_persisting() -> None:
+            await persisting_srv.call_tool("list_tags", {})
+
+        anyio.run(_call_persisting)
+    finally:
+        mcp_mod.EmpowerClient = orig_mod_cls  # type: ignore[misc]
+
+    reloaded_sess = SessionStore(live_sess_path).load()
+    assert reloaded_sess is not None
+    assert reloaded_sess.csrf == "rotated-csrf-2"
+    assert reloaded_sess.last_server_change_id == 55

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,6 +21,85 @@ if TYPE_CHECKING:
     from personal_capital.rpc import RpcClient
 
 _RESERVED_PROTOCOL_KEYS: frozenset[str] = frozenset({"csrf", "apiclient", "lastserverchangeid"})
+_STRICT_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_PLAIN_DECIMAL_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)")
+_GROUPED_US_DECIMAL_RE = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d*)?")
+
+
+def _require_str(raw: object, *, message: str) -> str:
+    if not isinstance(raw, str):
+        raise EmpowerConfigurationError(message)
+    return raw
+
+
+def parse_iso_date_string(raw: str, *, field_name: str) -> date:
+    """Parse a strict `YYYY-MM-DD` calendar date string (rejecting ISO week dates)."""
+    text = _require_str(
+        raw,
+        message=f"{field_name} must be an ISO-8601 YYYY-MM-DD date string, got {raw!r}.",
+    )
+    cleaned = text.strip()
+    if _STRICT_ISO_DATE_RE.fullmatch(cleaned) is None:
+        raise EmpowerConfigurationError(
+            f"{field_name} must be an ISO-8601 YYYY-MM-DD date string, got {raw!r}."
+        )
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise EmpowerConfigurationError(
+            f"{field_name} must be an ISO-8601 YYYY-MM-DD date string, got {raw!r}."
+        ) from exc
+
+
+def _normalize_decimal_text(raw: str, *, field_name: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise EmpowerConfigurationError(f"{field_name} must be a finite decimal string.")
+    if "," in cleaned:
+        if _GROUPED_US_DECIMAL_RE.fullmatch(cleaned) is None:
+            raise EmpowerConfigurationError(
+                f"{field_name} has ambiguous comma placement {raw!r}; use '.' as decimal separator."
+            )
+        return cleaned.replace(",", "")
+    if _PLAIN_DECIMAL_RE.fullmatch(cleaned) is None:
+        raise EmpowerConfigurationError(
+            f"{field_name} must be a finite decimal string, got {raw!r}."
+        )
+    return cleaned
+
+
+def parse_finite_decimal_string(raw: str, *, field_name: str) -> Decimal:
+    """Parse a finite decimal string (accepting `1234.56` or US `1,234.56`, rejecting `12,50`)."""
+    text = _require_str(raw, message=f"{field_name} must be a finite decimal string.")
+    normalized_text = _normalize_decimal_text(text, field_name=field_name)
+    try:
+        val = Decimal(normalized_text)
+    except InvalidOperation as exc:
+        raise EmpowerConfigurationError(
+            f"{field_name} must be a finite decimal string, got {raw!r}."
+        ) from exc
+    if not val.is_finite() or abs(val.adjusted()) > 30:
+        raise EmpowerConfigurationError(
+            f"{field_name} must be a finite decimal within supported magnitude, got {raw!r}."
+        )
+    return val
+
+
+def parse_enum_string[EnumT: Enum](
+    raw: str,
+    enum_cls: type[EnumT],
+    *,
+    field_name: str,
+) -> EnumT:
+    """Case-insensitively parse `raw` into a member of `enum_cls`."""
+    text = _require_str(raw, message=f"{field_name} must be a string.")
+    needle = text.strip().lower()
+    by_lower = {str(member.value).lower(): member for member in enum_cls}
+    matched = by_lower.get(needle)
+    if matched is not None:
+        return matched
+    allowed = ", ".join(repr(str(member.value)) for member in enum_cls)
+    raise EmpowerConfigurationError(f"Invalid {field_name} {raw!r}; expected one of: {allowed}.")
 
 
 def _require_iso_date_obj(raw: object, *, field_name: str) -> str:

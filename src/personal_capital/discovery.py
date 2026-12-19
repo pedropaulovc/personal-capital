@@ -6,10 +6,12 @@ HTML shells, source maps, or HAR exports without probing live servers.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from personal_capital._typing import is_str_dict
 from personal_capital.enums import EndpointSafety, RawFieldInclusion, RouteCatalogMatch
 from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.routes import ROUTE_CATALOG, RouteSpec, normalize_rpc_path
@@ -20,51 +22,16 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024
+_DEFAULT_MAX_FILES = 2_000
+_DEFAULT_MAX_TOTAL_BYTES = 200 * 1024 * 1024
 
 _SCANNABLE_SUFFIXES: frozenset[str] = frozenset(
     {".js", ".mjs", ".cjs", ".ts", ".html", ".htm", ".json", ".har", ".map", ".txt"}
 )
 
-_KNOWN_SERVICES: tuple[str, ...] = (
-    "account",
-    "auth",
-    "completeness",
-    "credential",
-    "empower",
-    "esog",
-    "fastlink",
-    "filecabinet",
-    "financialplanner",
-    "fptopic",
-    "fundfee",
-    "invest",
-    "login",
-    "message",
-    "milestone",
-    "mtr",
-    "newaccount",
-    "pcbmicrodeposit",
-    "person",
-    "profile",
-    "search",
-    "site",
-    "strategy",
-    "transaction",
-    "transactioncategory",
-    "transactiontag",
-    "transfer",
-)
-
 # Matches `/api/<service>/<action>[/<sub1>[/<sub2>]]` inside quotes, backticks, or full URLs.
 _EXPLICIT_API_PATH_RE = re.compile(
     r"""(?:https?://[A-Za-z0-9.-]+)?/api/([A-Za-z][A-Za-z0-9_-]{1,40}(?:/[A-Za-z][A-Za-z0-9_-]{1,64}){1,3})(?=[`'\"?#\s),;\]}]|$)"""
-)
-
-# Matches quoted service-relative routes like `"/newaccount/getAccounts2"` or `"invest/getQuotes"`
-# used by SPA helper wrappers that prepend `/api/` automatically.
-_SERVICE_ALT = "|".join(re.escape(svc) for svc in _KNOWN_SERVICES)
-_QUOTED_SERVICE_ROUTE_RE = re.compile(
-    rf"""[`'\"]/?((?:{_SERVICE_ALT})/[A-Za-z][A-Za-z0-9_-]{{1,64}}(?:/[A-Za-z][A-Za-z0-9_-]{{1,64}}){{0,2}})[`'\"]"""
 )
 
 _FORBIDDEN_KEYWORDS: tuple[str, ...] = (
@@ -91,6 +58,28 @@ _READ_ACTION_PREFIXES: tuple[str, ...] = (
     "compare",
     "fetch",
 )
+
+
+def _derive_known_services(catalog: Mapping[str, RouteSpec]) -> tuple[str, ...]:
+    services: set[str] = set()
+    for spec in catalog.values():
+        parts = [seg for seg in spec.path.split("/") if seg]
+        if parts:
+            services.add(parts[0].lower())
+    return tuple(sorted(services))
+
+
+@functools.lru_cache(maxsize=16)
+def _compile_quoted_service_route_re(services: tuple[str, ...]) -> re.Pattern[str] | None:
+    if not services:
+        return None
+    service_alt = "|".join(re.escape(svc) for svc in services)
+    # Match opening and closing delimiter via (?P<q>...)...(?P=q) and match the service
+    # segment case-insensitively so mixed-case routes like "/NewAccount/getAccounts2"
+    # are captured and reported under `case_drift_routes`.
+    return re.compile(
+        rf"""(?P<q>[`'\"])/?((?i:(?:{service_alt}))/[A-Za-z][A-Za-z0-9_-]{{1,64}}(?:/[A-Za-z][A-Za-z0-9_-]{{1,64}}){{0,2}})(?P=q)"""
+    )
 
 
 def infer_route_safety(normalized_path: str) -> EndpointSafety:
@@ -141,14 +130,20 @@ class RouteDiscoveryReport:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the discovery report into a deterministic JSON-ready dictionary."""
-        from personal_capital._typing import is_str_dict
-
         serialized = serialize_model(self, raw_inclusion=RawFieldInclusion.OMIT_RAW)
         return dict(serialized) if is_str_dict(serialized) else {}
 
 
-def extract_routes_from_js_text(js_text: str) -> tuple[str, ...]:
+def extract_routes_from_js_text(
+    js_text: str,
+    *,
+    catalog: Mapping[str, RouteSpec] | None = None,
+) -> tuple[str, ...]:
     """Extract canonicalized `/<service>/<action>` Empower RPC paths from static JS/HAR text."""
+    active_catalog = catalog if catalog is not None else ROUTE_CATALOG
+    known_services_tuple = _derive_known_services(active_catalog)
+    known_services_set = frozenset(known_services_tuple)
+
     found: set[str] = set()
     for match in _EXPLICIT_API_PATH_RE.finditer(js_text):
         candidate = "/" + match.group(1)
@@ -157,41 +152,80 @@ def extract_routes_from_js_text(js_text: str) -> tuple[str, ...]:
         except EmpowerConfigurationError:
             continue
         first_seg = canonical.split("/", 2)[1].lower()
-        if first_seg in _KNOWN_SERVICES:
+        if first_seg in known_services_set:
             found.add(canonical)
 
-    for match in _QUOTED_SERVICE_ROUTE_RE.finditer(js_text):
-        candidate = "/" + match.group(1)
-        try:
-            canonical = normalize_rpc_path(candidate)
-        except EmpowerConfigurationError:
-            continue
-        found.add(canonical)
+    quoted_re = _compile_quoted_service_route_re(known_services_tuple)
+    if quoted_re is not None:
+        for match in quoted_re.finditer(js_text):
+            candidate = "/" + match.group(2)
+            try:
+                canonical = normalize_rpc_path(candidate)
+            except EmpowerConfigurationError:
+                continue
+            found.add(canonical)
 
     return tuple(sorted(found))
 
 
-def _collect_scannable_files(paths: Sequence[Path], *, max_file_bytes: int) -> list[Path]:
+def _require_positive_limit(raw_value: object, *, field_name: str) -> int:
+    if isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value <= 0:
+        raise EmpowerConfigurationError(f"{field_name} must be a positive integer.")
+    return raw_value
+
+
+def _collect_scannable_files(
+    paths: Sequence[Path],
+    *,
+    max_file_bytes: int,
+    max_files: int,
+    max_total_bytes: int,
+) -> list[Path]:
     if not paths:
         raise EmpowerConfigurationError("At least one file or directory path is required.")
-    if isinstance(max_file_bytes, bool) or max_file_bytes <= 0:
-        raise EmpowerConfigurationError("max_file_bytes must be a positive integer.")
+    _require_positive_limit(max_file_bytes, field_name="max_file_bytes")
+    _require_positive_limit(max_files, field_name="max_files")
+    _require_positive_limit(max_total_bytes, field_name="max_total_bytes")
 
     collected: list[Path] = []
     seen_resolved: set[Path] = set()
+    total_bytes = 0
+
+    def _register_file(candidate: Path, *, resolved: Path, size: int) -> None:
+        nonlocal total_bytes
+        if resolved in seen_resolved:
+            return
+        if size > max_file_bytes:
+            raise EmpowerConfigurationError(
+                f"File {candidate} ({size} bytes) exceeds max_file_bytes ({max_file_bytes})."
+            )
+        if len(collected) >= max_files:
+            raise EmpowerConfigurationError(
+                f"Bundle scan exceeded max_files limit ({max_files}); narrow the target directory."
+            )
+        if total_bytes + size > max_total_bytes:
+            raise EmpowerConfigurationError(
+                f"Bundle scan exceeded max_total_bytes limit ({max_total_bytes})."
+            )
+        seen_resolved.add(resolved)
+        total_bytes += size
+        collected.append(candidate)
+
     for raw_path in paths:
         expanded = raw_path.expanduser()
         if not expanded.exists():
             raise EmpowerConfigurationError(f"Bundle scan target does not exist: {expanded}")
         if expanded.is_file():
-            resolved = expanded.resolve()
-            if resolved.stat().st_size > max_file_bytes:
+            if expanded.suffix.lower() not in _SCANNABLE_SUFFIXES:
                 raise EmpowerConfigurationError(
-                    f"File {expanded} exceeds max_file_bytes ({max_file_bytes})."
+                    f"Unsupported bundle file extension {expanded.suffix!r} for {expanded}."
                 )
-            if resolved not in seen_resolved:
-                seen_resolved.add(resolved)
-                collected.append(expanded)
+            try:
+                resolved = expanded.resolve()
+                size = resolved.stat().st_size
+            except OSError as exc:
+                raise EmpowerConfigurationError(f"Failed inspecting {expanded}: {exc}") from exc
+            _register_file(expanded, resolved=resolved, size=size)
             continue
 
         for child in sorted(expanded.rglob("*")):
@@ -202,12 +236,9 @@ def _collect_scannable_files(paths: Sequence[Path], *, max_file_bytes: int) -> l
             try:
                 resolved = child.resolve()
                 size = resolved.stat().st_size
-            except OSError:
-                continue
-            if size > max_file_bytes or resolved in seen_resolved:
-                continue
-            seen_resolved.add(resolved)
-            collected.append(child)
+            except OSError as exc:
+                raise EmpowerConfigurationError(f"Failed inspecting {child}: {exc}") from exc
+            _register_file(child, resolved=resolved, size=size)
     return collected
 
 
@@ -216,6 +247,8 @@ def scan_bundle_paths(
     *,
     catalog: Mapping[str, RouteSpec] | None = None,
     max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
+    max_files: int = _DEFAULT_MAX_FILES,
+    max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
 ) -> RouteDiscoveryReport:
     """Scan local JS/HTML/HAR files or directories and diff routes against `ROUTE_CATALOG`."""
     active_catalog = catalog if catalog is not None else ROUTE_CATALOG
@@ -223,7 +256,12 @@ def scan_bundle_paths(
         spec.path.lower(): spec for spec in active_catalog.values()
     }
 
-    target_files = _collect_scannable_files(paths, max_file_bytes=max_file_bytes)
+    target_files = _collect_scannable_files(
+        paths,
+        max_file_bytes=max_file_bytes,
+        max_files=max_files,
+        max_total_bytes=max_total_bytes,
+    )
     sources_by_route: dict[str, set[str]] = {}
 
     for file_path in target_files:
@@ -231,7 +269,7 @@ def scan_bundle_paths(
             content = file_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             raise EmpowerConfigurationError(f"Failed reading {file_path}: {exc}") from exc
-        for route in extract_routes_from_js_text(content):
+        for route in extract_routes_from_js_text(content, catalog=active_catalog):
             sources_by_route.setdefault(route, set()).add(file_path.name)
 
     cataloged: list[DiscoveredRoute] = []
