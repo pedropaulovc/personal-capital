@@ -249,12 +249,13 @@ class EmpowerClient:
                 "Run `pc auth browser`, `pc auth import-curl`, or `pc auth login` first.",
                 endpoint="/login/querySession",
             )
+        runtime_store = None if cassette_mode == CassetteMode.REPLAY_ONLY else store
         client = cls(
             base_url=cached.base_url,
             mutation_policy=mutation_policy,
             pacing_profile=pacing_profile,
             circuit_state_path=circuit_state_path,
-            session_store=store,
+            session_store=runtime_store,
             cassette_mode=cassette_mode,
             cassette_dir=cassette_dir,
         )

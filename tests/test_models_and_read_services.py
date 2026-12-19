@@ -1137,6 +1137,12 @@ def test_empower_client_factories_and_validation(
         injected_client.auth.keepalive()
     assert not default_sess_probe.exists()
 
+    with EmpowerClient.from_cached_session(
+        session_path=seeded_sess,
+        cassette_mode=CassetteMode.REPLAY_ONLY,
+    ) as replay_cached_client:
+        assert replay_cached_client.auth.session_store.persistence == SessionPersistence.MEMORY
+
     # List-shaped tags spData and lowercase "you" in dict-shaped quotes histories
     assert parse_tags([{"tagId": 99, "name": "list-tag"}])[0].tag_id == 99
     lc_quotes = parse_quotes_snapshot(
