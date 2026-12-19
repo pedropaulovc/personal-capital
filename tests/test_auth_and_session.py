@@ -946,3 +946,127 @@ def test_headed_playwright_bootstrap_and_cli_subcommands(
     assert cli_main(["--session", str(sess_file), "auth", "logout"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "cleared"
     assert not sess_file.exists()
+
+    # CLI clean error handling without raw Python traceback on invalid --file
+    rc_err = cli_main(
+        ["--session", str(sess_file), "auth", "import-curl", "--file", str(tmp_path / "nope.curl")]
+    )
+    assert rc_err == 1
+    assert "Error:" in capsys.readouterr().err
+
+
+def test_authenticate_username_mismatch_query_920_and_bad_sms_code(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "multi_user.json")
+    store.save(
+        SessionState(
+            csrf="alice-csrf",
+            cookies=(
+                CookieRecord(
+                    name="JSESSIONID", value="alice-sess", domain=".empower-retirement.com"
+                ),
+            ),
+            username_hint="alice@example.test",
+        )
+    )
+
+    # Disk file manually spiked with third-party & CF cookies -> load() sanitizes them out
+    write_private_atomic(
+        store.path,
+        json.dumps(
+            {
+                "version": 1,
+                "csrf": "alice-csrf",
+                "username_hint": "alice@example.test",
+                "cookies": [
+                    {
+                        "name": "JSESSIONID",
+                        "value": "alice-sess",
+                        "domain": ".empower-retirement.com",
+                    },
+                    {"name": "__cf_bm", "value": "drop", "domain": ".empower-retirement.com"},
+                    {"name": "gh", "value": "drop", "domain": ".github.com"},
+                ],
+            }
+        ),
+    )
+    loaded_sanitized = store.load()
+    assert loaded_sanitized is not None
+    assert [c.name for c in loaded_sanitized.cookies] == ["JSESSIONID"]
+
+    # POSIX cURL with ^" inside quoted cookie value must not strip ^
+    posix_caret = import_session_from_curl(
+        "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' "
+        "-H 'Cookie: JSESSIONID=val^\"keep' -d 'csrf=tok-caret'"
+    )
+    assert posix_caret.cookies[0].value == 'val^"keep'
+
+    # authenticate() for bob@example.test must NOT reuse alice's cached session
+    queried_session = {"count": 0}
+
+    def bob_responder(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/api/login/querySession"):
+            queried_session["count"] += 1
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"spHeader":{"success":false,"errors":[{"code":920,"message":"Migrated"}]}}',
+                url=req.url,
+            )
+        if req.url.endswith("/api/auth/multiauth/noauth/authenticate"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"success":true,"idToken":"bob-jwt"}',
+                url=req.url,
+            )
+        if req.url.endswith("/api/credential/authenticateToken"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=json.dumps(
+                    {
+                        "spHeader": {
+                            "success": False,
+                            "csrf": "bob-mfa-csrf",
+                            "errors": [{"code": 200, "message": "Authorization required"}],
+                        }
+                    }
+                ),
+                url=req.url,
+            )
+        if req.url.endswith("/api/credential/challengeSmsFreemium"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"spHeader":{"success":true,"csrf":"bob-mfa-csrf"}}',
+                url=req.url,
+            )
+        if req.url.endswith("/api/credential/authenticateSmsFreemium"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=json.dumps(
+                    {
+                        "spHeader": {
+                            "success": False,
+                            "errors": [{"code": 400, "message": "Invalid SMS code"}],
+                        }
+                    }
+                ),
+                url=req.url,
+            )
+        raise AssertionError(f"Unexpected URL: {req.url}")
+
+    svc = AuthService(RpcClient(ReplayTransport(stub_handler=bob_responder)), session_store=store)
+    # Wrong SMS code transitions to REJECTED and raises LoginRejectedError (not EmpowerRpcError)
+    with pytest.raises(LoginRejectedError, match="Invalid SMS code"):
+        svc.authenticate(
+            Credentials(username="bob@example.test", password="pw"),
+            sms_code_provider=lambda: "000000",
+        )
+    assert queried_session["count"] == 0
+    assert svc.phase == AuthPhase.REJECTED
+
+    # query_session() on code-920 cached session returns SESSION_EXPIRED instead of raising
+    health_920 = svc.query_session()
+    assert health_920.phase == AuthPhase.SESSION_EXPIRED

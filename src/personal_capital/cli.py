@@ -18,22 +18,18 @@ from personal_capital.auth import (
 )
 from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.enums import AuthFlowKind, PacingProfile, PromptPolicy
+from personal_capital.exceptions import EmpowerError
 from personal_capital.pacing import PacingController
 from personal_capital.routes import serialize_routes
 from personal_capital.rpc import RpcClient
 from personal_capital.session import (
     DEFAULT_BROWSER_PROFILE_DIR,
     DEFAULT_CIRCUIT_PATH,
-    SessionState,
     SessionStore,
     resolve_default_session_path,
 )
-from personal_capital.transport.curl_cffi_transport import (
-    DEFAULT_API_BASE_URL,
-    DEFAULT_FRONTEND_ORIGIN,
-    DEFAULT_USER_AGENT,
-    CurlCffiTransport,
-)
+from personal_capital.telemetry import TelemetryInstruments, build_telemetry
+from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -43,7 +39,7 @@ def _emit_json(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, indent=2) + "\n")
 
 
-def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pc",
         description="Anti-bot-aware Empower Personal Dashboard (ira.empower-retirement.com) CLI",
@@ -75,6 +71,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     )
 
     auth_cmd = sub.add_parser("auth", help="Manage Empower session bootstrap and circuit state")
+    auth_cmd.set_defaults(_help_parser=auth_cmd)
     auth_sub = auth_cmd.add_subparsers(dest="auth_command")
 
     status_cmd = auth_sub.add_parser("status", help="Inspect cached session and circuit breaker")
@@ -143,41 +140,40 @@ def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
 
     auth_sub.add_parser("reset-circuit", help="Reset an open anti-bot circuit breaker")
     auth_sub.add_parser("logout", help="Delete local cached session file")
-    return parser, auth_cmd
+    return parser
 
 
 def _build_live_auth_service(
     args: argparse.Namespace,
     store: SessionStore,
     *,
-    cached: SessionState | None = None,
     breaker: CircuitBreaker | None = None,
+    telemetry: TelemetryInstruments | None = None,
 ) -> AuthService:
-    ua = cached.user_agent if cached is not None else DEFAULT_USER_AGENT
-    base_url = cached.base_url if cached is not None else DEFAULT_API_BASE_URL
-    frontend_origin = (
-        "https://home.personalcapital.com"
-        if base_url == "https://home.personalcapital.com"
-        else DEFAULT_FRONTEND_ORIGIN
-    )
-    transport = CurlCffiTransport(
-        frontend_origin=frontend_origin,
-        user_agent=ua,
-    )
+    resolved_telemetry = telemetry if telemetry is not None else build_telemetry()
+    transport = CurlCffiTransport()
     pacing_profile = PacingProfile(str(args.pacing))
-    pacer = PacingController(pacing_profile, transport_kind=transport.kind)
+    pacer = PacingController(
+        pacing_profile,
+        transport_kind=transport.kind,
+        telemetry=resolved_telemetry,
+    )
     circuit_path: Path = args.circuit_file.expanduser()
-    resolved_breaker = breaker if breaker is not None else CircuitBreaker(state_path=circuit_path)
+    resolved_breaker = (
+        breaker
+        if breaker is not None
+        else CircuitBreaker(state_path=circuit_path, telemetry=resolved_telemetry)
+    )
     rpc = RpcClient(
         transport,
-        base_url=base_url,
         pacing=pacer,
         circuit_breaker=resolved_breaker,
+        telemetry=resolved_telemetry,
     )
     return AuthService(rpc, session_store=store)
 
 
-def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser) -> int:
+def _handle_auth(args: argparse.Namespace) -> int:
     session_path: Path = (
         args.session.expanduser() if args.session is not None else resolve_default_session_path()
     )
@@ -187,7 +183,8 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
     subcmd = args.auth_command
     if subcmd == "status":
         cached = store.load()
-        breaker = CircuitBreaker(state_path=circuit_path)
+        telemetry = build_telemetry()
+        breaker = CircuitBreaker(state_path=circuit_path, telemetry=telemetry)
         circuit_snap = breaker.snapshot()
         result: dict[str, Any] = {
             "session_path": str(store.path),
@@ -200,7 +197,7 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
             "circuit_cooldown_until_epoch": circuit_snap.cooldown_until_epoch,
         }
         if args.verify and cached is not None:
-            svc = _build_live_auth_service(args, store, cached=cached, breaker=breaker)
+            svc = _build_live_auth_service(args, store, breaker=breaker, telemetry=telemetry)
             try:
                 svc.apply_session_state(cached)
                 health = svc.query_session()
@@ -308,7 +305,7 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
         return 0
 
     if subcmd == "reset-circuit":
-        breaker = CircuitBreaker(state_path=circuit_path)
+        breaker = CircuitBreaker(state_path=circuit_path, telemetry=build_telemetry())
         breaker.reset()
         _emit_json({"status": "reset", "circuit_state": breaker.snapshot().state.value})
         return 0
@@ -318,12 +315,14 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
         _emit_json({"status": "cleared", "session_path": str(store.path)})
         return 0
 
-    auth_parser.print_help(sys.stderr)
+    help_parser: argparse.ArgumentParser | None = getattr(args, "_help_parser", None)
+    if help_parser is not None:
+        help_parser.print_help(sys.stderr)
     return 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser, auth_parser = build_parser()
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "routes":
         items = serialize_routes(args.domain)
@@ -331,7 +330,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "auth":
-        return _handle_auth(args, auth_parser)
+        try:
+            return _handle_auth(args)
+        except (EmpowerError, OSError, UnicodeDecodeError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
 
     parser.print_help(sys.stderr)
     return 1

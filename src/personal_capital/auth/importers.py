@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import platform
 import re
 import shlex
 import time
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from personal_capital._typing import is_obj_list, is_str_dict
 from personal_capital.enums import CookieSecurity
 from personal_capital.exceptions import EmpowerAuthError
 from personal_capital.session import (
+    CLOUDFLARE_COOKIE_PREFIXES,
     DEFAULT_BROWSER_PROFILE_DIR,
     SessionState,
     is_trusted_empower_domain,
@@ -37,7 +39,6 @@ _CSRF_JS_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _PERSONAL_CAPITAL_BASE_URL = "https://home.personalcapital.com"
-_CLOUDFLARE_FILTER_PREFIXES: tuple[str, ...] = ("cf_", "__cf", "_cf")
 _BRACKETED_PASTE_MARKERS: tuple[str, ...] = ("\x1b[200~", "\x1b[201~")
 _CURL_DATA_FLAGS: tuple[str, ...] = (
     "-d",
@@ -62,6 +63,18 @@ _CURL_IGNORED_VALUE_FLAGS: tuple[str, ...] = (
     "--connect-timeout",
     "-x",
     "--proxy",
+    "--resolve",
+    "--connect-to",
+    "-u",
+    "--user",
+    "-c",
+    "--cookie-jar",
+    "-D",
+    "--dump-header",
+    "-K",
+    "--config",
+    "-F",
+    "--form",
 )
 _ANSI_ESCAPES: dict[str, str] = {
     "'": "'",
@@ -71,6 +84,13 @@ _ANSI_ESCAPES: dict[str, str] = {
     "r": "\r",
     "t": "\t",
 }
+
+
+def _safe_urlsplit(raw_url: str) -> SplitResult | None:
+    try:
+        return urlsplit(raw_url)
+    except ValueError:
+        return None
 
 
 def _match_trusted_origin(host: str) -> tuple[str, str] | None:
@@ -89,7 +109,9 @@ def _derive_origin_and_cookie_domain(urls: list[str]) -> tuple[str, str]:
         normalized_url = (
             raw_url if raw_url.lower().startswith(("http://", "https://")) else f"https://{raw_url}"
         )
-        parsed = urlparse(normalized_url)
+        parsed = _safe_urlsplit(normalized_url)
+        if parsed is None:
+            continue
         matched = _match_trusted_origin((parsed.hostname or "").lower())
         if matched is not None:
             return matched
@@ -105,7 +127,12 @@ def _derive_base_url_from_cookies(
 ) -> str:
     url_origin: str | None = None
     if current_url:
-        matched = _match_trusted_origin((urlparse(current_url).hostname or "").lower())
+        parsed_curr = _safe_urlsplit(current_url)
+        matched = (
+            _match_trusted_origin((parsed_curr.hostname or "").lower())
+            if parsed_curr is not None
+            else None
+        )
         if matched is not None:
             url_origin = matched[0]
 
@@ -152,7 +179,7 @@ def parse_cookie_header_records(
         clean_name = name.strip()
         if not sep or not clean_name:
             continue
-        if clean_name.lower().startswith(_CLOUDFLARE_FILTER_PREFIXES):
+        if clean_name.lower().startswith(CLOUDFLARE_COOKIE_PREFIXES):
             continue
         records[clean_name] = CookieRecord(
             name=clean_name,
@@ -263,7 +290,7 @@ def _tokenize_curl(text: str) -> list[str]:
         cleaned = cleaned.replace(marker, "")
     cleaned = cleaned.strip()
 
-    if re.search(r"\^[ \t]*\r?\n", cleaned) or '^"' in cleaned or "^'" in cleaned:
+    if re.search(r"\^[ \t]*\r?\n", cleaned) or re.search(r"(?:^|\s)\^[\"\']", cleaned):
         cleaned = re.sub(r"\^[ \t]*\r?\n", " ", cleaned)
         cleaned = re.sub(r"\^(.)", r"\1", cleaned)
     else:
@@ -312,7 +339,10 @@ def _extract_csrf_from_bodies(bodies: list[str], urls: list[str]) -> str:
                 return clean_csrf_string(values[-1])
 
     for url in urls:
-        parsed_q = parse_qs(urlparse(url).query, keep_blank_values=False)
+        split_u = _safe_urlsplit(url)
+        if split_u is None:
+            continue
+        parsed_q = parse_qs(split_u.query, keep_blank_values=False)
         values = parsed_q.get("csrf")
         if values and values[-1].strip():
             return clean_csrf_string(values[-1])
@@ -455,7 +485,7 @@ def _filter_playwright_cookies(raw_cookies: list[Any]) -> tuple[CookieRecord, ..
             continue
         name_val = item.get("name")
         name = name_val.strip() if isinstance(name_val, str) else ""
-        if not name or name.lower().startswith(_CLOUDFLARE_FILTER_PREFIXES):
+        if not name or name.lower().startswith(CLOUDFLARE_COOKIE_PREFIXES):
             continue
         parsed_exp = parse_finite_int(item.get("expires"))
         expires_val = parsed_exp if parsed_exp is not None and parsed_exp > 0 else None
@@ -500,9 +530,11 @@ def import_session_from_har(har_path: Path) -> SessionState:
             continue
         url_val = req.get("url")
         url = url_val if isinstance(url_val, str) else ""
-        parsed = urlparse(url)
-        if not is_trusted_empower_domain(parsed.hostname or "") or not parsed.path.startswith(
-            "/api/"
+        parsed = _safe_urlsplit(url)
+        if (
+            parsed is None
+            or not is_trusted_empower_domain(parsed.hostname or "")
+            or not parsed.path.startswith("/api/")
         ):
             continue
         state = _extract_state_from_har_request(req, url)
@@ -544,7 +576,7 @@ def _extract_state_from_har_request(req: dict[str, Any], url: str) -> SessionSta
                 continue
             c_name_raw = c_item.get("name")
             c_name = c_name_raw.strip() if isinstance(c_name_raw, str) else ""
-            if not c_name or c_name.lower().startswith(_CLOUDFLARE_FILTER_PREFIXES):
+            if not c_name or c_name.lower().startswith(CLOUDFLARE_COOKIE_PREFIXES):
                 continue
             c_val_raw = c_item.get("value")
             cookies_map[c_name] = CookieRecord(
@@ -596,8 +628,8 @@ def _has_dashboard_segment(raw_path: str) -> bool:
 
 def is_dashboard_url(url: str) -> bool:
     """Return True iff `url` is a trusted Empower or Personal Capital `/dashboard` route."""
-    parsed = urlparse(url)
-    if not is_trusted_empower_domain(parsed.hostname or ""):
+    parsed = _safe_urlsplit(url)
+    if parsed is None or not is_trusted_empower_domain(parsed.hostname or ""):
         return False
     if _has_dashboard_segment(parsed.path):
         return True
@@ -613,6 +645,9 @@ def bootstrap_session_via_headed_playwright(
 ) -> SessionState:
     """Open a persistent headed browser, wait for the user to reach /dashboard, and capture auth."""
     import importlib
+
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise EmpowerAuthError("timeout_seconds must be a positive finite number.")
 
     try:
         sync_api: Any = importlib.import_module("playwright.sync_api")
@@ -634,26 +669,36 @@ def bootstrap_session_via_headed_playwright(
             headless=False,
         )
         pages: list[Any] = list(ctx.pages)
-        page: Any = pages[0] if pages else ctx.new_page()
-        page.goto(login_url, wait_until="domcontentloaded")
+        initial_page: Any = pages[0] if pages else ctx.new_page()
+        initial_page.goto(login_url, wait_until="domcontentloaded")
 
         deadline = time.monotonic() + timeout_seconds
         csrf = ""
         final_url = ""
+        matched_page: Any = None
         while time.monotonic() < deadline:
-            current_url = str(getattr(page, "url", "") or "")
-            if is_dashboard_url(current_url):
-                final_url = current_url
+            live_pages: list[Any] = list(ctx.pages)
+            if not live_pages:
+                raise EmpowerAuthError("Browser window was closed before login completed.")
+            for cand_page in live_pages:
+                current_url = str(getattr(cand_page, "url", "") or "")
+                if not is_dashboard_url(current_url):
+                    continue
                 with contextlib.suppress(Exception):
-                    evaluated: Any = page.evaluate(
+                    evaluated: Any = cand_page.evaluate(
                         "() => (typeof window.csrf === 'string' && window.csrf) || ''"
                     )
                     csrf = str(evaluated or "").strip()
                     if not csrf:
-                        csrf = extract_csrf_from_html(str(page.content())) or ""
+                        csrf = extract_csrf_from_html(str(cand_page.content())) or ""
                 if csrf:
+                    final_url = current_url
+                    matched_page = cand_page
                     break
-            page.wait_for_timeout(1000)
+            if csrf:
+                break
+            with contextlib.suppress(Exception):
+                live_pages[-1].wait_for_timeout(1000)
 
         if not csrf:
             raise EmpowerAuthError(
@@ -661,8 +706,9 @@ def bootstrap_session_via_headed_playwright(
             )
 
         ua = DEFAULT_USER_AGENT
+        target_ua_page = matched_page if matched_page is not None else initial_page
         with contextlib.suppress(Exception):
-            eval_ua = page.evaluate("() => navigator.userAgent")
+            eval_ua = target_ua_page.evaluate("() => navigator.userAgent")
             if isinstance(eval_ua, str) and eval_ua.strip():
                 ua = eval_ua.strip()
 
@@ -681,6 +727,7 @@ def bootstrap_session_via_headed_playwright(
     finally:
         try:
             if ctx is not None:
-                ctx.close()
+                with contextlib.suppress(Exception):
+                    ctx.close()
         finally:
             pw.stop()

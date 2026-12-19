@@ -19,7 +19,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import is_obj_list, is_str_dict
 from personal_capital.circuit_breaker import write_private_atomic
@@ -30,6 +30,9 @@ from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_USER_AGENT,
 )
 from personal_capital.transport.protocol import CookieRecord, HttpTransport
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 SESSION_SCHEMA_VERSION = 1
 DEFAULT_STATE_DIR = Path.home() / ".personal-capital"
@@ -44,7 +47,7 @@ ALLOWED_BASE_URLS: frozenset[str] = frozenset(
     }
 )
 
-_CLOUDFLARE_EPHEMERAL_COOKIE_PREFIXES: tuple[str, ...] = ("cf_", "__cf", "_cf")
+CLOUDFLARE_COOKIE_PREFIXES: tuple[str, ...] = ("cf_", "__cf", "_cf")
 _TRUSTED_COOKIE_DOMAINS: tuple[str, ...] = ("empower-retirement.com", "personalcapital.com")
 _VALID_HOSTNAME_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
@@ -59,6 +62,40 @@ def is_trusted_empower_domain(domain_or_host: str) -> bool:
     if not clean or not _VALID_HOSTNAME_RE.fullmatch(clean):
         return False
     return any(clean == root or clean.endswith("." + root) for root in _TRUSTED_COOKIE_DOMAINS)
+
+
+def default_cookie_domain_for_base_url(base_url: str) -> str:
+    """Return default RFC6265 cookie domain matching `base_url`."""
+    if base_url.rstrip("/").lower() == "https://home.personalcapital.com":
+        return ".personalcapital.com"
+    return ".empower-retirement.com"
+
+
+def sanitize_session_cookies(
+    cookies: Iterable[CookieRecord],
+    *,
+    default_domain: str = ".empower-retirement.com",
+) -> tuple[CookieRecord, ...]:
+    """Filter Cloudflare and untrusted third-party cookies and normalize domains."""
+    sanitized: list[CookieRecord] = []
+    for c in cookies:
+        clean_name = c.name.strip()
+        if not clean_name or clean_name.lower().startswith(CLOUDFLARE_COOKIE_PREFIXES):
+            continue
+        clean_dom = c.domain.strip().lower() or default_domain
+        if not is_trusted_empower_domain(clean_dom):
+            continue
+        sanitized.append(
+            CookieRecord(
+                name=clean_name,
+                value=c.value,
+                domain=clean_dom,
+                path=c.path or "/",
+                expires_epoch=c.expires_epoch,
+                security=c.security,
+            )
+        )
+    return tuple(sanitized)
 
 
 def resolve_default_session_path() -> Path:
@@ -169,16 +206,20 @@ class SessionStore:
                 )
             )
 
-        csrf = _opt_str(decoded.get("csrf"))
-        if not csrf and not cookies:
-            return None
-
         raw_base = _opt_str(decoded.get("base_url"), default=DEFAULT_API_BASE_URL).strip()
         base_url = (raw_base or DEFAULT_API_BASE_URL).rstrip("/")
         if base_url not in ALLOWED_BASE_URLS:
             raise EmpowerConfigurationError(
                 f"Session file {self._path} specifies untrusted base_url {base_url!r}."
             )
+
+        sanitized_cookies = sanitize_session_cookies(
+            cookies,
+            default_domain=default_cookie_domain_for_base_url(base_url),
+        )
+        csrf = _opt_str(decoded.get("csrf"))
+        if not csrf and not sanitized_cookies:
+            return None
 
         fingerprint = _opt_str(decoded.get("device_fingerprint")).strip()
         if not fingerprint:
@@ -200,7 +241,7 @@ class SessionStore:
 
         return SessionState(
             csrf=csrf,
-            cookies=tuple(cookies),
+            cookies=sanitized_cookies,
             last_server_change_id=change_id,
             device_fingerprint=fingerprint,
             base_url=base_url,
@@ -237,24 +278,10 @@ class SessionStore:
             if math.isfinite(state.saved_at_epoch) and state.saved_at_epoch > 0.0
             else time.time()
         )
-        filtered_list: list[CookieRecord] = []
-        for c in state.cookies:
-            if c.name.lower().startswith(_CLOUDFLARE_EPHEMERAL_COOKIE_PREFIXES):
-                continue
-            clean_dom = c.domain.strip().lower()
-            if clean_dom and not is_trusted_empower_domain(clean_dom):
-                continue
-            filtered_list.append(
-                CookieRecord(
-                    name=c.name,
-                    value=c.value,
-                    domain=clean_dom,
-                    path=c.path,
-                    expires_epoch=c.expires_epoch,
-                    security=c.security,
-                )
-            )
-        filtered_cookies = tuple(filtered_list)
+        filtered_cookies = sanitize_session_cookies(
+            state.cookies,
+            default_domain=default_cookie_domain_for_base_url(clean_base),
+        )
         normalized = SessionState(
             csrf=state.csrf,
             cookies=filtered_cookies,
