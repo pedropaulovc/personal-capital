@@ -91,54 +91,98 @@ def test_scrubber_preserves_relational_account_ids_and_redacts_pii() -> None:
     assert f"{mapped_id}Annotation" in balances_map
 
 
-def test_replay_transport_record_once_and_offline_replay(tmp_path: Path) -> None:
-    store = CassetteStore(tmp_path / "cassettes")
-    raw_body = json.dumps(
-        {
-            "spHeader": {"success": True, "csrf": "live-secret-csrf"},
-            "spData": {"accounts": [{"userAccountId": 5551234, "email": "alice@corp.io"}]},
-        }
-    )
-    inner = CountingLiveTransport(
-        HttpResponse(
+def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path) -> None:
+    cassette_dir = tmp_path / "cassettes"
+    store = CassetteStore(cassette_dir)
+
+    def live_handler(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/getAccounts2"):
+            return HttpResponse(
+                status_code=200,
+                headers={
+                    "Content-Type": "application/json",
+                    "Set-Cookie": "JSESSIONID=secret",
+                    "X-CSRF": "live-header-csrf-secret",
+                },
+                text=json.dumps(
+                    {
+                        "spHeader": {
+                            "success": True,
+                            "csrf": "live-secret-csrf",
+                            "errors": [{"code": 201, "message": "warn"}],
+                        },
+                        "spData": {
+                            "accounts": [{"userAccountId": 5551234, "email": "alice@corp.io"}]
+                        },
+                    }
+                ),
+                url=req.url,
+            )
+        return HttpResponse(
             status_code=200,
-            headers={"Content-Type": "application/json", "Set-Cookie": "JSESSIONID=secret"},
-            text=raw_body,
-            url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+            headers={"Content-Type": "application/json"},
+            text=json.dumps(
+                {
+                    "spHeader": {"success": True},
+                    "spData": {"holdings": [{"userAccountId": 5551234, "ticker": "VTI"}]},
+                }
+            ),
+            url=req.url,
         )
+
+    class CallbackLiveTransport(CountingLiveTransport):
+        def send(self, request: HttpRequest) -> HttpResponse:
+            self.calls += 1
+            return live_handler(request)
+
+    inner = CallbackLiveTransport(
+        HttpResponse(status_code=200, headers={}, text="{}", url="https://example.test")
     )
     recorder = ReplayTransport(mode=CassetteMode.RECORD_ONCE, store=store, inner=inner)
 
-    req = HttpRequest(
+    req_accounts = HttpRequest(
         method=HttpMethod.POST,
         url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
         payload={"csrf": "live-secret-csrf", "apiClient": "WEB", "lastServerChangeId": "-1"},
         encoding=PayloadEncoding.FORM_URLENCODED,
     )
-    first_resp = recorder.send(req)
+    first_resp = recorder.send(req_accounts)
     assert inner.calls == 1
-    assert first_resp.status_code == 200
+    first_decoded = json.loads(first_resp.text)
+    # RECORD_ONCE returns the scrubbed response immediately on miss for ID consistency
+    scrubbed_acct_id = first_decoded["spData"]["accounts"][0]["userAccountId"]
+    assert scrubbed_acct_id == 100001
+    assert first_decoded["spHeader"]["errors"][0]["code"] == 201
+    assert first_resp.header("X-CSRF") == "synthetic-redacted-token"
 
-    # Second request with a rotated CSRF still hits the same cassette without calling inner
-    req_rotated = HttpRequest(
+    # Follow-up live call passing real ID 5551234 records under scrubbed key [100001]
+    req_holdings_live = HttpRequest(
         method=HttpMethod.POST,
-        url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
-        payload={"csrf": "different-csrf", "apiClient": "WEB", "lastServerChangeId": "14"},
+        url="https://pc-api.empower-retirement.com/api/invest/getHoldings",
+        payload={"userAccountIds": "[5551234]", "csrf": "live-secret-csrf"},
         encoding=PayloadEncoding.FORM_URLENCODED,
     )
-    offline = ReplayTransport(mode=CassetteMode.REPLAY_ONLY, store=store)
-    replayed = offline.send(req_rotated)
-    assert inner.calls == 1
-    decoded = json.loads(replayed.text)
-    assert decoded["spHeader"]["csrf"] == "synthetic-redacted-token"
-    assert decoded["spData"]["accounts"][0]["userAccountId"] == 100001
-    assert "live-secret-csrf" not in replayed.text
-    assert "alice@corp.io" not in replayed.text
+    recorder.send(req_holdings_live)
+    assert inner.calls == 2
+
+    # Separate offline session passes synthetic ID [100001] read from getAccounts2 cassette
+    offline_store = CassetteStore(cassette_dir)
+    offline = ReplayTransport(mode=CassetteMode.REPLAY_ONLY, store=offline_store)
+    replayed_holdings = offline.send(
+        HttpRequest(
+            method=HttpMethod.POST,
+            url="https://pc-api.empower-retirement.com/api/invest/getHoldings",
+            payload={"userAccountIds": f"[{scrubbed_acct_id}]", "csrf": "offline-csrf"},
+            encoding=PayloadEncoding.FORM_URLENCODED,
+        )
+    )
+    holdings_decoded = json.loads(replayed_holdings.text)
+    assert holdings_decoded["spData"]["holdings"][0]["userAccountId"] == 100001
 
     # Unrecorded endpoint raises CassetteMissError in REPLAY_ONLY
     missing_req = HttpRequest(
         method=HttpMethod.POST,
-        url="https://pc-api.empower-retirement.com/api/invest/getHoldings",
+        url="https://pc-api.empower-retirement.com/api/account/getHistories",
     )
     with pytest.raises(CassetteMissError):
         offline.send(missing_req)

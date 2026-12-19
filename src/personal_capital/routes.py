@@ -2,23 +2,37 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from personal_capital.enums import EndpointSafety, UnknownRoutePolicy
+from personal_capital.exceptions import EmpowerConfigurationError
+
+_FORBIDDEN_PATH_CHARS = re.compile(r"[?#\\%\x00-\x1f]")
 
 
 def normalize_rpc_path(path: str) -> str:
-    """Normalize an Empower RPC endpoint path to canonical '/<service>/<action>' form.
+    """Canonicalize an Empower RPC path to '/<service>/<action>' and reject path tricks."""
+    stripped = path.strip()
+    if not stripped or _FORBIDDEN_PATH_CHARS.search(stripped):
+        raise EmpowerConfigurationError(
+            f"Invalid RPC path {path!r}: query strings, fragments, backslashes, "
+            "percent-encoding, and control characters are forbidden."
+        )
 
-    Accepts either '/api/newaccount/getAccounts2', 'api/newaccount/getAccounts2',
-    or '/newaccount/getAccounts2' and normalizes all of them to '/newaccount/getAccounts2'.
-    """
-    cleaned = "/" + path.strip().lstrip("/")
-    if cleaned == "/api":
+    raw_segments = [seg for seg in stripped.split("/") if seg]
+    for seg in raw_segments:
+        if seg in (".", ".."):
+            raise EmpowerConfigurationError(
+                f"Invalid RPC path {path!r}: relative dot segments are forbidden."
+            )
+
+    if raw_segments and raw_segments[0].lower() == "api":
+        raw_segments = raw_segments[1:]
+
+    if not raw_segments:
         return "/"
-    if cleaned.startswith("/api/"):
-        return cleaned[4:]
-    return cleaned
+    return "/" + "/".join(raw_segments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1023,6 +1037,7 @@ _ROUTE_LIST: tuple[RouteSpec, ...] = (
 )
 
 ROUTE_CATALOG: dict[str, RouteSpec] = {spec.path: spec for spec in _ROUTE_LIST}
+_CASEFOLD_ROUTE_CATALOG: dict[str, RouteSpec] = {spec.path.lower(): spec for spec in _ROUTE_LIST}
 
 
 def lookup_route(
@@ -1030,9 +1045,9 @@ def lookup_route(
     *,
     unknown_policy: UnknownRoutePolicy = UnknownRoutePolicy.TREAT_AS_DASHBOARD_MUTATION,
 ) -> RouteSpec | None:
-    """Look up a route in ROUTE_CATALOG, applying unknown_policy for uncataloged paths."""
+    """Look up a route in ROUTE_CATALOG (case-insensitively), applying unknown_policy if absent."""
     normalized = normalize_rpc_path(path)
-    spec = ROUTE_CATALOG.get(normalized)
+    spec = ROUTE_CATALOG.get(normalized) or _CASEFOLD_ROUTE_CATALOG.get(normalized.lower())
     if spec is not None:
         return spec
 

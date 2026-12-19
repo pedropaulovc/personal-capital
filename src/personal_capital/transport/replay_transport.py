@@ -33,6 +33,10 @@ class ReplayTransport:
             raise EmpowerConfigurationError(
                 f"CassetteMode.{mode.name} requires a live inner HttpTransport."
             )
+        if mode in (CassetteMode.RECORD_ONCE, CassetteMode.RECORD_OVERWRITE) and store is None:
+            raise EmpowerConfigurationError(
+                f"CassetteMode.{mode.name} requires a CassetteStore to persist scrubbed fixtures."
+            )
         self._mode = mode
         self._store = store
         self._inner = inner
@@ -52,6 +56,28 @@ class ReplayTransport:
     def recorded_requests(self) -> tuple[HttpRequest, ...]:
         return tuple(self._recorded_requests)
 
+    def _resolve_key(self, request: HttpRequest) -> str:
+        if self._store is not None:
+            return self._store.key_for_request(
+                method=request.method.value,
+                url=request.url,
+                payload=request.payload,
+            )
+        return compute_cassette_key(
+            method=request.method.value,
+            url=request.url,
+            payload=request.payload,
+        )
+
+    def has_cached_response(self, request: HttpRequest) -> bool:
+        """Return True if `request` will be satisfied offline from a stub or existing cassette."""
+        if self._stub_handler is not None or self._mode == CassetteMode.REPLAY_ONLY:
+            return True
+        if self._mode == CassetteMode.RECORD_ONCE and self._store is not None:
+            key = self._resolve_key(request)
+            return self._store.load(key) is not None
+        return False
+
     def send(self, request: HttpRequest) -> HttpResponse:
         self._recorded_requests.append(request)
 
@@ -60,11 +86,7 @@ class ReplayTransport:
             if stubbed is not None:
                 return stubbed
 
-        key = compute_cassette_key(
-            method=request.method.value,
-            url=request.url,
-            payload=request.payload,
-        )
+        key = self._resolve_key(request)
 
         if self._mode == CassetteMode.PASSTHROUGH:
             assert self._inner is not None
@@ -93,7 +115,7 @@ class ReplayTransport:
         assert self._inner is not None
         live_resp = self._inner.send(request)
         if self._store is not None and 200 <= live_resp.status_code < 300:
-            self._store.save(
+            saved_entry = self._store.save(
                 key=key,
                 method=request.method.value,
                 url=request.url,
@@ -101,6 +123,12 @@ class ReplayTransport:
                 status_code=live_resp.status_code,
                 response_headers=live_resp.headers,
                 response_body=live_resp.text,
+            )
+            return HttpResponse(
+                status_code=saved_entry.status_code,
+                headers=dict(saved_entry.response_headers),
+                text=saved_entry.response_body,
+                url=saved_entry.url,
             )
         return live_resp
 

@@ -164,3 +164,95 @@ def test_cli_routes_and_mcp_routes_tool(capsys: CaptureFixture[str]) -> None:
 
     mcp_server = create_mcp_server()
     assert mcp_server.name == "personal-capital"
+
+
+@pytest.mark.parametrize(
+    "variant_path",
+    [
+        "/transfer/submitTransfer/",
+        "/api//transfer//submitTransfer",
+        "/Transfer/SubmitTransfer",
+        "/API/transfer/submitTransfer/",
+    ],
+)
+def test_non_canonical_forbidden_path_variants_still_blocked(variant_path: str) -> None:
+    rpc = RpcClient(ReplayTransport(), mutation_policy=MutationPolicy.LIVE_WRITE)
+    with pytest.raises(MutationBlockedError) as exc_info:
+        rpc.call(variant_path)
+    assert exc_info.value.safety == EndpointSafety.FORBIDDEN_MONEY_MOVEMENT
+
+
+@pytest.mark.parametrize(
+    "malformed_path",
+    [
+        "/x/../transfer/submitTransfer",
+        "/transfer/submitTransfer?x=1",
+        "/transfer/submitTransfer#frag",
+        "/transfer/%73ubmitTransfer",
+        r"\transfer\submitTransfer",
+    ],
+)
+def test_traversal_and_query_rpc_paths_rejected(malformed_path: str) -> None:
+    from personal_capital.exceptions import EmpowerConfigurationError
+
+    rpc = RpcClient(ReplayTransport(), mutation_policy=MutationPolicy.LIVE_WRITE)
+    with pytest.raises(EmpowerConfigurationError):
+        rpc.call(malformed_path)
+
+
+def test_call_raw_json_dry_run_sp_header_edge_cases_and_non_str_redaction() -> None:
+    from personal_capital.enums import HeaderStatus
+    from personal_capital.exceptions import EmpowerRpcError
+    from personal_capital.rpc import parse_sp_header
+    from personal_capital.telemetry import redact_sensitive
+
+    # Non-string dict keys in redact_sensitive
+    scrubbed = redact_sensitive({1: "keep", "password": "secret", 2: {"email": "a@b.com"}})
+    assert scrubbed[1] == "keep"
+    assert scrubbed["password"] == "***REDACTED***"
+    assert scrubbed[2]["email"] == "***REDACTED***"
+
+    # parse_sp_header string "false" and bool-as-int guards
+    hdr = parse_sp_header(
+        {
+            "success": "false",
+            "SP_HEADER_VERSION": True,
+            "errors": [{"code": False, "message": "bad"}],
+        }
+    )
+    assert hdr.status == HeaderStatus.FAILURE
+    assert hdr.server_change_id is None
+    assert hdr.errors[0].code is None
+
+    # call_raw_json respects DRY_RUN on mutation routes
+    transport = ReplayTransport()
+    rpc = RpcClient(transport, mutation_policy=MutationPolicy.DRY_RUN)
+    dry_res = rpc.call_raw_json("/transactiontag/addTag", {"tag": "t1", "csrf": "sec"})
+    assert dry_res["executionStatus"] == ExecutionStatus.DRY_RUN_SKIPPED.value
+    assert dry_res["redactedRequestPayload"]["csrf"] == "***REDACTED***"
+    assert len(transport.recorded_requests) == 0
+
+    # EmpowerRpcError redacts sp_header secrets and non-JSON PII previews
+    err_rpc = RpcClient(
+        ReplayTransport(
+            stub_handler=lambda req: HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=json.dumps(
+                    {
+                        "spHeader": {
+                            "success": False,
+                            "csrf": "secret-csrf-999",
+                            "username": "leak@example.com",
+                            "errors": [{"code": 500, "message": "Upstream fault"}],
+                        }
+                    }
+                ),
+                url=req.url,
+            )
+        )
+    )
+    with pytest.raises(EmpowerRpcError) as rpc_exc:
+        err_rpc.call("/newaccount/getAccounts2")
+    assert rpc_exc.value.sp_header["csrf"] == "***REDACTED***"
+    assert rpc_exc.value.sp_header["username"] == "***REDACTED***"

@@ -63,9 +63,9 @@ def test_cloudflare_mitigated_header_trips_and_persists_across_processes(tmp_pat
     assert recovered_breaker.snapshot().state == CircuitState.CLOSED
 
 
-def test_rate_limit_429_honors_retry_after_header() -> None:
+def test_rate_limit_429_honors_retry_after_header_and_rejects_inf() -> None:
     now = 5000.0
-    breaker = CircuitBreaker(wall_clock=lambda: now)
+    breaker = CircuitBreaker(wall_clock=lambda: now, rate_limit_cooldown_seconds=900.0)
     resp = HttpResponse(
         status_code=429,
         headers={"Retry-After": "300"},
@@ -77,6 +77,57 @@ def test_rate_limit_429_honors_retry_after_header() -> None:
 
     assert exc_info.value.retry_after_seconds == 300.0
     assert breaker.snapshot().cooldown_until_epoch == pytest.approx(5300.0)
+
+    # Non-finite Retry-After ('inf') must fall back to finite rate_limit_cooldown_seconds
+    breaker_inf = CircuitBreaker(wall_clock=lambda: now, rate_limit_cooldown_seconds=900.0)
+    resp_inf = HttpResponse(
+        status_code=429,
+        headers={"Retry-After": "inf"},
+        text='{"error": "rate_limited"}',
+        url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+    )
+    with pytest.raises(RateLimitError):
+        breaker_inf.inspect_rpc_response("/newaccount/getAccounts2", resp_inf)
+    assert breaker_inf.snapshot().cooldown_until_epoch == pytest.approx(5900.0)
+
+    # RFC 9110 HTTP-date Retry-After
+    breaker_date = CircuitBreaker(
+        wall_clock=lambda: 1792567600.0,  # Wed, 21 Oct 2026 07:26:40 GMT
+        rate_limit_cooldown_seconds=900.0,
+    )
+    resp_date = HttpResponse(
+        status_code=429,
+        headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"},
+        text="{}",
+        url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+    )
+    with pytest.raises(RateLimitError) as date_exc:
+        breaker_date.inspect_rpc_response("/newaccount/getAccounts2", resp_date)
+    assert date_exc.value.retry_after_seconds == pytest.approx(80.0)
+
+
+def test_200_json_with_challenge_phrase_does_not_false_trip_and_unlink_resets(
+    tmp_path: Path,
+) -> None:
+    state_file = tmp_path / "cb.json"
+    breaker = CircuitBreaker(state_path=state_file, wall_clock=lambda: 1000.0)
+    valid_json_resp = HttpResponse(
+        status_code=200,
+        headers={"Content-Type": "application/json; charset=UTF-8"},
+        text='{"spHeader": {"success": true}, "spData": {"memo": "Just a moment... coffee"}}',
+        url="https://pc-api.empower-retirement.com/api/transaction/getUserTransactions",
+    )
+    breaker.inspect_rpc_response("/transaction/getUserTransactions", valid_json_resp)
+    assert breaker.snapshot().state == CircuitState.CLOSED
+
+    breaker.trip(
+        reason=CircuitTripReason.HTTP_FORBIDDEN,
+        endpoint="/login/identifyUser",
+        cooldown_seconds=600.0,
+    )
+    assert breaker.snapshot().state == CircuitState.OPEN
+    state_file.unlink()
+    assert breaker.snapshot().state == CircuitState.CLOSED
 
 
 def test_unexpected_html_on_200_rpc_trips_breaker() -> None:

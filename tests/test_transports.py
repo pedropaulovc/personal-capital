@@ -20,6 +20,7 @@ class _LocalTestHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:
+        assert self.headers.get("Origin") is None
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Set-Cookie", "JSESSIONID=unauth-landing-cookie; Path=/")
@@ -56,17 +57,19 @@ def test_curl_cffi_transport_headers_cookies_and_isolated_get() -> None:
                     value="authenticated-session-xyz",
                     domain="127.0.0.1",
                     path="/",
+                    expires_epoch=1999999999,
                     security=CookieSecurity.ANY_SCHEME,
                 ),
             )
         )
 
-        # Isolated GET must NOT overwrite the active authenticated JSESSIONID
+        # Isolated GET must NOT overwrite the active authenticated JSESSIONID or lose expires_epoch
         landing = transport.fetch_isolated_get(f"http://127.0.0.1:{port}/page/login/goHome")
         assert "window.csrf" in landing.text
         exported = transport.export_cookies()
         assert len(exported) == 1
         assert exported[0].value == "authenticated-session-xyz"
+        assert exported[0].expires_epoch == 1999999999
 
         # POST carries Origin, Referer, and preserved JSESSIONID
         resp = transport.send(

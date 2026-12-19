@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from opentelemetry import metrics, trace
 
-from personal_capital._typing import is_obj_list, is_obj_tuple, is_str_dict
+from personal_capital._typing import is_obj_list, is_obj_tuple
 
 TRACER_NAME = "personal_capital"
 METER_NAME = "personal_capital"
@@ -49,11 +49,14 @@ _BEARER_PATTERN = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+")
 REDACTED_PLACEHOLDER = "***REDACTED***"
 
 
-def _normalize_key(key: str) -> str:
+def normalize_field_key(key: str) -> str:
+    """Normalize a header or JSON key by lowercasing and stripping hyphens and underscores."""
     return key.strip().lower().replace("-", "").replace("_", "")
 
 
-_NORMALIZED_SENSITIVE_KEYS: frozenset[str] = frozenset(_normalize_key(k) for k in _SENSITIVE_KEYS)
+NORMALIZED_SENSITIVE_KEYS: frozenset[str] = frozenset(
+    normalize_field_key(k) for k in _SENSITIVE_KEYS
+)
 
 
 def redact_text(value: str) -> str:
@@ -66,10 +69,15 @@ def redact_text(value: str) -> str:
 
 def redact_sensitive(payload: Any) -> Any:
     """Recursively redact secret keys and inline PII patterns for safe telemetry and logs."""
-    if is_str_dict(payload):
-        result: dict[str, Any] = {}
-        for raw_key, raw_val in payload.items():
-            if _normalize_key(raw_key) in _NORMALIZED_SENSITIVE_KEYS:
+    if isinstance(payload, dict):
+        raw_mapping = cast("dict[object, Any]", payload)
+        result: dict[Any, Any] = {}
+        for raw_key, raw_val in raw_mapping.items():
+            key_str = str(raw_key)
+            norm = normalize_field_key(key_str)
+            if norm in NORMALIZED_SENSITIVE_KEYS and not (
+                norm == "code" and isinstance(raw_val, int) and not isinstance(raw_val, bool)
+            ):
                 result[raw_key] = REDACTED_PLACEHOLDER
                 continue
             result[raw_key] = redact_sensitive(raw_val)

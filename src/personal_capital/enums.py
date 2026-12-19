@@ -93,6 +93,20 @@ class ExecutionStatus(StrEnum):
     DRY_RUN_SKIPPED = "dry_run_skipped"
 
 
+class HeaderStatus(StrEnum):
+    """Success or failure status parsed from Empower's spHeader envelope."""
+
+    SUCCESS = "success"
+    FAILURE = "failure"
+
+
+class ContextOwnership(StrEnum):
+    """Lifecycle ownership of a Playwright browser or browser context."""
+
+    BORROWED = "borrowed"
+    OWNED = "owned"
+
+
 class EnvelopeCheckMode(StrEnum):
     """Controls how RpcClient treats spHeader.success == False responses."""
 

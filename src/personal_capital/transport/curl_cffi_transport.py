@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 from typing import Any, cast
 from urllib.parse import urlencode
 
@@ -9,6 +10,7 @@ from curl_cffi import requests as curl_requests
 
 from personal_capital.enums import (
     CookieSecurity,
+    HttpMethod,
     PayloadEncoding,
     TransportKind,
 )
@@ -27,6 +29,32 @@ DEFAULT_USER_AGENT = (
 def _create_curl_session(impersonate: str) -> Any:
     factory = cast("Any", curl_requests.Session)
     return factory(impersonate=impersonate)
+
+
+def _build_stdlib_cookie(record: CookieRecord) -> http.cookiejar.Cookie:
+    domain = record.domain or "pc-api.empower-retirement.com"
+    domain_specified = bool(record.domain)
+    domain_initial_dot = domain.startswith(".")
+    is_secure = record.security == CookieSecurity.SECURE_ONLY
+    return http.cookiejar.Cookie(
+        version=0,
+        name=record.name,
+        value=record.value,
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=domain_specified,
+        domain_initial_dot=domain_initial_dot,
+        path=record.path or "/",
+        path_specified=True,
+        secure=is_secure,
+        expires=record.expires_epoch,
+        discard=record.expires_epoch is None,
+        comment=None,
+        comment_url=None,
+        rest={},
+        rfc2109=False,
+    )
 
 
 class CurlCffiTransport:
@@ -58,12 +86,13 @@ class CurlCffiTransport:
             "User-Agent": self._user_agent,
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "Accept-Language": "en-US,en;q=0.9",
-            "Origin": self._frontend_origin,
             "Referer": f"{self._frontend_origin}/",
         }
 
     def send(self, request: HttpRequest) -> HttpResponse:
         merged_headers = dict(request.headers)
+        if request.method == HttpMethod.POST:
+            merged_headers.setdefault("Origin", self._frontend_origin)
         body_kwargs = _encode_body(request)
         if request.encoding == PayloadEncoding.FORM_URLENCODED:
             merged_headers.setdefault(
@@ -104,8 +133,6 @@ class CurlCffiTransport:
         """
         existing_cookies = self.export_cookies()
         if not existing_cookies:
-            from personal_capital.enums import HttpMethod
-
             return self.send(
                 HttpRequest(
                     method=HttpMethod.GET,
@@ -139,7 +166,11 @@ class CurlCffiTransport:
         records: list[CookieRecord] = []
         jar: list[Any] = list(self._session.cookies.jar)
         for cookie in jar:
-            expires_val = int(cookie.expires) if cookie.expires is not None else None
+            expires_val = (
+                int(cookie.expires)
+                if cookie.expires is not None and not isinstance(cookie.expires, bool)
+                else None
+            )
             security = CookieSecurity.SECURE_ONLY if cookie.secure else CookieSecurity.ANY_SCHEME
             records.append(
                 CookieRecord(
@@ -154,17 +185,11 @@ class CurlCffiTransport:
         return tuple(records)
 
     def import_cookies(self, cookies: tuple[CookieRecord, ...]) -> None:
-        """Replace the active cookie jar cleanly to prevent stale-cookie shadowing."""
+        """Replace the active cookie jar cleanly while preserving RFC6265 expires_epoch."""
         self._session.cookies.clear()
+        jar: Any = self._session.cookies.jar
         for record in cookies:
-            is_secure = record.security == CookieSecurity.SECURE_ONLY
-            self._session.cookies.set(
-                name=record.name,
-                value=record.value,
-                domain=record.domain,
-                path=record.path,
-                secure=is_secure,
-            )
+            jar.set_cookie(_build_stdlib_cookie(record))
 
     def close(self) -> None:
         self._session.close()
