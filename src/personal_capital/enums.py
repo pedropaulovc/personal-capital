@@ -310,6 +310,27 @@ class MessageReadStatus(StrEnum):
     VIEWED = "viewed"
 
 
+class RefreshDetailMode(StrEnum):
+    """Controls standard vs extended institution refresh details."""
+
+    STANDARD = "standard"
+    EXTENDED = "extended"
+
+
+class DuplicateHandling(StrEnum):
+    """Controls whether a transaction is flagged as a duplicate."""
+
+    KEEP_NORMAL = "keep_normal"
+    MARK_DUPLICATE = "mark_duplicate"
+
+
+class EmptyMappingPolicy(StrEnum):
+    """Controls whether a validated mapping may have zero non-None user fields."""
+
+    REJECT_EMPTY = "reject_empty"
+    ALLOW_EMPTY = "allow_empty"
+
+
 class OutputFormat(StrEnum):
     """CLI serialization format."""
 

@@ -118,13 +118,31 @@ class FixtureScrubber:
             return self._resolve_account_id(value, id_mode=id_mode)
 
         if norm_field == "useraccountids":
-            return self._scrub_account_ids_field(value, scope=scope, id_mode=id_mode)
+            return self._scrub_int_ids_field(
+                value,
+                singular_field="userAccountId",
+                resolver=self._resolve_account_id,
+                scope=scope,
+                id_mode=id_mode,
+            )
 
         if norm_field in _ID_FIELDS_TRANSACTION and isinstance(value, (int, str)):
             return self._resolve_txn_id(value, id_mode=id_mode)
 
+        if norm_field == "usertransactionids":
+            return self._scrub_int_ids_field(
+                value,
+                singular_field="userTransactionId",
+                resolver=self._resolve_txn_id,
+                scope=scope,
+                id_mode=id_mode,
+            )
+
         if norm_field in _ID_FIELDS_PERSON and isinstance(value, (int, str)):
             return self._resolve_person_id(str(value).strip(), id_mode=id_mode)
+
+        if norm_field == "personids":
+            return self._scrub_person_ids_field(value, scope=scope, id_mode=id_mode)
 
         if is_str_dict(value):
             return self._scrub_dict(
@@ -151,10 +169,12 @@ class FixtureScrubber:
 
         return value
 
-    def _scrub_account_ids_field(
+    def _scrub_int_ids_field(
         self,
         value: Any,
         *,
+        singular_field: str,
+        resolver: Any,
         scope: ScrubScope,
         id_mode: IdMappingMode,
     ) -> Any:
@@ -162,14 +182,14 @@ class FixtureScrubber:
             return [
                 self.scrub_value(
                     item,
-                    field_name="userAccountId",
+                    field_name=singular_field,
                     scope=scope,
                     id_mode=id_mode,
                 )
                 for item in value
             ]
         if isinstance(value, int):
-            return self._resolve_account_id(value, id_mode=id_mode)
+            return resolver(value, id_mode=id_mode)
         if not isinstance(value, str):
             return value
 
@@ -185,7 +205,7 @@ class FixtureScrubber:
                 scrubbed_items = [
                     self.scrub_value(
                         item,
-                        field_name="userAccountId",
+                        field_name=singular_field,
                         scope=scope,
                         id_mode=id_mode,
                     )
@@ -195,12 +215,57 @@ class FixtureScrubber:
         if "," in stripped:
             parts = [part.strip() for part in stripped.split(",") if part.strip()]
             if parts and all(_is_ascii_digits(part) for part in parts):
-                return ",".join(
-                    str(self._resolve_account_id(part, id_mode=id_mode)) for part in parts
-                )
+                return ",".join(str(resolver(part, id_mode=id_mode)) for part in parts)
         if _is_ascii_digits(stripped):
-            return str(self._resolve_account_id(stripped, id_mode=id_mode))
+            return str(resolver(stripped, id_mode=id_mode))
         return redact_text(value)
+
+    def _scrub_person_ids_field(
+        self,
+        value: Any,
+        *,
+        scope: ScrubScope,
+        id_mode: IdMappingMode,
+    ) -> Any:
+        if is_obj_list(value) or is_obj_tuple(value):
+            return [
+                self.scrub_value(
+                    item,
+                    field_name="personId",
+                    scope=scope,
+                    id_mode=id_mode,
+                )
+                for item in value
+            ]
+        if isinstance(value, int):
+            return self._resolve_person_id(str(value), id_mode=id_mode)
+        if not isinstance(value, str):
+            return value
+
+        stripped = value.strip()
+        if not stripped:
+            return value
+        if stripped.startswith("["):
+            try:
+                parsed: object = json.loads(stripped)
+            except json.JSONDecodeError:
+                return redact_text(value)
+            if is_obj_list(parsed):
+                scrubbed_items = [
+                    self.scrub_value(
+                        item,
+                        field_name="personId",
+                        scope=scope,
+                        id_mode=id_mode,
+                    )
+                    for item in parsed
+                ]
+                return json.dumps(scrubbed_items, separators=(",", ":"))
+        if "," in stripped:
+            parts = [part.strip() for part in stripped.split(",") if part.strip()]
+            if parts:
+                return ",".join(self._resolve_person_id(part, id_mode=id_mode) for part in parts)
+        return self._resolve_person_id(stripped, id_mode=id_mode)
 
     def _scrub_dict(
         self,
@@ -390,15 +455,31 @@ class FixtureScrubber:
             return
 
         if norm_field == "useraccountids":
-            self._register_account_ids_field(value)
+            self._register_int_ids_field(
+                value,
+                singular_field="userAccountId",
+                resolver=self._resolve_account_id,
+            )
             return
 
         if norm_field in _ID_FIELDS_TRANSACTION and isinstance(value, (int, str)):
             self._resolve_txn_id(value, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
             return
 
+        if norm_field == "usertransactionids":
+            self._register_int_ids_field(
+                value,
+                singular_field="userTransactionId",
+                resolver=self._resolve_txn_id,
+            )
+            return
+
         if norm_field in _ID_FIELDS_PERSON and isinstance(value, (int, str)):
             self._resolve_person_id(str(value).strip(), id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            return
+
+        if norm_field == "personids":
+            self._register_person_ids_field(value)
             return
 
         if is_str_dict(value):
@@ -413,13 +494,19 @@ class FixtureScrubber:
             for item in value:
                 self._walk_register_ids(item, field_name=field_name)
 
-    def _register_account_ids_field(self, value: Any) -> None:
+    def _register_int_ids_field(
+        self,
+        value: Any,
+        *,
+        singular_field: str,
+        resolver: Any,
+    ) -> None:
         if is_obj_list(value) or is_obj_tuple(value):
             for item in value:
-                self._walk_register_ids(item, field_name="userAccountId")
+                self._walk_register_ids(item, field_name=singular_field)
             return
         if isinstance(value, int):
-            self._resolve_account_id(value, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            resolver(value, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
             return
         if not isinstance(value, str):
             return
@@ -434,16 +521,45 @@ class FixtureScrubber:
                 return
             if is_obj_list(parsed):
                 for item in parsed:
-                    self._walk_register_ids(item, field_name="userAccountId")
+                    self._walk_register_ids(item, field_name=singular_field)
             return
         if "," in stripped:
             parts = [part.strip() for part in stripped.split(",") if part.strip()]
             if parts and all(_is_ascii_digits(part) for part in parts):
                 for part in parts:
-                    self._resolve_account_id(part, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+                    resolver(part, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
             return
         if _is_ascii_digits(stripped):
-            self._resolve_account_id(stripped, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            resolver(stripped, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+
+    def _register_person_ids_field(self, value: Any) -> None:
+        if is_obj_list(value) or is_obj_tuple(value):
+            for item in value:
+                self._walk_register_ids(item, field_name="personId")
+            return
+        if isinstance(value, int):
+            self._resolve_person_id(str(value), id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            return
+        if not isinstance(value, str):
+            return
+
+        stripped = value.strip()
+        if not stripped:
+            return
+        if stripped.startswith("["):
+            try:
+                parsed: object = json.loads(stripped)
+            except json.JSONDecodeError:
+                return
+            if is_obj_list(parsed):
+                for item in parsed:
+                    self._walk_register_ids(item, field_name="personId")
+            return
+        if "," in stripped:
+            for part in (p.strip() for p in stripped.split(",") if p.strip()):
+                self._resolve_person_id(part, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            return
+        self._resolve_person_id(stripped, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
 
 
 _STATELESS_KEY_SCRUBBER = FixtureScrubber()

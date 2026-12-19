@@ -5,8 +5,15 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from personal_capital.domain._validation import require_calendar_year, validate_date_range
+from personal_capital.domain._validation import (
+    call_mapping_mutation,
+    format_finite_decimal,
+    require_calendar_year,
+    require_enum_member,
+    validate_date_range,
+)
 from personal_capital.enums import SpendingInterval
+from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.models.cashflow import (
     SavingsTargetSummary,
     SpendingPeriodSummary,
@@ -15,10 +22,12 @@ from personal_capital.models.cashflow import (
     parse_spending_summaries,
     parse_transfers,
 )
+from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import date
+    from decimal import Decimal
 
     from personal_capital.rpc import RpcClient
 
@@ -42,7 +51,17 @@ class CashflowService:
     ) -> tuple[SpendingPeriodSummary, ...]:
         """Fetch user spending vs target summaries (`/account/getUserSpending`)."""
         start_iso, end_iso = validate_date_range(start_date, end_date)
-        resolved = tuple(intervals) if intervals else (SpendingInterval.MONTH,)
+        if isinstance(intervals, (str, bytes, bytearray)):
+            raise EmpowerConfigurationError("intervals must be a sequence of SpendingInterval.")
+        materialized = list(intervals)
+        resolved = (
+            tuple(
+                require_enum_member(iv, SpendingInterval, field_name="interval")
+                for iv in materialized
+            )
+            if materialized
+            else (SpendingInterval.MONTH,)
+        )
         payload = {
             "startDate": start_iso,
             "endDate": end_iso,
@@ -51,10 +70,34 @@ class CashflowService:
         env = self._rpc.call("/account/getUserSpending", payload)
         return parse_spending_summaries(env.data)
 
+    def set_target_spending(
+        self,
+        target_amount: Decimal,
+        *,
+        interval: SpendingInterval = SpendingInterval.MONTH,
+    ) -> MutationReceipt:
+        """Configure spending budget target (`/account/setTargetSpending`)."""
+        amt_str = format_finite_decimal(target_amount, field_name="target_amount")
+        valid_iv = require_enum_member(interval, SpendingInterval, field_name="interval")
+        env = self._rpc.call(
+            "/account/setTargetSpending",
+            {"amount": amt_str, "target": amt_str, "intervalType": valid_iv.value},
+        )
+        return build_mutation_receipt(env)
+
     def get_savings_target(self) -> SavingsTargetSummary:
         """Fetch configured annual/monthly savings target (`/account/getTargetSaving`)."""
         env = self._rpc.call("/account/getTargetSaving")
         return parse_savings_target(env.data)
+
+    def set_target_saving(self, target_amount: Decimal) -> MutationReceipt:
+        """Configure annual/monthly savings target (`/account/setTargetSaving`)."""
+        amt_str = format_finite_decimal(target_amount, field_name="target_amount")
+        env = self._rpc.call(
+            "/account/setTargetSaving",
+            {"targetSaving": amt_str, "amount": amt_str},
+        )
+        return build_mutation_receipt(env)
 
     def get_annual_cashflow(self, *, year: int | None = None) -> dict[str, Any]:
         """Fetch annual cashflow breakdown (`/account/getAnnualCashFlow`)."""
@@ -70,6 +113,14 @@ class CashflowService:
     def get_retirement_cashflow(self) -> dict[str, Any]:
         """Fetch retirement cashflow projections (`/account/getRetirementCashFlow`)."""
         return self._rpc.call("/account/getRetirementCashFlow").data
+
+    def set_retirement_cashflow(self, payload: Mapping[str, Any]) -> MutationReceipt:
+        """Save retirement cashflow assumptions (`/account/setRetirementCashFlow`)."""
+        return call_mapping_mutation(self._rpc, "/account/setRetirementCashFlow", payload)
+
+    def update_retirement_cashflow(self, payload: Mapping[str, Any]) -> MutationReceipt:
+        """Update retirement cashflow assumptions (`/account/updateRetirementCashFlow`)."""
+        return call_mapping_mutation(self._rpc, "/account/updateRetirementCashFlow", payload)
 
     def list_transfers(self) -> tuple[TransferSummary, ...]:
         """Fetch read-only transfer records (`/transfer/getTransfers`)."""
