@@ -1,0 +1,589 @@
+"""Unit tests for static SPA route discovery, CLI (`pc`), serialization, and MCP server."""
+
+from __future__ import annotations
+
+import json
+from decimal import Decimal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import anyio
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+
+from personal_capital import (
+    CassetteStore,
+    EmpowerClient,
+    EmpowerConfigurationError,
+    EndpointSafety,
+    ExecutionStatus,
+    MutationPolicy,
+    RawFieldInclusion,
+    ReplayTransport,
+    RouteCatalogMatch,
+    create_mcp_server,
+    extract_routes_from_js_text,
+    infer_route_safety,
+    scan_bundle_paths,
+    serialize_model,
+)
+from personal_capital.cli import main as cli_main
+from personal_capital.transport.protocol import HttpRequest, HttpResponse
+
+if TYPE_CHECKING:
+    from _pytest.capture import CaptureFixture
+
+
+def _stub_client_factory(policy: MutationPolicy) -> EmpowerClient:
+    def responder(req: HttpRequest) -> HttpResponse:
+        path = req.url.split("/api", 1)[-1]
+        payload_map: dict[str, Any] = {"ok": True, "endpoint": path}
+        if path == "/newaccount/getAccounts2":
+            payload_map = {
+                "networth": "100000.00",
+                "assets": "105000.00",
+                "liabilities": "5000.00",
+                "accounts": [
+                    {
+                        "userAccountId": 1001,
+                        "name": "Checking",
+                        "firmName": "Bank",
+                        "accountType": "Checking",
+                        "accountTypeGroup": "BANK",
+                        "balance": "105000.00",
+                        "isAsset": True,
+                    }
+                ],
+            }
+        elif path == "/account/getHistories":
+            payload_map = {
+                "networthSummary": {"dateRangeChange": "1000.00"},
+                "networthHistories": [{"date": "2026-12-19", "networth": "100000.00"}],
+                "histories": [
+                    {
+                        "date": "2026-12-19",
+                        "balances": {"1001": "105000.00", "aggregateBalance": "105000.00"},
+                    }
+                ],
+            }
+        elif path in ("/invest/getHoldings", "/invest/getClassifiedHoldings"):
+            payload_map = {
+                "holdingsTotalValue": "50000.00",
+                "holdings": [
+                    {
+                        "userAccountId": 1001,
+                        "ticker": "VTI",
+                        "description": "Vanguard Total Stock Market",
+                        "quantity": "100",
+                        "price": "500.00",
+                        "value": "50000.00",
+                    }
+                ],
+            }
+        elif path == "/invest/searchSecurity":
+            payload_map = {"securities": [{"ticker": "VTI", "description": "Vanguard ETF"}]}
+        elif path == "/account/getPerformanceHistories":
+            payload_map = {
+                "performanceHistory": [{"date": "2026-12-19", "aggregatePerformance": "4.5"}],
+                "benchmarkPerformanceHistory": [{"date": "2026-12-19", "^INX": "4.1"}],
+                "accountSummaries": [{"userAccountId": 1001, "currentBalance": "50000.00"}],
+            }
+        elif path == "/invest/getQuotes":
+            payload_map = {
+                "histories": {"YOU": [{"date": "2026-12-19", "percentChange": "1.2"}]},
+                "quotes": [
+                    {"ticker": "^INX", "last": "6100.00", "change": "10", "percentChange": "0.16"}
+                ],
+            }
+        elif path == "/transaction/getUserTransactions":
+            payload_map = {
+                "moneyIn": "1000.00",
+                "moneyOut": "50.00",
+                "transactions": [
+                    {
+                        "userTransactionId": 9001,
+                        "userAccountId": 1001,
+                        "transactionDate": "2026-12-19",
+                        "description": "Coffee",
+                        "categoryId": 14,
+                        "categoryName": "Restaurants",
+                        "amount": "5.00",
+                        "isCashOut": True,
+                    }
+                ],
+            }
+        elif path == "/transactioncategory/getCategories":
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=json.dumps(
+                    {
+                        "spHeader": {"success": True, "authLevel": "SESSION_AUTHENTICATED"},
+                        "spData": [
+                            {"transactionCategoryId": 14, "name": "Restaurants", "type": "EXPENSE"}
+                        ],
+                    }
+                ),
+                url=req.url,
+            )
+        elif path == "/transactiontag/getTags":
+            payload_map = {"tags": [{"tagId": 71, "name": "tax"}]}
+        elif path == "/account/getUserSpending":
+            payload_map = {
+                "intervals": [{"type": "MONTH", "current": "500.00", "target": "2000.00"}]
+            }
+        elif path == "/account/getTargetSaving":
+            payload_map = {"targetSaving": "24000.00", "currentSaving": "20000.00"}
+        elif path in ("/transfer/getTransfers", "/transfer/getRecentTransfers"):
+            payload_map = {
+                "transfers": [{"transferId": 501, "amount": "250.00", "status": "COMPLETED"}]
+            }
+        elif path == "/invest/getMyLifePlans":
+            payload_map = {
+                "plans": [{"planId": "P-1", "name": "Base Plan", "probabilityOfSuccess": "90"}]
+            }
+        elif path == "/invest/getMyLifeGoals":
+            payload_map = {"goals": [{"goalId": "G-1", "name": "Travel", "amount": "12000.00"}]}
+        elif path == "/financialplanner/getFinancialPlanner":
+            payload_map = {"emergencySavingsBalance": "30000.00", "totalDebt": "0.00"}
+        elif path == "/profile/getUserProfile":
+            payload_map = {"userGuid": "u-1", "email": "user@example.test", "firstName": "Alex"}
+        elif path == "/profile/getBoundDevices":
+            payload_map = {"devices": [{"deviceId": "d-1", "deviceName": "Chrome"}]}
+        elif path == "/person/getPersons":
+            payload_map = {
+                "persons": [{"personId": "p-1", "firstName": "Alex", "relationship": "SELF"}]
+            }
+        elif path in ("/message/getUserMessages", "/message/getInsights"):
+            payload_map = {
+                "messages": [{"userMessageId": "m-1", "title": "Update", "hasViewed": False}]
+            }
+        elif path == "/filecabinet/getEdocuments":
+            payload_map = {"documents": [{"documentId": "doc-1", "name": "Statement.pdf"}]}
+
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=json.dumps(
+                {
+                    "spHeader": {"success": True, "authLevel": "SESSION_AUTHENTICATED"},
+                    "spData": payload_map,
+                }
+            ),
+            url=req.url,
+        )
+
+    return EmpowerClient(ReplayTransport(stub_handler=responder), mutation_policy=policy)
+
+
+def test_static_spa_route_discovery_and_serialization(tmp_path: Path) -> None:
+    bundle_dir = tmp_path / "spa_assets"
+    bundle_dir.mkdir()
+    js_file = bundle_dir / "app.chunk.js"
+    js_file.write_text(
+        """
+        const A = "https://pc-api.empower-retirement.com/api/newaccount/getAccounts2";
+        const B = '/api/NewAccount/GetAccounts';
+        const C = `invest/getBrandNewAnalyticsV4`;
+        const D = "/api/transfer/submitTransferV9";
+        const E = "/api/unknownsvc/notEmpower";
+        const F = "/api/credential/authenticatePasskey";
+        """,
+        encoding="utf-8",
+    )
+    # Non-scannable binary file inside directory is ignored
+    (bundle_dir / "logo.png").write_bytes(b"\x89PNG\r\n")
+
+    extracted = extract_routes_from_js_text(js_file.read_text(encoding="utf-8"))
+    assert "/newaccount/getAccounts2" in extracted
+    assert "/NewAccount/GetAccounts" in extracted
+    assert "/invest/getBrandNewAnalyticsV4" in extracted
+    assert "/transfer/submitTransferV9" in extracted
+    assert "/unknownsvc/notEmpower" not in extracted
+
+    assert (
+        infer_route_safety("/transfer/submitTransferV9") == EndpointSafety.FORBIDDEN_MONEY_MOVEMENT
+    )
+    assert infer_route_safety("/invest/getBrandNewAnalyticsV4") == EndpointSafety.READ
+    assert infer_route_safety("/invest/saveCustomWidget") == EndpointSafety.DASHBOARD_MUTATION
+    assert infer_route_safety("/credential/authenticatePasskey") == EndpointSafety.AUTH_FLOW
+    assert infer_route_safety("/login/querySession") == EndpointSafety.READ
+
+    report = scan_bundle_paths([bundle_dir, js_file])
+    assert report.scanned_files == 1
+    assert any(
+        r.path == "/newaccount/getAccounts2" and r.status == RouteCatalogMatch.CATALOGED
+        for r in report.cataloged_matches
+    )
+    assert any(
+        r.path == "/NewAccount/GetAccounts" and r.status == RouteCatalogMatch.CASE_DRIFT
+        for r in report.case_drift_routes
+    )
+    assert any(
+        r.path == "/invest/getBrandNewAnalyticsV4" and r.status == RouteCatalogMatch.UNCATALOGED
+        for r in report.uncataloged_routes
+    )
+    assert len(report.missing_from_bundle) > 100
+
+    report_dict = report.to_dict()
+    assert report_dict["scanned_files"] == 1
+
+    # Validation guards on scan_bundle_paths & serialize_model
+    with pytest.raises(EmpowerConfigurationError, match="At least one"):
+        scan_bundle_paths([])
+    with pytest.raises(EmpowerConfigurationError, match="does not exist"):
+        scan_bundle_paths([tmp_path / "missing.js"])
+    with pytest.raises(EmpowerConfigurationError, match="exceeds max_file_bytes"):
+        scan_bundle_paths([js_file], max_file_bytes=5)
+
+    assert serialize_model(Decimal("12.30")) == "12.30"
+    assert serialize_model(Decimal("NaN")) is None
+    assert serialize_model(Path("a/b")) == str(Path("a/b"))
+    with _stub_client_factory(MutationPolicy.READ_ONLY) as cl:
+        acct = cl.accounts.list_accounts().accounts[0]
+        assert "raw" not in serialize_model(acct, raw_inclusion=RawFieldInclusion.OMIT_RAW)
+        assert "raw" in serialize_model(acct, raw_inclusion=RawFieldInclusion.INCLUDE_RAW)
+
+
+def test_cli_full_domain_coverage_dry_run_live_write_and_vcr_replay(
+    tmp_path: Path,
+    capsys: CaptureFixture[str],
+) -> None:
+    js_bundle = tmp_path / "bundle.js"
+    js_bundle.write_text('fetch("/api/newaccount/getAccounts2");', encoding="utf-8")
+
+    # Help exit codes when command or subcommand omitted
+    assert cli_main([]) == 1
+    assert cli_main(["accounts"], client_factory=_stub_client_factory) == 1
+    _ = capsys.readouterr()
+
+    # Offline discover-routes command
+    assert cli_main(["discover-routes", str(js_bundle)]) == 0
+    disc_out = json.loads(capsys.readouterr().out)
+    assert disc_out["discovered_count"] == 1
+
+    # Read commands across all domains
+    read_invocations: list[list[str]] = [
+        ["accounts", "list"],
+        ["accounts", "types"],
+        ["accounts", "bills"],
+        ["holdings", "list", "--consolidation", "consolidated"],
+        ["holdings", "classified"],
+        ["holdings", "search", "VTI"],
+        ["histories", "net-worth", "--start", "2026-12-01", "--end", "2026-12-19"],
+        ["histories", "balances", "--start", "2026-12-01", "--end", "2026-12-19"],
+        [
+            "histories",
+            "performance",
+            "--start",
+            "2026-12-01",
+            "--end",
+            "2026-12-19",
+            "--account-id",
+            "1001",
+        ],
+        ["histories", "quotes", "--start", "2026-12-01", "--end", "2026-12-19"],
+        ["transactions", "list", "--start", "2026-12-01", "--end", "2026-12-19"],
+        ["categories", "list"],
+        ["tags", "list"],
+        ["cashflow", "spending", "--start", "2026-12-01", "--end", "2026-12-19"],
+        ["cashflow", "savings-target"],
+        ["cashflow", "annual", "--year", "2026"],
+        ["cashflow", "transfers"],
+        ["planners", "overview"],
+        ["planners", "plans"],
+        ["planners", "goals"],
+        ["planners", "financial"],
+        ["profile", "me"],
+        ["profile", "devices"],
+        ["profile", "persons"],
+        ["profile", "messages"],
+        ["profile", "insights"],
+        ["profile", "documents"],
+        ["auth", "keepalive"],
+        ["raw", "/newaccount/getAccounts2", "--field", "extra=1"],
+    ]
+    for argv in read_invocations:
+        rc = cli_main(argv, client_factory=_stub_client_factory)
+        assert rc == 0, f"Failed CLI read invocation: {argv}"
+        parsed = json.loads(capsys.readouterr().out)
+        assert parsed is not None
+
+    # Mutation without --dry-run / --live-write is blocked cleanly with exit code 1
+    assert cli_main(["tags", "create", "tax-2026"], client_factory=_stub_client_factory) == 1
+    err_out = capsys.readouterr().err
+    assert "Error:" in err_out and "MutationBlockedError" in err_out
+
+    # Dry-run and live-write mutations across CLI domains
+    assert (
+        cli_main(["--dry-run", "tags", "create", "tax-2026"], client_factory=_stub_client_factory)
+        == 0
+    )
+    dry_tag = json.loads(capsys.readouterr().out)
+    assert dry_tag["execution_status"] == ExecutionStatus.DRY_RUN_SKIPPED.value
+
+    write_invocations: list[list[str]] = [
+        ["--live-write", "accounts", "refresh", "--account-id", "1001"],
+        ["--live-write", "accounts", "create-manual", "--name", "Cash Box", "--balance", "500.00"],
+        ["--live-write", "accounts", "update-manual", "1001", "--balance", "600.00"],
+        ["--live-write", "accounts", "close", "1001"],
+        ["--live-write", "accounts", "reopen", "1001"],
+        ["--live-write", "accounts", "remove-manual", "1001"],
+        [
+            "--live-write",
+            "holdings",
+            "add-manual",
+            "--account-id",
+            "1001",
+            "--ticker",
+            "VTI",
+            "--description",
+            "Vanguard ETF",
+            "--quantity",
+            "10",
+            "--price",
+            "300.00",
+        ],
+        [
+            "--live-write",
+            "holdings",
+            "update-manual",
+            "--account-id",
+            "1001",
+            "--ticker",
+            "VTI",
+            "--quantity",
+            "12",
+            "--price",
+            "305.00",
+        ],
+        ["--live-write", "holdings", "set-cash", "--account-id", "1001", "--amount", "1500.00"],
+        ["--live-write", "holdings", "remove-manual", "--account-id", "1001", "--ticker", "VTI"],
+        [
+            "--live-write",
+            "transactions",
+            "create",
+            "--account-id",
+            "1001",
+            "--date",
+            "2026-12-19",
+            "--amount",
+            "25.00",
+            "--description",
+            "Lunch",
+        ],
+        ["--live-write", "transactions", "update", "9001", "--category-id", "14", "--tag", "work"],
+        ["--live-write", "transactions", "cancel", "9001"],
+        ["--live-write", "categories", "create", "Custom Cat", "--kind", "expense"],
+        [
+            "--live-write",
+            "categories",
+            "update",
+            "501",
+            "--name",
+            "Renamed Cat",
+            "--kind",
+            "income",
+        ],
+        ["--live-write", "categories", "delete", "501"],
+        ["--live-write", "tags", "update", "71", "--name", "tax-updated"],
+        ["--live-write", "tags", "delete", "71"],
+        ["--live-write", "cashflow", "set-spending-target", "3500.00"],
+        ["--live-write", "cashflow", "set-savings-target", "36000.00"],
+        ["--live-write", "planners", "clone-plan", "P-1", "--name", "Copy"],
+        ["--live-write", "planners", "delete-plan", "P-2"],
+        ["--live-write", "profile", "mark-messages", "m-1", "--status", "viewed"],
+    ]
+    for argv in write_invocations:
+        rc = cli_main(argv, client_factory=_stub_client_factory)
+        assert rc == 0, f"Failed CLI write invocation: {argv}"
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["execution_status"] == ExecutionStatus.EXECUTED.value
+
+    # Forbidden money movement route fails with exit code 1 even under --live-write
+    assert (
+        cli_main(
+            ["--live-write", "raw", "/transfer/submitTransfer", "--data", '{"amount":"100"}'],
+            client_factory=_stub_client_factory,
+        )
+        == 1
+    )
+    forbidden_err = capsys.readouterr().err
+    assert "Error:" in forbidden_err and "MutationBlockedError" in forbidden_err
+
+    # Offline --replay-cassettes works without any session.json file on disk
+    cassette_dir = tmp_path / "offline_cassettes"
+    store = CassetteStore(cassette_dir)
+    store.save(
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+        request_payload={"apiClient": "WEB"},
+        status_code=200,
+        response_headers={"Content-Type": "application/json"},
+        response_body=json.dumps(
+            {
+                "spHeader": {"success": True},
+                "spData": {"networth": "777.00", "accounts": []},
+            }
+        ),
+    )
+    assert cli_main(["--replay-cassettes", str(cassette_dir), "accounts", "list"]) == 0
+    vcr_out = json.loads(capsys.readouterr().out)
+    assert vcr_out["summary"]["networth"] == "777.00"
+
+
+def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
+    js_bundle = tmp_path / "mcp_bundle.js"
+    js_bundle.write_text('fetch("/api/transactiontag/getTags");', encoding="utf-8")
+
+    # Default max_mutation_policy is DRY_RUN: reads and dry_run writes work, live_write is blocked
+    dry_server = create_mcp_server(
+        client_factory=_stub_client_factory,
+        session_path=tmp_path / "nonexistent_session.json",
+        circuit_state_path=tmp_path / "cb.json",
+    )
+
+    async def _exercise_dry_server() -> None:
+        tools = await dry_server.list_tools()
+        tool_names = {t.name for t in tools}
+        assert len(tool_names) >= 22
+        assert "list_accounts" in tool_names
+        assert "manage_tag" in tool_names
+        assert "call_cataloged_rpc" in tool_names
+
+        r_status = await dry_server.call_tool("get_session_status", {})
+        assert not getattr(r_status, "is_error", False)
+
+        r_disc = await dry_server.call_tool(
+            "discover_spa_routes",
+            {"bundle_paths": [str(js_bundle)]},
+        )
+        assert not getattr(r_disc, "is_error", False)
+
+        read_calls: list[tuple[str, dict[str, Any]]] = [
+            ("list_cataloged_routes", {"domain": "tags"}),
+            ("list_accounts", {}),
+            ("get_net_worth_history", {"start_date": "2026-12-01", "end_date": "2026-12-19"}),
+            (
+                "get_account_balances_history",
+                {"start_date": "2026-12-01", "end_date": "2026-12-19", "account_ids": [1001]},
+            ),
+            ("list_holdings", {"consolidation": "consolidated"}),
+            (
+                "get_investment_performance",
+                {"start_date": "2026-12-01", "end_date": "2026-12-19", "account_ids": [1001]},
+            ),
+            ("get_quotes", {"start_date": "2026-12-01", "end_date": "2026-12-19"}),
+            ("list_transactions", {"start_date": "2026-12-01", "end_date": "2026-12-19"}),
+            ("list_categories", {}),
+            ("list_tags", {}),
+            (
+                "get_spending_and_savings_summary",
+                {"start_date": "2026-12-01", "end_date": "2026-12-19"},
+            ),
+            ("get_planners_summary", {}),
+            ("get_profile_summary", {}),
+        ]
+        for tool_name, tool_args in read_calls:
+            res = await dry_server.call_tool(tool_name, tool_args)
+            assert not getattr(res, "is_error", False), f"MCP read tool failed: {tool_name}"
+
+        # dry_run write succeeds
+        dry_write = await dry_server.call_tool(
+            "manage_tag",
+            {"action": "create", "name": "mcp-tag", "execution_mode": "dry_run"},
+        )
+        assert not getattr(dry_write, "is_error", False)
+
+        # live_write is blocked with a clear ToolError when max_mutation_policy == DRY_RUN
+        with pytest.raises(ToolError, match="MCP server caps mutations"):
+            await dry_server.call_tool(
+                "manage_tag",
+                {"action": "create", "name": "mcp-tag", "execution_mode": "live_write"},
+            )
+
+    anyio.run(_exercise_dry_server)
+
+    # Server configured with max_mutation_policy=LIVE_WRITE allows dashboard writes
+    # while STILL structurally blocking FORBIDDEN_MONEY_MOVEMENT
+    live_server = create_mcp_server(
+        client_factory=_stub_client_factory,
+        max_mutation_policy=MutationPolicy.LIVE_WRITE,
+    )
+
+    async def _exercise_live_server() -> None:
+        for write_call in (
+            ("manage_tag", {"action": "create", "name": "t1", "execution_mode": "live_write"}),
+            (
+                "manage_category",
+                {
+                    "action": "create",
+                    "name": "c1",
+                    "kind": "expense",
+                    "execution_mode": "live_write",
+                },
+            ),
+            (
+                "update_transaction",
+                {"user_transaction_id": 9001, "category_id": 14, "execution_mode": "live_write"},
+            ),
+            (
+                "create_manual_transaction",
+                {
+                    "user_account_id": 1001,
+                    "transaction_date": "2026-12-19",
+                    "amount": "19.99",
+                    "description": "Book",
+                    "execution_mode": "live_write",
+                },
+            ),
+            ("refresh_accounts", {"account_ids": [1001], "execution_mode": "live_write"}),
+            (
+                "manage_manual_account",
+                {
+                    "action": "create",
+                    "name": "Vault",
+                    "balance": "1000.00",
+                    "execution_mode": "live_write",
+                },
+            ),
+            (
+                "manage_manual_holding",
+                {
+                    "action": "set_cash",
+                    "user_account_id": 1001,
+                    "quantity": "500.00",
+                    "execution_mode": "live_write",
+                },
+            ),
+            (
+                "set_budget_or_savings_target",
+                {"target_kind": "spending", "amount": "2500.00", "execution_mode": "live_write"},
+            ),
+            (
+                "mark_messages_read_status",
+                {"message_ids": ["m-1"], "read_status": "viewed", "execution_mode": "live_write"},
+            ),
+            (
+                "call_cataloged_rpc",
+                {
+                    "endpoint": "/transactiontag/removeTag",
+                    "payload": {"tagId": "71"},
+                    "execution_mode": "live_write",
+                },
+            ),
+        ):
+            res = await live_server.call_tool(write_call[0], write_call[1])
+            assert not getattr(res, "is_error", False), f"MCP write tool failed: {write_call[0]}"
+
+        with pytest.raises(ToolError, match="FORBIDDEN_MONEY_MOVEMENT"):
+            await live_server.call_tool(
+                "call_cataloged_rpc",
+                {
+                    "endpoint": "/transfer/submitTransfer",
+                    "payload": {"amount": "1000"},
+                    "execution_mode": "live_write",
+                },
+            )
+
+    anyio.run(_exercise_live_server)

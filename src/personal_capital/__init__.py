@@ -20,7 +20,14 @@ from personal_capital.circuit_breaker import (
     CircuitSnapshot,
     write_private_atomic,
 )
-from personal_capital.client import EmpowerClient
+from personal_capital.client import EmpowerClient, resolve_frontend_origin
+from personal_capital.discovery import (
+    DiscoveredRoute,
+    RouteDiscoveryReport,
+    extract_routes_from_js_text,
+    infer_route_safety,
+    scan_bundle_paths,
+)
 from personal_capital.domain import (
     AccountNotFoundError,
     AccountsService,
@@ -71,7 +78,9 @@ from personal_capital.enums import (
     PacingSafetyGate,
     PayloadEncoding,
     PromptPolicy,
+    RawFieldInclusion,
     RefreshDetailMode,
+    RouteCatalogMatch,
     ScrubScope,
     SessionPersistence,
     SortOrder,
@@ -98,6 +107,7 @@ from personal_capital.exceptions import (
     SessionExpiredError,
     TwoFactorRequiredError,
 )
+from personal_capital.mcp_server import create_mcp_server
 from personal_capital.models import (
     Account,
     AccountBalancePoint,
@@ -155,6 +165,7 @@ from personal_capital.scrubber import (
     FixtureScrubber,
     compute_cassette_key,
 )
+from personal_capital.serialization import serialize_model
 from personal_capital.session import (
     DEFAULT_BROWSER_PROFILE_DIR,
     DEFAULT_CIRCUIT_PATH,
@@ -241,6 +252,7 @@ __all__ = [
     "Credentials",
     "CurlCffiTransport",
     "DeviceBinding",
+    "DiscoveredRoute",
     "DuplicateHandling",
     "EditabilityState",
     "ElectronicDocument",
@@ -293,10 +305,13 @@ __all__ = [
     "PromptPolicy",
     "QuotesSnapshot",
     "RateLimitError",
+    "RawFieldInclusion",
     "RefreshDetailMode",
     "ReplayTransport",
     "RetirementGoal",
     "RetirementPlanSummary",
+    "RouteCatalogMatch",
+    "RouteDiscoveryReport",
     "RouteSpec",
     "RpcClient",
     "RpcEnvelope",
@@ -335,11 +350,14 @@ __all__ = [
     "build_telemetry",
     "clean_csrf_string",
     "compute_cassette_key",
+    "create_mcp_server",
     "extract_csrf_from_html",
+    "extract_routes_from_js_text",
     "generate_device_fingerprint",
     "import_session_from_curl",
     "import_session_from_har",
     "import_session_from_playwright_storage",
+    "infer_route_safety",
     "lookup_route",
     "normalize_field_key",
     "normalize_rpc_path",
@@ -350,6 +368,9 @@ __all__ = [
     "redact_text",
     "resolve_credentials",
     "resolve_default_session_path",
+    "resolve_frontend_origin",
+    "scan_bundle_paths",
+    "serialize_model",
     "serialize_routes",
     "write_private_atomic",
 ]

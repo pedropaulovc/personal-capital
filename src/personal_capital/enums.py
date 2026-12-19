@@ -336,3 +336,18 @@ class OutputFormat(StrEnum):
 
     JSON = "json"
     TABLE = "table"
+
+
+class RawFieldInclusion(StrEnum):
+    """Controls whether raw upstream `.raw` dictionaries are included in serialized output."""
+
+    OMIT_RAW = "omit_raw"
+    INCLUDE_RAW = "include_raw"
+
+
+class RouteCatalogMatch(StrEnum):
+    """Comparison outcome of a bundle-discovered route against `ROUTE_CATALOG`."""
+
+    CATALOGED = "cataloged"
+    UNCATALOGED = "uncataloged"
+    CASE_DRIFT = "case_drift"

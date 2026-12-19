@@ -1,13 +1,16 @@
-"""CLI entrypoint for personal_capital (`pc`)."""
+"""CLI entrypoint for `personal_capital` (`pc`)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from personal_capital._typing import is_str_dict
 from personal_capital.auth import (
     AuthService,
     bootstrap_session_via_headed_playwright,
@@ -17,26 +20,116 @@ from personal_capital.auth import (
     resolve_credentials,
 )
 from personal_capital.circuit_breaker import CircuitBreaker
-from personal_capital.enums import AuthFlowKind, PacingProfile, PromptPolicy
-from personal_capital.exceptions import EmpowerError
+from personal_capital.client import EmpowerClient
+from personal_capital.discovery import scan_bundle_paths
+from personal_capital.enums import (
+    AuthFlowKind,
+    BalanceNature,
+    CashflowDirection,
+    CassetteMode,
+    CategoryKind,
+    ConsolidationMode,
+    MessageReadStatus,
+    MutationPolicy,
+    PacingProfile,
+    PromptPolicy,
+    RawFieldInclusion,
+    RefreshDetailMode,
+    SortOrder,
+    SpendingInterval,
+)
+from personal_capital.exceptions import EmpowerConfigurationError, EmpowerError
 from personal_capital.pacing import PacingController
 from personal_capital.routes import serialize_routes
 from personal_capital.rpc import RpcClient
+from personal_capital.serialization import serialize_model
 from personal_capital.session import (
     DEFAULT_BROWSER_PROFILE_DIR,
     DEFAULT_CIRCUIT_PATH,
     SessionStore,
     resolve_default_session_path,
 )
-from personal_capital.telemetry import TelemetryInstruments, build_telemetry
+from personal_capital.telemetry import TelemetryInstruments, build_telemetry, redact_text
 from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 
-def _emit_json(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+def _emit_json(
+    payload: Any, *, raw_inclusion: RawFieldInclusion = RawFieldInclusion.OMIT_RAW
+) -> None:
+    serialized = serialize_model(payload, raw_inclusion=raw_inclusion)
+    sys.stdout.write(json.dumps(serialized, indent=2) + "\n")
+
+
+def _parse_iso_date(raw: str, *, field_name: str) -> date:
+    cleaned = raw.strip()
+    if len(cleaned) != 10:
+        raise EmpowerConfigurationError(
+            f"{field_name} must be an ISO-8601 YYYY-MM-DD date, got {raw!r}."
+        )
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise EmpowerConfigurationError(
+            f"{field_name} must be an ISO-8601 YYYY-MM-DD date, got {raw!r}."
+        ) from exc
+
+
+def _parse_decimal(raw: str, *, field_name: str) -> Decimal:
+    cleaned = raw.strip().replace(",", "")
+    if not cleaned:
+        raise EmpowerConfigurationError(f"{field_name} must be a finite decimal number.")
+    try:
+        val = Decimal(cleaned)
+    except InvalidOperation as exc:
+        raise EmpowerConfigurationError(
+            f"{field_name} must be a finite decimal number, got {raw!r}."
+        ) from exc
+    if not val.is_finite():
+        raise EmpowerConfigurationError(
+            f"{field_name} must be a finite decimal number, got {raw!r}."
+        )
+    return val
+
+
+def _resolve_cli_mutation_policy(args: argparse.Namespace) -> MutationPolicy:
+    if getattr(args, "live_write", False):
+        return MutationPolicy.LIVE_WRITE
+    if getattr(args, "dry_run", False):
+        return MutationPolicy.DRY_RUN
+    return MutationPolicy.READ_ONLY
+
+
+def _resolve_raw_inclusion(args: argparse.Namespace) -> RawFieldInclusion:
+    if getattr(args, "include_raw", False):
+        return RawFieldInclusion.INCLUDE_RAW
+    return RawFieldInclusion.OMIT_RAW
+
+
+def _parse_raw_payload(args: argparse.Namespace) -> dict[str, Any] | None:
+    merged: dict[str, Any] = {}
+    raw_json_str: str | None = getattr(args, "data", None)
+    if raw_json_str is not None:
+        try:
+            decoded: object = json.loads(raw_json_str)
+        except json.JSONDecodeError as exc:
+            raise EmpowerConfigurationError(f"Invalid --data JSON object: {exc}") from exc
+        if not is_str_dict(decoded):
+            raise EmpowerConfigurationError("--data must decode to a JSON object.")
+        merged.update(decoded)
+
+    kv_pairs: list[str] = list(getattr(args, "field", None) or [])
+    for pair in kv_pairs:
+        if "=" not in pair:
+            raise EmpowerConfigurationError(f"Invalid --field {pair!r}; expected KEY=VALUE format.")
+        k, v = pair.split("=", 1)
+        clean_k = k.strip()
+        if not clean_k:
+            raise EmpowerConfigurationError(f"Invalid --field {pair!r}; empty key.")
+        merged[clean_k] = v
+    return merged or None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,14 +155,59 @@ def build_parser() -> argparse.ArgumentParser:
         default=PacingProfile.STEALTH.value,
         help="Anti-bot request pacing profile (default: stealth)",
     )
+    parser.add_argument(
+        "--include-raw",
+        action="store_true",
+        help="Include raw upstream spData dictionaries in JSON output",
+    )
+
+    write_grp = parser.add_mutually_exclusive_group()
+    write_grp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview mutation payloads with redacted tokens without sending network writes",
+    )
+    write_grp.add_argument(
+        "--live-write",
+        action="store_true",
+        help="Permit live execution of non-money-movement dashboard mutations",
+    )
+
+    vcr_grp = parser.add_mutually_exclusive_group()
+    vcr_grp.add_argument(
+        "--record-cassettes",
+        type=Path,
+        default=None,
+        help="Record PII-scrubbed JSON cassettes into directory (RECORD_ONCE mode)",
+    )
+    vcr_grp.add_argument(
+        "--replay-cassettes",
+        type=Path,
+        default=None,
+        help="Run 100%% offline from PII-scrubbed JSON cassettes in directory",
+    )
+
     sub = parser.add_subparsers(dest="command")
 
+    # --- routes & discover-routes ---
     routes_cmd = sub.add_parser("routes", help="List cataloged Empower RPC routes and safety tiers")
     routes_cmd.add_argument(
         "--domain",
         help="Filter routes by domain (e.g. accounts, transactions, investments, planners)",
     )
 
+    disc_cmd = sub.add_parser(
+        "discover-routes",
+        help="Offline-scan downloaded SPA JS/HAR bundle files or directories against ROUTE_CATALOG",
+    )
+    disc_cmd.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="Local JS/HTML/HAR files or directories to scan",
+    )
+
+    # --- auth ---
     auth_cmd = sub.add_parser("auth", help="Manage Empower session bootstrap and circuit state")
     auth_cmd.set_defaults(_help_parser=auth_cmd)
     auth_sub = auth_cmd.add_subparsers(dest="auth_command")
@@ -138,8 +276,284 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to .env file containing EMPOWER_USERNAME and EMPOWER_PASSWORD",
     )
 
+    auth_sub.add_parser("keepalive", help="Send a single paced /login/keepalive heartbeat")
     auth_sub.add_parser("reset-circuit", help="Reset an open anti-bot circuit breaker")
     auth_sub.add_parser("logout", help="Delete local cached session file")
+
+    # --- accounts ---
+    accts_cmd = sub.add_parser("accounts", help="Read, refresh, and manage manual/linked accounts")
+    accts_cmd.set_defaults(_help_parser=accts_cmd)
+    accts_sub = accts_cmd.add_subparsers(dest="subcommand")
+    accts_sub.add_parser("list", help="List accounts and net-worth totals")
+    accts_sub.add_parser("types", help="List supported manual account types")
+    accts_sub.add_parser("bills", help="List upcoming credit card and loan bill reminders")
+
+    ref_cmd = accts_sub.add_parser("refresh", help="Trigger institution aggregation refresh")
+    ref_cmd.add_argument("--account-id", type=int, action="append", default=None)
+    ref_cmd.add_argument(
+        "--mode",
+        choices=[m.value for m in RefreshDetailMode],
+        default=RefreshDetailMode.STANDARD.value,
+    )
+
+    mk_acct = accts_sub.add_parser("create-manual", help="Create a manual account")
+    mk_acct.add_argument("--name", required=True)
+    mk_acct.add_argument("--type", dest="account_type", default="CASH")
+    mk_acct.add_argument("--balance", required=True)
+    mk_acct.add_argument(
+        "--nature",
+        choices=[n.value for n in BalanceNature],
+        default=BalanceNature.ASSET.value,
+    )
+    mk_acct.add_argument("--firm", default="Manual")
+
+    up_acct = accts_sub.add_parser("update-manual", help="Update manual account name or balance")
+    up_acct.add_argument("user_account_id", type=int)
+    up_acct.add_argument("--balance", default=None)
+    up_acct.add_argument("--name", default=None)
+
+    cl_acct = accts_sub.add_parser("close", help="Mark an account closed")
+    cl_acct.add_argument("user_account_id", type=int)
+    ro_acct = accts_sub.add_parser("reopen", help="Reopen a closed account")
+    ro_acct.add_argument("user_account_id", type=int)
+    rm_acct = accts_sub.add_parser("remove-manual", help="Delete one or more manual accounts")
+    rm_acct.add_argument("account_ids", nargs="+", type=int)
+
+    # --- holdings ---
+    hold_cmd = sub.add_parser(
+        "holdings",
+        help="Query positions, search securities, and edit manual holdings",
+    )
+    hold_cmd.set_defaults(_help_parser=hold_cmd)
+    hold_sub = hold_cmd.add_subparsers(dest="subcommand")
+
+    hl_list = hold_sub.add_parser("list", help="List investment holdings")
+    hl_list.add_argument("--account-id", type=int, action="append", default=None)
+    hl_list.add_argument(
+        "--consolidation",
+        choices=[c.value for c in ConsolidationMode],
+        default=ConsolidationMode.PER_ACCOUNT.value,
+    )
+
+    hl_cls = hold_sub.add_parser("classified", help="List holdings with asset-class breakdown")
+    hl_cls.add_argument("--account-id", type=int, action="append", default=None)
+
+    hl_search = hold_sub.add_parser("search", help="Search securities by ticker or name")
+    hl_search.add_argument("query")
+
+    hl_add = hold_sub.add_parser("add-manual", help="Add a position to a manual portfolio")
+    hl_add.add_argument("--account-id", type=int, required=True)
+    hl_add.add_argument("--ticker", required=True)
+    hl_add.add_argument("--description", required=True)
+    hl_add.add_argument("--quantity", required=True)
+    hl_add.add_argument("--price", required=True)
+    hl_add.add_argument("--cost-basis", default=None)
+
+    hl_upd = hold_sub.add_parser("update-manual", help="Update quantity/price on a manual position")
+    hl_upd.add_argument("--account-id", type=int, required=True)
+    hl_upd.add_argument("--ticker", required=True)
+    hl_upd.add_argument("--quantity", required=True)
+    hl_upd.add_argument("--price", required=True)
+    hl_upd.add_argument("--holding-id", default="")
+    hl_upd.add_argument("--description", default="")
+    hl_upd.add_argument("--cost-basis", default=None)
+
+    hl_cash = hold_sub.add_parser(
+        "set-cash", help="Set cash balance on a manual investment portfolio"
+    )
+    hl_cash.add_argument("--account-id", type=int, required=True)
+    hl_cash.add_argument("--amount", required=True)
+
+    hl_rem = hold_sub.add_parser("remove-manual", help="Remove a manual holding")
+    hl_rem.add_argument("--account-id", type=int, required=True)
+    hl_rem.add_argument("--holding-id", default="")
+    hl_rem.add_argument("--ticker", default="")
+
+    # --- histories ---
+    hist_cmd = sub.add_parser(
+        "histories",
+        help="Query daily net-worth, balance, performance, and quote series",
+    )
+    hist_cmd.set_defaults(_help_parser=hist_cmd)
+    hist_sub = hist_cmd.add_subparsers(dest="subcommand")
+
+    for h_name in ("net-worth", "balances", "performance", "quotes"):
+        h_p = hist_sub.add_parser(h_name, help=f"Fetch {h_name} history")
+        h_p.add_argument("--start", required=True, help="Start date (YYYY-MM-DD)")
+        h_p.add_argument("--end", required=True, help="End date (YYYY-MM-DD)")
+        if h_name != "net-worth":
+            h_p.add_argument("--account-id", type=int, action="append", default=None)
+
+    # --- transactions ---
+    tx_cmd = sub.add_parser("transactions", help="Query and manage transactions")
+    tx_cmd.set_defaults(_help_parser=tx_cmd)
+    tx_sub = tx_cmd.add_subparsers(dest="subcommand")
+
+    tx_list = tx_sub.add_parser("list", help="List transactions across a date range")
+    tx_list.add_argument("--start", required=True, help="Start date (YYYY-MM-DD)")
+    tx_list.add_argument("--end", required=True, help="End date (YYYY-MM-DD)")
+    tx_list.add_argument("--account-id", type=int, action="append", default=None)
+    tx_list.add_argument(
+        "--sort",
+        choices=[s.value for s in SortOrder],
+        default=SortOrder.DESCENDING.value,
+    )
+
+    tx_mk = tx_sub.add_parser("create", help="Create a manual transaction")
+    tx_mk.add_argument("--account-id", type=int, required=True)
+    tx_mk.add_argument("--date", required=True, help="Transaction date (YYYY-MM-DD)")
+    tx_mk.add_argument("--amount", required=True)
+    tx_mk.add_argument("--description", required=True)
+    tx_mk.add_argument("--category-id", type=int, default=None)
+    tx_mk.add_argument("--merchant", default="")
+    tx_mk.add_argument(
+        "--direction",
+        choices=[d.value for d in CashflowDirection],
+        default=CashflowDirection.OUTFLOW.value,
+    )
+
+    tx_up = tx_sub.add_parser(
+        "update", help="Update a transaction's category, description, or tags"
+    )
+    tx_up.add_argument("user_transaction_id", type=int)
+    tx_up.add_argument("--category-id", type=int, default=None)
+    tx_up.add_argument("--description", default=None)
+    tx_up.add_argument("--merchant", default=None)
+    tx_up.add_argument("--tag", action="append", default=None)
+
+    tx_rm = tx_sub.add_parser("cancel", help="Cancel or delete a manual transaction")
+    tx_rm.add_argument("user_transaction_id", type=int)
+
+    # --- categories ---
+    cat_cmd = sub.add_parser("categories", help="List and manage custom transaction categories")
+    cat_cmd.set_defaults(_help_parser=cat_cmd)
+    cat_sub = cat_cmd.add_subparsers(dest="subcommand")
+    cat_sub.add_parser("list", help="List system and custom categories")
+
+    cat_mk = cat_sub.add_parser("create", help="Create a custom category")
+    cat_mk.add_argument("name")
+    cat_mk.add_argument(
+        "--kind",
+        choices=[
+            CategoryKind.EXPENSE.value,
+            CategoryKind.INCOME.value,
+            CategoryKind.TRANSFER.value,
+        ],
+        default=CategoryKind.EXPENSE.value,
+    )
+
+    cat_up = cat_sub.add_parser("update", help="Rename or reclassify a custom category")
+    cat_up.add_argument("category_id", type=int)
+    cat_up.add_argument("--name", required=True)
+    cat_up.add_argument(
+        "--kind",
+        choices=[
+            CategoryKind.EXPENSE.value,
+            CategoryKind.INCOME.value,
+            CategoryKind.TRANSFER.value,
+        ],
+        default=None,
+    )
+
+    cat_rm = cat_sub.add_parser("delete", help="Delete a custom category")
+    cat_rm.add_argument("category_id", type=int)
+
+    # --- tags ---
+    tag_cmd = sub.add_parser("tags", help="List and manage custom transaction tags")
+    tag_cmd.set_defaults(_help_parser=tag_cmd)
+    tag_sub = tag_cmd.add_subparsers(dest="subcommand")
+    tag_sub.add_parser("list", help="List user-defined tags")
+
+    tag_mk = tag_sub.add_parser("create", help="Create a custom tag")
+    tag_mk.add_argument("name")
+
+    tag_up = tag_sub.add_parser("update", help="Rename a custom tag")
+    tag_up.add_argument("tag_id", type=int)
+    tag_up.add_argument("--name", required=True)
+
+    tag_rm = tag_sub.add_parser("delete", help="Delete a custom tag")
+    tag_rm.add_argument("tag_id", type=int)
+
+    # --- cashflow ---
+    cf_cmd = sub.add_parser(
+        "cashflow",
+        help="Spending budgets, savings targets, and read-only transfers",
+    )
+    cf_cmd.set_defaults(_help_parser=cf_cmd)
+    cf_sub = cf_cmd.add_subparsers(dest="subcommand")
+
+    cf_sp = cf_sub.add_parser("spending", help="Fetch user spending vs budget summaries")
+    cf_sp.add_argument("--start", required=True)
+    cf_sp.add_argument("--end", required=True)
+
+    cf_set_sp = cf_sub.add_parser("set-spending-target", help="Set spending budget target")
+    cf_set_sp.add_argument("amount")
+    cf_set_sp.add_argument(
+        "--interval",
+        choices=[iv.value for iv in SpendingInterval],
+        default=SpendingInterval.MONTH.value,
+    )
+
+    cf_sub.add_parser("savings-target", help="Fetch configured savings target")
+    cf_set_sv = cf_sub.add_parser("set-savings-target", help="Set savings target")
+    cf_set_sv.add_argument("amount")
+
+    cf_ann = cf_sub.add_parser("annual", help="Fetch annual cashflow summary")
+    cf_ann.add_argument("--year", type=int, default=None)
+
+    cf_sub.add_parser("transfers", help="List read-only transfer history")
+
+    # --- planners ---
+    pl_cmd = sub.add_parser("planners", help="Retirement and financial planners")
+    pl_cmd.set_defaults(_help_parser=pl_cmd)
+    pl_sub = pl_cmd.add_subparsers(dest="subcommand")
+    pl_sub.add_parser("overview", help="Fetch retirement planner overview")
+    pl_sub.add_parser("plans", help="List saved retirement scenarios")
+    pl_sub.add_parser("goals", help="List retirement goals")
+    pl_sub.add_parser("financial", help="Fetch emergency fund and debt planner overview")
+
+    pl_clone = pl_sub.add_parser("clone-plan", help="Clone an existing retirement scenario")
+    pl_clone.add_argument("plan_id")
+    pl_clone.add_argument("--name", default="")
+
+    pl_del = pl_sub.add_parser("delete-plan", help="Delete a retirement scenario")
+    pl_del.add_argument("plan_id")
+
+    # --- profile ---
+    pr_cmd = sub.add_parser(
+        "profile",
+        help="User profile, household persons, messages, and vault documents",
+    )
+    pr_cmd.set_defaults(_help_parser=pr_cmd)
+    pr_sub = pr_cmd.add_subparsers(dest="subcommand")
+    pr_sub.add_parser("me", help="Fetch user profile")
+    pr_sub.add_parser("devices", help="List MFA-bound trusted devices")
+    pr_sub.add_parser("persons", help="List household persons")
+    pr_sub.add_parser("messages", help="List inbox notifications")
+    pr_sub.add_parser("insights", help="List financial insights")
+    pr_sub.add_parser("documents", help="List vault electronic documents")
+
+    pr_mark = pr_sub.add_parser("mark-messages", help="Mark inbox messages viewed or unread")
+    pr_mark.add_argument("message_ids", nargs="+")
+    pr_mark.add_argument(
+        "--status",
+        choices=[s.value for s in MessageReadStatus],
+        default=MessageReadStatus.VIEWED.value,
+    )
+
+    # --- raw ---
+    raw_cmd = sub.add_parser(
+        "raw", help="Invoke any cataloged or policy-permitted Empower RPC route"
+    )
+    raw_cmd.add_argument("endpoint", help="RPC path such as /newaccount/getAccounts2")
+    raw_cmd.add_argument("--data", default=None, help="JSON object string of request fields")
+    raw_cmd.add_argument(
+        "--field",
+        action="append",
+        default=None,
+        help="Individual KEY=VALUE form parameter (may be repeated)",
+    )
+
     return parser
 
 
@@ -173,7 +587,40 @@ def _build_live_auth_service(
     return AuthService(rpc, session_store=store)
 
 
-def _handle_auth(args: argparse.Namespace) -> int:
+def _open_cli_client(
+    args: argparse.Namespace,
+    *,
+    client_factory: Callable[[MutationPolicy], EmpowerClient] | None = None,
+) -> EmpowerClient:
+    policy = _resolve_cli_mutation_policy(args)
+    if client_factory is not None:
+        return client_factory(policy)
+
+    replay_dir: Path | None = args.replay_cassettes
+    if replay_dir is not None:
+        return EmpowerClient(
+            mutation_policy=policy,
+            cassette_mode=CassetteMode.REPLAY_ONLY,
+            cassette_dir=replay_dir.expanduser(),
+        )
+
+    record_dir: Path | None = args.record_cassettes
+    cassette_mode = CassetteMode.RECORD_ONCE if record_dir is not None else None
+    return EmpowerClient.from_cached_session(
+        session_path=args.session,
+        circuit_state_path=args.circuit_file,
+        mutation_policy=policy,
+        pacing_profile=PacingProfile(str(args.pacing)),
+        cassette_mode=cassette_mode,
+        cassette_dir=record_dir,
+    )
+
+
+def _handle_auth(
+    args: argparse.Namespace,
+    *,
+    client_factory: Callable[[MutationPolicy], EmpowerClient] | None = None,
+) -> int:
     session_path: Path = (
         args.session.expanduser() if args.session is not None else resolve_default_session_path()
     )
@@ -304,6 +751,12 @@ def _handle_auth(args: argparse.Namespace) -> int:
         )
         return 0
 
+    if subcmd == "keepalive":
+        with _open_cli_client(args, client_factory=client_factory) as client:
+            health = client.auth.keepalive()
+            _emit_json(health)
+            return 0
+
     if subcmd == "reset-circuit":
         breaker = CircuitBreaker(state_path=circuit_path, telemetry=build_telemetry())
         breaker.reset()
@@ -321,23 +774,308 @@ def _handle_auth(args: argparse.Namespace) -> int:
     return 1
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.command == "routes":
-        items = serialize_routes(args.domain)
-        _emit_json({"count": len(items), "routes": items})
+def _dispatch_domain_command(
+    args: argparse.Namespace,
+    *,
+    client_factory: Callable[[MutationPolicy], EmpowerClient] | None = None,
+) -> int:
+    cmd = str(args.command)
+    raw_inc = _resolve_raw_inclusion(args)
+
+    if cmd == "raw":
+        payload = _parse_raw_payload(args)
+        with _open_cli_client(args, client_factory=client_factory) as client:
+            env = client.raw_call(str(args.endpoint), payload)
+            _emit_json(env, raw_inclusion=raw_inc)
+            return 0
+
+    subcmd: str | None = getattr(args, "subcommand", None)
+    if not subcmd:
+        help_parser: argparse.ArgumentParser | None = getattr(args, "_help_parser", None)
+        if help_parser is not None:
+            help_parser.print_help(sys.stderr)
+        return 1
+
+    with _open_cli_client(args, client_factory=client_factory) as client:
+        result = _execute_client_subcommand(client, cmd, subcmd, args)
+        _emit_json(result, raw_inclusion=raw_inc)
         return 0
 
-    if args.command == "auth":
-        try:
-            return _handle_auth(args)
-        except (EmpowerError, OSError, UnicodeDecodeError) as exc:
-            sys.stderr.write(f"Error: {exc}\n")
-            return 1
 
-    parser.print_help(sys.stderr)
-    return 1
+def _execute_client_subcommand(
+    client: EmpowerClient,
+    cmd: str,
+    subcmd: str,
+    args: argparse.Namespace,
+) -> Any:
+    if cmd == "accounts":
+        return _run_accounts_cmd(client, subcmd, args)
+    if cmd == "holdings":
+        return _run_holdings_cmd(client, subcmd, args)
+    if cmd == "histories":
+        return _run_histories_cmd(client, subcmd, args)
+    if cmd == "transactions":
+        return _run_transactions_cmd(client, subcmd, args)
+    if cmd == "categories":
+        return _run_categories_cmd(client, subcmd, args)
+    if cmd == "tags":
+        return _run_tags_cmd(client, subcmd, args)
+    if cmd == "cashflow":
+        return _run_cashflow_cmd(client, subcmd, args)
+    if cmd == "planners":
+        return _run_planners_cmd(client, subcmd, args)
+    return _run_profile_cmd(client, subcmd, args)
+
+
+def _run_accounts_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
+    if subcmd == "list":
+        return client.accounts.list_accounts()
+    if subcmd == "types":
+        return client.accounts.list_account_types()
+    if subcmd == "bills":
+        return client.accounts.list_bill_reminders()
+    if subcmd == "refresh":
+        return client.accounts.refresh_accounts(
+            account_ids=args.account_id,
+            detail_mode=RefreshDetailMode(str(args.mode)),
+        )
+    if subcmd == "create-manual":
+        return client.accounts.create_manual_account(
+            name=str(args.name),
+            account_type=str(args.account_type),
+            balance=_parse_decimal(str(args.balance), field_name="balance"),
+            nature=BalanceNature(str(args.nature)),
+            firm_name=str(args.firm),
+        )
+    if subcmd == "update-manual":
+        bal = (
+            _parse_decimal(str(args.balance), field_name="balance")
+            if args.balance is not None
+            else None
+        )
+        return client.accounts.update_manual_account(
+            int(args.user_account_id),
+            balance=bal,
+            name=args.name,
+        )
+    if subcmd == "close":
+        return client.accounts.close_account(int(args.user_account_id))
+    if subcmd == "reopen":
+        return client.accounts.reopen_account(int(args.user_account_id))
+    return client.accounts.remove_manual_accounts(list(args.account_ids))
+
+
+def _run_holdings_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
+    if subcmd == "list":
+        return client.investments.list_holdings(
+            account_ids=args.account_id,
+            consolidation=ConsolidationMode(str(args.consolidation)),
+        )
+    if subcmd == "classified":
+        return client.investments.list_classified_holdings(account_ids=args.account_id)
+    if subcmd == "search":
+        return client.investments.search_securities(str(args.query))
+    if subcmd == "add-manual":
+        basis = (
+            _parse_decimal(str(args.cost_basis), field_name="cost_basis")
+            if args.cost_basis is not None
+            else None
+        )
+        return client.investments.add_manual_holding(
+            user_account_id=int(args.account_id),
+            ticker=str(args.ticker),
+            description=str(args.description),
+            quantity=_parse_decimal(str(args.quantity), field_name="quantity"),
+            price=_parse_decimal(str(args.price), field_name="price"),
+            cost_basis=basis,
+        )
+    if subcmd == "update-manual":
+        basis = (
+            _parse_decimal(str(args.cost_basis), field_name="cost_basis")
+            if args.cost_basis is not None
+            else None
+        )
+        return client.investments.update_manual_holding(
+            user_account_id=int(args.account_id),
+            ticker=str(args.ticker),
+            quantity=_parse_decimal(str(args.quantity), field_name="quantity"),
+            price=_parse_decimal(str(args.price), field_name="price"),
+            cost_basis=basis,
+            holding_id=str(args.holding_id),
+            description=str(args.description),
+        )
+    if subcmd == "set-cash":
+        return client.investments.update_manual_cash_balance(
+            user_account_id=int(args.account_id),
+            cash_amount=_parse_decimal(str(args.amount), field_name="amount"),
+        )
+    return client.investments.remove_manual_holding(
+        user_account_id=int(args.account_id),
+        holding_id=str(args.holding_id),
+        ticker=str(args.ticker),
+    )
+
+
+def _run_histories_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
+    s_dt = _parse_iso_date(str(args.start), field_name="start")
+    e_dt = _parse_iso_date(str(args.end), field_name="end")
+    if subcmd == "net-worth":
+        return client.histories.get_net_worth(s_dt, e_dt)
+    if subcmd == "balances":
+        return client.histories.get_account_balances(s_dt, e_dt, account_ids=args.account_id)
+    if subcmd == "performance":
+        if not args.account_id:
+            raise EmpowerConfigurationError(
+                "histories performance requires at least one --account-id."
+            )
+        return client.investments.get_performance(s_dt, e_dt, account_ids=args.account_id)
+    return client.investments.get_quotes(s_dt, e_dt, account_ids=args.account_id)
+
+
+def _run_transactions_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
+    if subcmd == "list":
+        return client.transactions.list_transactions(
+            _parse_iso_date(str(args.start), field_name="start"),
+            _parse_iso_date(str(args.end), field_name="end"),
+            account_ids=args.account_id,
+            sort_order=SortOrder(str(args.sort)),
+        )
+    if subcmd == "create":
+        return client.transactions.create_manual_transaction(
+            user_account_id=int(args.account_id),
+            transaction_date=_parse_iso_date(str(args.date), field_name="date"),
+            amount=_parse_decimal(str(args.amount), field_name="amount"),
+            description=str(args.description),
+            category_id=args.category_id,
+            merchant=str(args.merchant),
+            direction=CashflowDirection(str(args.direction)),
+        )
+    if subcmd == "update":
+        return client.transactions.update_transaction(
+            int(args.user_transaction_id),
+            category_id=args.category_id,
+            description=args.description,
+            merchant=args.merchant,
+            tags=args.tag,
+        )
+    return client.transactions.cancel_transaction(int(args.user_transaction_id))
+
+
+def _run_categories_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
+    if subcmd == "list":
+        return client.categories.list_categories()
+    if subcmd == "create":
+        return client.categories.create_category(
+            str(args.name),
+            kind=CategoryKind(str(args.kind)),
+        )
+    if subcmd == "update":
+        kind = CategoryKind(str(args.kind)) if args.kind is not None else None
+        return client.categories.update_category(
+            int(args.category_id),
+            name=str(args.name),
+            kind=kind,
+        )
+    return client.categories.delete_category(int(args.category_id))
+
+
+def _run_tags_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
+    if subcmd == "list":
+        return client.tags.list_tags()
+    if subcmd == "create":
+        return client.tags.create_tag(str(args.name))
+    if subcmd == "update":
+        return client.tags.update_tag(int(args.tag_id), name=str(args.name))
+    return client.tags.delete_tag(int(args.tag_id))
+
+
+def _run_cashflow_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
+    if subcmd == "spending":
+        return client.cashflow.get_user_spending(
+            _parse_iso_date(str(args.start), field_name="start"),
+            _parse_iso_date(str(args.end), field_name="end"),
+        )
+    if subcmd == "set-spending-target":
+        return client.cashflow.set_target_spending(
+            _parse_decimal(str(args.amount), field_name="amount"),
+            interval=SpendingInterval(str(args.interval)),
+        )
+    if subcmd == "savings-target":
+        return client.cashflow.get_savings_target()
+    if subcmd == "set-savings-target":
+        return client.cashflow.set_target_saving(
+            _parse_decimal(str(args.amount), field_name="amount")
+        )
+    if subcmd == "annual":
+        return client.cashflow.get_annual_cashflow(year=args.year)
+    return client.cashflow.list_transfers()
+
+
+def _run_planners_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
+    if subcmd == "overview":
+        return client.planners.get_retirement_overview()
+    if subcmd == "plans":
+        return client.planners.list_retirement_plans()
+    if subcmd == "goals":
+        return client.planners.list_retirement_goals()
+    if subcmd == "financial":
+        return client.planners.get_financial_planner()
+    if subcmd == "clone-plan":
+        return client.planners.clone_retirement_plan(str(args.plan_id), name=str(args.name))
+    return client.planners.delete_retirement_plan(str(args.plan_id))
+
+
+def _run_profile_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespace) -> Any:
+    if subcmd == "me":
+        return client.profile.get_user_profile()
+    if subcmd == "devices":
+        return client.profile.list_bound_devices()
+    if subcmd == "persons":
+        return client.profile.list_persons()
+    if subcmd == "messages":
+        return client.profile.list_messages()
+    if subcmd == "insights":
+        return client.profile.list_insights()
+    if subcmd == "documents":
+        return client.profile.list_edocuments()
+    return client.profile.update_messages(
+        list(args.message_ids),
+        read_status=MessageReadStatus(str(args.status)),
+    )
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    client_factory: Callable[[MutationPolicy], EmpowerClient] | None = None,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help(sys.stderr)
+        return 1
+
+    try:
+        if args.command == "routes":
+            items = serialize_routes(args.domain)
+            _emit_json({"count": len(items), "routes": items})
+            return 0
+
+        if args.command == "discover-routes":
+            report = scan_bundle_paths(list(args.paths))
+            _emit_json(report.to_dict())
+            return 0
+
+        if args.command == "auth":
+            return _handle_auth(args, client_factory=client_factory)
+
+        return _dispatch_domain_command(
+            args,
+            client_factory=client_factory,
+        )
+    except (EmpowerError, OSError, UnicodeDecodeError) as exc:
+        sys.stderr.write(f"Error: [{type(exc).__name__}] {redact_text(str(exc))}\n")
+        return 1
 
 
 if __name__ == "__main__":
