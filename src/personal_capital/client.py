@@ -71,14 +71,31 @@ def _resolve_client_session_store(
     session_path: Path | None,
     caller_transport: HttpTransport | None,
     resolved_transport_kind: TransportKind,
+    cassette_mode: CassetteMode | None,
 ) -> SessionStore:
     if session_store is not None:
         return session_store
-    if session_path is not None or (
-        caller_transport is None and resolved_transport_kind != TransportKind.REPLAY
-    ):
+    if session_path is not None:
         return SessionStore(session_path)
+    if (
+        caller_transport is None
+        and resolved_transport_kind != TransportKind.REPLAY
+        and cassette_mode not in (CassetteMode.REPLAY_ONLY, CassetteMode.RECORD_ONCE)
+    ):
+        return SessionStore(None)
     return SessionStore(persistence=SessionPersistence.MEMORY)
+
+
+def _build_cached_runtime_store(
+    disk_store: SessionStore,
+    cached: SessionState,
+    cassette_mode: CassetteMode | None,
+) -> SessionStore:
+    if cassette_mode not in (CassetteMode.REPLAY_ONLY, CassetteMode.RECORD_ONCE):
+        return disk_store
+    mem_store = SessionStore(persistence=SessionPersistence.MEMORY)
+    mem_store.save(cached)
+    return mem_store
 
 
 def _build_client_transport(
@@ -213,6 +230,7 @@ class EmpowerClient:
                 session_path=session_path,
                 caller_transport=transport,
                 resolved_transport_kind=resolved_transport.kind,
+                cassette_mode=cassette_mode,
             )
             self._auth = AuthService(self._rpc, session_store=resolved_store)
             self._accounts = AccountsService(self._rpc)
@@ -249,7 +267,7 @@ class EmpowerClient:
                 "Run `pc auth browser`, `pc auth import-curl`, or `pc auth login` first.",
                 endpoint="/login/querySession",
             )
-        runtime_store = None if cassette_mode == CassetteMode.REPLAY_ONLY else store
+        runtime_store = _build_cached_runtime_store(store, cached, cassette_mode)
         client = cls(
             base_url=cached.base_url,
             mutation_policy=mutation_policy,
