@@ -41,11 +41,11 @@ class CashflowService:
         ),
     ) -> tuple[SpendingPeriodSummary, ...]:
         """Fetch user spending vs target summaries (`/account/getUserSpending`)."""
-        validate_date_range(start_date, end_date)
+        start_iso, end_iso = validate_date_range(start_date, end_date)
         resolved = tuple(intervals) if intervals else (SpendingInterval.MONTH,)
         payload = {
-            "startDate": start_date.isoformat(),
-            "endDate": end_date.isoformat(),
+            "startDate": start_iso,
+            "endDate": end_iso,
             "intervals": json.dumps([iv.value for iv in resolved], separators=(",", ":")),
         }
         env = self._rpc.call("/account/getUserSpending", payload)

@@ -27,12 +27,12 @@ class HistoriesService:
 
     def get_net_worth(self, start_date: date, end_date: date) -> NetWorthHistoryResult:
         """Fetch daily net worth history and category breakdown (`/account/getHistories`)."""
-        validate_date_range(start_date, end_date)
+        start_iso, end_iso = validate_date_range(start_date, end_date)
         env = self._rpc.call(
             "/account/getHistories",
             {
-                "startDate": start_date.isoformat(),
-                "endDate": end_date.isoformat(),
+                "startDate": start_iso,
+                "endDate": end_iso,
                 "interval": "DAY",
                 "types": '["networth"]',
                 "includeNetworthCategoryDetails": "true",
@@ -52,10 +52,10 @@ class HistoriesService:
         Requests `["balances","networth"]` together because Empower omits bank and
         credit-card balances when `["balances"]` is requested alone.
         """
-        validate_date_range(start_date, end_date)
+        start_iso, end_iso = validate_date_range(start_date, end_date)
         payload: dict[str, str] = {
-            "startDate": start_date.isoformat(),
-            "endDate": end_date.isoformat(),
+            "startDate": start_iso,
+            "endDate": end_iso,
             "interval": "DAY",
             "types": '["balances","networth"]',
             "includeNetworthCategoryDetails": "true",
@@ -71,11 +71,11 @@ class HistoriesService:
         end_date: date,
     ) -> dict[str, Any]:
         """Call `/account/getNetworthHistories` directly for raw dashboard series data."""
-        validate_date_range(start_date, end_date)
+        start_iso, end_iso = validate_date_range(start_date, end_date)
         return self._rpc.call(
             "/account/getNetworthHistories",
             {
-                "startDate": start_date.isoformat(),
-                "endDate": end_date.isoformat(),
+                "startDate": start_iso,
+                "endDate": end_iso,
             },
         ).data

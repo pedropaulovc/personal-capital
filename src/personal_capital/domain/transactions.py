@@ -36,7 +36,7 @@ class TransactionsService:
         rows_per_page: int = -1,
     ) -> TransactionsSnapshot:
         """Fetch transactions across `start_date..end_date` with deterministic client sorting."""
-        validate_date_range(start_date, end_date)
+        start_iso, end_iso = validate_date_range(start_date, end_date)
         if isinstance(page, bool) or page < 0:
             raise EmpowerConfigurationError(f"page must be >= 0, got {page!r}.")
         if isinstance(rows_per_page, bool) or (rows_per_page != -1 and rows_per_page <= 0):
@@ -50,8 +50,8 @@ class TransactionsService:
             "sort_rev": sort_rev,
             "page": str(page),
             "rows_per_page": str(rows_per_page),
-            "startDate": start_date.isoformat(),
-            "endDate": end_date.isoformat(),
+            "startDate": start_iso,
+            "endDate": end_iso,
             "component": "DATAGRID",
         }
         if account_ids:
@@ -66,12 +66,12 @@ class TransactionsService:
         end_date: date,
     ) -> dict[str, Any]:
         """Fetch top inflow/outflow transactions (`/transaction/getTopCashFlowTransactions`)."""
-        validate_date_range(start_date, end_date)
+        start_iso, end_iso = validate_date_range(start_date, end_date)
         return self._rpc.call(
             "/transaction/getTopCashFlowTransactions",
             {
-                "startDate": start_date.isoformat(),
-                "endDate": end_date.isoformat(),
+                "startDate": start_iso,
+                "endDate": end_iso,
             },
         ).data
 

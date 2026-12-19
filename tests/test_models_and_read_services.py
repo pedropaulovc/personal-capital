@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def _ok_envelope(sp_data: dict[str, Any]) -> str:
+def _ok_envelope(sp_data: dict[str, Any] | list[Any]) -> str:
     return json.dumps(
         {
             "spHeader": {
@@ -152,7 +152,10 @@ def _build_full_read_stub() -> ReplayTransport:
                 headers={"Content-Type": "application/json"},
                 text=_ok_envelope(
                     {
-                        "networthSummary": {"networthChange": "5000.00"},
+                        "networthSummary": {
+                            "dateRangeChange": "5000.00",
+                            "dateRangePercentageChange": "2.08",
+                        },
                         "networthHistories": [
                             {
                                 "date": "2026-12-18",
@@ -178,8 +181,10 @@ def _build_full_read_stub() -> ReplayTransport:
                                 "date": "2026-12-18",
                                 "balances": {
                                     "1001": 220000.00,
+                                    "1001Annotation": None,
                                     "1002": 5000.00,
                                     "1002Annotation": "STALE",
+                                    "aggregateBalance": 215000.00,
                                 },
                             },
                             {
@@ -187,6 +192,7 @@ def _build_full_read_stub() -> ReplayTransport:
                                 "balances": {
                                     "1001": 225000.00,
                                     "1002": 5000.00,
+                                    "aggregateBalance": 220000.00,
                                 },
                             },
                         ],
@@ -256,7 +262,12 @@ def _build_full_read_stub() -> ReplayTransport:
                 text=_ok_envelope(
                     {
                         "performanceHistory": [
-                            {"date": "2026-12-19", "aggregatePerformance": "0.125", "1001": "0.125"}
+                            {"date": "2026-12-18", "aggregatePerformance": 0.0, "1001": 0.0},
+                            {
+                                "date": "2026-12-19",
+                                "aggregatePerformance": "0.125",
+                                "1001": "0.125",
+                            },
                         ],
                         "benchmarkPerformanceHistory": [{"date": "2026-12-19", "^INX": "0.110"}],
                         "accountSummaries": [
@@ -266,8 +277,8 @@ def _build_full_read_stub() -> ReplayTransport:
                                 "siteName": "Fidelity",
                                 "currentBalance": 225000.00,
                                 "percentOfTotal": 100.0,
-                                "oneDayBalanceValueChange": 1500.00,
-                                "oneDayBalancePercentageChange": 0.67,
+                                "dateRangePerformance": 0.0,
+                                "dateRangePerformanceValueChange": 1500.00,
                                 "income": 3200.00,
                                 "expense": 45.00,
                                 "cashFlow": 0.00,
@@ -284,7 +295,16 @@ def _build_full_read_stub() -> ReplayTransport:
                 headers={"Content-Type": "application/json"},
                 text=_ok_envelope(
                     {
-                        "histories": [{"date": "2026-12-19", "YOU": "12.5", "^INX": "11.0"}],
+                        "histories": {
+                            "YOU": [
+                                {"date": "2026-12-18", "percentChange": 0.0, "close": 100.0},
+                                {"date": "2026-12-19", "percentChange": "12.5", "close": 112.5},
+                            ],
+                            "^INX": [
+                                {"date": "2026-12-18", "percentChange": 0.0, "close": 6100.0},
+                                {"date": "2026-12-19", "percentChange": "11.0", "close": 6771.0},
+                            ],
+                        },
                         "quotes": [
                             {
                                 "ticker": "YOU",
@@ -323,7 +343,8 @@ def _build_full_read_stub() -> ReplayTransport:
                                 "grantType": "RSU",
                                 "totalShares": "300",
                                 "vestedShares": "100",
-                                "exercisePrice": "0.00",
+                                "exercisePrice": 0.0,
+                                "grantPrice": 99.99,
                             }
                         ]
                     }
@@ -392,26 +413,25 @@ def _build_full_read_stub() -> ReplayTransport:
             )
 
         if path == "/transactioncategory/getCategories":
+            # Top-level list-shaped spData matching live Empower response
             return HttpResponse(
                 status_code=200,
                 headers={"Content-Type": "application/json"},
                 text=_ok_envelope(
-                    {
-                        "categories": [
-                            {
-                                "transactionCategoryId": 14,
-                                "name": "Restaurants",
-                                "type": "EXPENSE",
-                                "isCustom": False,
-                            },
-                            {
-                                "transactionCategoryId": 501,
-                                "name": "Hobby Gear",
-                                "type": "EXPENSE",
-                                "isCustom": True,
-                            },
-                        ]
-                    }
+                    [
+                        {
+                            "transactionCategoryId": 14,
+                            "name": "Restaurants",
+                            "type": "EXPENSE",
+                            "isCustom": False,
+                        },
+                        {
+                            "transactionCategoryId": 501,
+                            "name": "Hobby Gear",
+                            "type": "EXPENSE",
+                            "isCustom": True,
+                        },
+                    ]
                 ),
                 url=req.url,
             )
@@ -688,6 +708,7 @@ def test_accounts_and_histories_read_services() -> None:
         # Histories & annotation-aware balance precision
         nw = client.histories.get_net_worth(date(2026, 12, 18), date(2026, 12, 19))
         assert nw.date_range_change == Decimal("5000.00")
+        assert nw.date_range_percentage_change == Decimal("2.08")
         assert len(nw.entries) == 2
         assert nw.entries[-1].networth == Decimal("245000.50")
 
@@ -696,6 +717,9 @@ def test_accounts_and_histories_read_services() -> None:
             date(2026, 12, 19),
             account_ids=[1001, 1002],
         )
+        assert bals.latest_aggregate_balance == Decimal("220000.00")
+        pts_1001 = [p for p in bals.balances if p.user_account_id == 1001]
+        assert pts_1001[0].precision == BalancePrecision.EXACT
         pts_1002 = [p for p in bals.balances if p.user_account_id == 1002]
         assert pts_1002[0].precision == BalancePrecision.APPROXIMATE
         assert pts_1002[0].annotation == "STALE"
@@ -743,18 +767,25 @@ def test_investments_transactions_taxonomy_cashflow_planners_and_profile() -> No
             date(2026, 12, 19),
             account_ids=[1001],
         )
-        assert perf.investments[0].cumulative_percent == Decimal("0.125")
+        assert perf.investments[0].cumulative_percent == Decimal("0")
+        assert perf.investments[-1].cumulative_percent == Decimal("0.125")
         assert perf.benchmarks[0].cumulative_percent == Decimal("0.110")
+        assert perf.account_summaries[0].percent_change == Decimal("0")
+        assert perf.account_summaries[0].value_change == Decimal("1500.00")
         assert perf.account_summaries[0].income == Decimal("3200")
 
         quotes = client.investments.get_quotes(date(2026, 12, 1), date(2026, 12, 19))
-        assert quotes.portfolio_vs_benchmark[0].portfolio_percent == Decimal("12.5")
+        # Day-0 0.0 percentChange must NOT fall back to 6100.0 close!
+        assert quotes.portfolio_vs_benchmark[0].portfolio_percent == Decimal("0")
+        assert quotes.portfolio_vs_benchmark[0].benchmark_percent == Decimal("0")
+        assert quotes.portfolio_vs_benchmark[-1].portfolio_percent == Decimal("12.5")
         assert quotes.you_last == Decimal("112.50")
         assert quotes.market_quotes[0].last_price == Decimal("6100.00")
 
         grants = client.investments.list_equity_grants()
         assert grants[0].grant_id == "G-1"
         assert grants[0].vested_shares == Decimal("100")
+        assert grants[0].exercise_price == Decimal("0")
 
         assert client.investments.list_holdings_by_type()["ok"] is True
         assert client.investments.get_asset_classification("vti")["ok"] is True
@@ -929,3 +960,62 @@ def test_empower_client_factories_and_validation(tmp_path: Path) -> None:
     ) as curl_client:
         assert curl_client.rpc.base_url == "https://home.personalcapital.com"
         assert curl_client.rpc.csrf == "pc-csrf-1"
+
+    # Conflicting ReplayTransport + cassette_mode raises EmpowerConfigurationError
+    with pytest.raises(EmpowerConfigurationError, match="ReplayTransport"):
+        EmpowerClient(
+            _build_full_read_stub(),
+            cassette_mode=CassetteMode.REPLAY_ONLY,
+        )
+
+    # Parser edge cases: numeric epoch closedDate, pre-1970 birthDate, integer messageId
+    from personal_capital.enums import PacingProfile
+    from personal_capital.models import (
+        parse_account,
+        parse_financial_planner_overview,
+        parse_user_messages,
+        to_optional_date,
+        to_optional_datetime,
+    )
+
+    closed_acct = parse_account({"userAccountId": 5, "closedDate": 1734566400000})
+    assert closed_acct.lifecycle == AccountLifecycle.CLOSED
+    assert closed_acct.closed_date == date(2024, 12, 19)
+
+    assert to_optional_date("-63158400000") == date(1968, 1, 1)
+    assert to_optional_date("²") is None
+    assert to_optional_date(10**400) is None
+    aware = to_optional_datetime("2026-12-19T10:00:00-08:00")
+    assert aware is not None and aware.tzinfo == UTC and aware.hour == 18
+
+    msgs = parse_user_messages({"messages": [{"messageId": 42, "title": "Hi"}, {"title": "NoID"}]})
+    assert msgs[0].message_id == "42"
+    assert msgs[1].message_id == ""
+
+    debt_free = parse_financial_planner_overview({"totalDebt": 0, "emergencySavingsBalance": 0.0})
+    assert debt_free.total_debt_balance == Decimal("0")
+    assert debt_free.emergency_fund_balance == Decimal("0")
+
+    with EmpowerClient(_build_full_read_stub()) as guard_client:
+        with pytest.raises(EmpowerConfigurationError, match=r"datetime\.date"):
+            guard_client.histories.get_net_worth(
+                datetime(2026, 12, 1, tzinfo=UTC),
+                date(2026, 12, 19),
+            )
+        with pytest.raises(EmpowerConfigurationError, match="at least one account ID"):
+            guard_client.investments.get_performance(
+                date(2026, 12, 1),
+                date(2026, 12, 19),
+                account_ids=[],
+            )
+
+    # from_curl with invalid PacingProfile.OFF must NOT overwrite existing curl_sess file
+    with pytest.raises(EmpowerConfigurationError):
+        EmpowerClient.from_curl(
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' "
+            "-H 'Cookie: JSESSIONID=bad' -d 'csrf=should-not-save'",
+            session_path=curl_sess,
+            pacing_profile=PacingProfile.OFF,
+        )
+    preserved = SessionStore(curl_sess).load()
+    assert preserved is not None and preserved.csrf == "pc-csrf-1"

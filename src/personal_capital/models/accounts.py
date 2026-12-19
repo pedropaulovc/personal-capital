@@ -15,6 +15,7 @@ from personal_capital.enums import (
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    first_present,
     to_decimal,
     to_int,
     to_optional_date,
@@ -174,13 +175,11 @@ def parse_account(raw: dict[str, Any]) -> Account:
     is_manual_raw = raw.get("isManual") is True or raw.get("isCustom") is True
     origin = AccountOrigin.MANUAL if is_manual_raw else AccountOrigin.AGGREGATED
 
-    closed_str = clean_text(raw.get("closedDate"))
-    closed_dt = to_optional_date(closed_str) if closed_str else None
-    is_closed = bool(closed_str) or raw.get("isClosed") is True
+    closed_dt = to_optional_date(raw.get("closedDate"))
+    is_closed = closed_dt is not None or raw.get("isClosed") is True
     lifecycle = AccountLifecycle.CLOSED if is_closed else AccountLifecycle.OPEN
 
-    bal_raw = raw.get("balance") if raw.get("balance") is not None else raw.get("currentBalance")
-    balance = to_decimal(bal_raw)
+    balance = to_decimal(first_present(raw, "balance", "currentBalance"))
 
     return Account(
         user_account_id=user_account_id,
@@ -238,8 +237,8 @@ def parse_bill_reminders(sp_data: dict[str, Any]) -> tuple[BillReminder, ...]:
         BillReminder(
             user_account_id=to_int(item.get("userAccountId")),
             account_name=clean_text(item.get("accountName") or item.get("name")),
-            due_date=to_optional_date(item.get("paymentDueDate") or item.get("dueDate")),
-            amount_due=to_optional_decimal(item.get("amountDue") or item.get("paymentAmount")),
+            due_date=to_optional_date(first_present(item, "paymentDueDate", "dueDate")),
+            amount_due=to_optional_decimal(first_present(item, "amountDue", "paymentAmount")),
             min_payment=to_optional_decimal(item.get("minPayment")),
             statement_balance=to_optional_decimal(item.get("statementBalance")),
             raw=dict(item),

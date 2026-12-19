@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from personal_capital.domain._validation import encode_account_ids, validate_date_range
+from personal_capital.domain._validation import (
+    encode_account_ids,
+    encode_required_account_ids,
+    validate_date_range,
+)
 from personal_capital.enums import ConsolidationMode
 from personal_capital.models.investments import (
     EquityGrant,
@@ -98,15 +102,15 @@ class InvestmentsService:
         account_ids: Sequence[int],
     ) -> PerformanceSnapshot:
         """Fetch cumulative investment return, benchmarks, and account summaries."""
-        validate_date_range(start_date, end_date)
+        start_iso, end_iso = validate_date_range(start_date, end_date)
         env = self._rpc.call(
             "/account/getPerformanceHistories",
             {
-                "startDate": start_date.isoformat(),
-                "endDate": end_date.isoformat(),
+                "startDate": start_iso,
+                "endDate": end_iso,
                 "interval": "DAY",
                 "requireBenchmark": "true",
-                "userAccountIds": encode_account_ids(account_ids),
+                "userAccountIds": encode_required_account_ids(account_ids),
             },
         )
         return parse_performance_snapshot(env.data)
@@ -119,13 +123,13 @@ class InvestmentsService:
         account_ids: Sequence[int] | None = None,
     ) -> QuotesSnapshot:
         """Fetch You-Index vs benchmark curve and market quotes (`/invest/getQuotes`)."""
-        validate_date_range(start_date, end_date)
+        start_iso, end_iso = validate_date_range(start_date, end_date)
         env = self._rpc.call(
             "/invest/getQuotes",
             {
                 "userAccountIds": encode_account_ids(account_ids),
-                "startDate": start_date.isoformat(),
-                "endDate": end_date.isoformat(),
+                "startDate": start_iso,
+                "endDate": end_iso,
                 "intervalType": "DAY",
                 "includeHistory": "true",
                 "includeYOUHistory": "true",

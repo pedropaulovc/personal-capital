@@ -11,6 +11,7 @@ from personal_capital.enums import BalancePrecision
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    first_present,
     to_decimal,
     to_optional_date,
     to_optional_decimal,
@@ -76,7 +77,7 @@ def parse_net_worth_history(sp_data: dict[str, Any]) -> NetWorthHistoryResult:
         dt = to_optional_date(row.get("date"))
         if dt is None:
             continue
-        nw_val = row.get("networth") if row.get("networth") is not None else row.get("netWorth")
+        nw_val = first_present(row, "networth", "netWorth")
         points.append(
             NetWorthPoint(
                 entry_date=dt,
@@ -96,9 +97,10 @@ def parse_net_worth_history(sp_data: dict[str, Any]) -> NetWorthHistoryResult:
 
     summary_raw = sp_data.get("networthSummary")
     summary_dict = summary_raw if is_str_dict(summary_raw) else {}
-    change = to_decimal(
-        summary_dict.get("dateRangeChange")
-        if summary_dict.get("dateRangeChange") is not None
+    parsed_change = to_optional_decimal(summary_dict.get("dateRangeChange"))
+    change = (
+        parsed_change
+        if parsed_change is not None
         else (points[-1].networth - points[0].networth if len(points) >= 2 else Decimal(0))
     )
     pct_change = to_optional_decimal(summary_dict.get("dateRangePercentageChange"))
@@ -113,6 +115,7 @@ def parse_account_balances_history(sp_data: dict[str, Any]) -> AccountBalancesHi
     """Parse `histories` daily per-account balances from `/account/getHistories`."""
     raw_days = as_dict_list(sp_data.get("histories"))
     points: list[AccountBalancePoint] = []
+    reported_aggregates: dict[date, Decimal] = {}
 
     for day in raw_days:
         dt = to_optional_date(day.get("date"))
@@ -121,6 +124,9 @@ def parse_account_balances_history(sp_data: dict[str, Any]) -> AccountBalancesHi
         balances_raw = day.get("balances")
         if not is_str_dict(balances_raw):
             continue
+        agg_val = to_optional_decimal(balances_raw.get("aggregateBalance"))
+        if agg_val is not None:
+            reported_aggregates[dt] = agg_val
         for key, val in balances_raw.items():
             if key.endswith("Annotation") or key == "aggregateBalance":
                 continue
@@ -131,9 +137,8 @@ def parse_account_balances_history(sp_data: dict[str, Any]) -> AccountBalancesHi
             if bal is None:
                 continue
             ann_key = f"{key}Annotation"
-            has_annotation = ann_key in balances_raw
-            precision = BalancePrecision.APPROXIMATE if has_annotation else BalancePrecision.EXACT
-            ann_text = clean_text(balances_raw.get(ann_key)) if has_annotation else ""
+            ann_text = clean_text(balances_raw.get(ann_key))
+            precision = BalancePrecision.APPROXIMATE if ann_text else BalancePrecision.EXACT
             points.append(
                 AccountBalancePoint(
                     user_account_id=acct_id,
@@ -154,11 +159,13 @@ def parse_account_balances_history(sp_data: dict[str, Any]) -> AccountBalancesHi
         )
 
     unique_accounts = {p.user_account_id for p in points}
-    latest_dt = max(p.entry_date for p in points)
-    latest_sum = sum(
-        (p.balance for p in points if p.entry_date == latest_dt),
-        Decimal(0),
-    )
+    latest_dt = points[-1].entry_date
+    latest_sum = reported_aggregates.get(latest_dt)
+    if latest_sum is None:
+        latest_sum = sum(
+            (p.balance for p in points if p.entry_date == latest_dt),
+            Decimal(0),
+        )
     return AccountBalancesHistoryResult(
         balances=tuple(points),
         account_count=len(unique_accounts),

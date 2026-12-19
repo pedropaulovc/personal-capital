@@ -10,6 +10,7 @@ from personal_capital.enums import SpendingInterval
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    first_present,
     to_decimal,
     to_optional_date,
     to_optional_decimal,
@@ -84,7 +85,7 @@ def parse_spending_summaries(sp_data: dict[str, Any]) -> tuple[SpendingPeriodSum
         results.append(
             SpendingPeriodSummary(
                 interval=interval,
-                current_amount=to_decimal(item.get("current") or item.get("amount")),
+                current_amount=to_decimal(first_present(item, "current", "amount")),
                 target_amount=to_optional_decimal(item.get("target")),
                 average_amount=to_optional_decimal(item.get("average")),
                 details=tuple(detail_points),
@@ -98,10 +99,10 @@ def parse_savings_target(sp_data: dict[str, Any]) -> SavingsTargetSummary:
     """Parse `/account/getTargetSaving` spData."""
     return SavingsTargetSummary(
         target_amount=to_optional_decimal(
-            sp_data.get("targetSaving") or sp_data.get("targetAmount") or sp_data.get("target")
+            first_present(sp_data, "targetSaving", "targetAmount", "target")
         ),
         current_amount=to_optional_decimal(
-            sp_data.get("currentSaving") or sp_data.get("currentAmount") or sp_data.get("current")
+            first_present(sp_data, "currentSaving", "currentAmount", "current")
         ),
         raw=dict(sp_data),
     )

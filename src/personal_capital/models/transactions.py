@@ -214,8 +214,8 @@ def parse_transactions_snapshot(
 
     money_in = to_decimal(sp_data.get("moneyIn"))
     money_out = to_decimal(sp_data.get("moneyOut"))
-    net_cf_raw = sp_data.get("netCashflow")
-    net_cashflow = to_decimal(net_cf_raw) if net_cf_raw is not None else (money_in - money_out)
+    parsed_net_cf = to_optional_decimal(sp_data.get("netCashflow"))
+    net_cashflow = parsed_net_cf if parsed_net_cf is not None else (money_in - money_out)
     summary = TransactionsSummary(
         money_in=money_in,
         money_out=money_out,

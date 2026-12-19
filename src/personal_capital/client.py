@@ -20,6 +20,7 @@ from personal_capital.enums import (
     MutationPolicy,
     PacingProfile,
     PayloadEncoding,
+    TransportKind,
     UnknownRoutePolicy,
 )
 from personal_capital.exceptions import EmpowerConfigurationError, SessionExpiredError
@@ -46,6 +47,59 @@ if TYPE_CHECKING:
 
     from personal_capital.circuit_breaker import CircuitBreaker
     from personal_capital.transport.protocol import HttpTransport
+
+
+def resolve_frontend_origin(base_url: str) -> str:
+    """Resolve matching frontend `Origin` / `Referer` root for an Empower API `base_url`."""
+    if base_url.rstrip("/").lower() == "https://home.personalcapital.com":
+        return "https://home.personalcapital.com"
+    return DEFAULT_FRONTEND_ORIGIN
+
+
+def _build_client_transport(
+    transport: HttpTransport | None,
+    *,
+    clean_base: str,
+    cassette_mode: CassetteMode | None,
+    cassette_dir: Path | None,
+) -> tuple[HttpTransport, HttpTransport | None]:
+    if cassette_dir is not None and cassette_mode is None:
+        raise EmpowerConfigurationError("cassette_dir requires cassette_mode to be set explicitly.")
+    if isinstance(transport, ReplayTransport) and (
+        cassette_mode is not None or cassette_dir is not None
+    ):
+        raise EmpowerConfigurationError(
+            "Cannot combine an explicit ReplayTransport instance with cassette_mode/cassette_dir."
+        )
+    if transport is not None and cassette_mode == CassetteMode.REPLAY_ONLY:
+        raise EmpowerConfigurationError(
+            "CassetteMode.REPLAY_ONLY cannot be combined with a live transport instance."
+        )
+
+    store = CassetteStore(cassette_dir.expanduser()) if cassette_dir is not None else None
+    if cassette_mode == CassetteMode.REPLAY_ONLY:
+        return ReplayTransport(mode=CassetteMode.REPLAY_ONLY, store=store), None
+
+    owned_transport: HttpTransport | None = None
+    live_transport = transport
+    if live_transport is None:
+        owned_transport = CurlCffiTransport(frontend_origin=resolve_frontend_origin(clean_base))
+        live_transport = owned_transport
+
+    if cassette_mode is None:
+        return live_transport, owned_transport
+
+    try:
+        wrapped = ReplayTransport(
+            mode=cassette_mode,
+            store=store,
+            inner=live_transport,
+        )
+    except BaseException:
+        if owned_transport is not None:
+            owned_transport.close()
+        raise
+    return wrapped, owned_transport
 
 
 class EmpowerClient:
@@ -76,41 +130,14 @@ class EmpowerClient:
                 f"{sorted(ALLOWED_BASE_URLS)}."
             )
 
-        owned_transport: HttpTransport | None = None
+        resolved_transport, owned_transport = _build_client_transport(
+            transport,
+            clean_base=clean_base,
+            cassette_mode=cassette_mode,
+            cassette_dir=cassette_dir,
+        )
         try:
             resolved_telemetry = telemetry if telemetry is not None else build_telemetry()
-            resolved_transport = transport
-            if resolved_transport is None:
-                if cassette_mode == CassetteMode.REPLAY_ONLY:
-                    store = (
-                        CassetteStore(cassette_dir.expanduser())
-                        if cassette_dir is not None
-                        else None
-                    )
-                    resolved_transport = ReplayTransport(
-                        mode=CassetteMode.REPLAY_ONLY,
-                        store=store,
-                    )
-                else:
-                    frontend = (
-                        "https://home.personalcapital.com"
-                        if clean_base == "https://home.personalcapital.com"
-                        else DEFAULT_FRONTEND_ORIGIN
-                    )
-                    owned_transport = CurlCffiTransport(frontend_origin=frontend)
-                    resolved_transport = owned_transport
-
-            if cassette_mode is not None and not isinstance(resolved_transport, ReplayTransport):
-                store = (
-                    CassetteStore(cassette_dir.expanduser()) if cassette_dir is not None else None
-                )
-                inner = None if cassette_mode == CassetteMode.REPLAY_ONLY else resolved_transport
-                resolved_transport = ReplayTransport(
-                    mode=cassette_mode,
-                    store=store,
-                    inner=inner,
-                )
-
             resolved_pacing = pacing
             if resolved_pacing is None and pacing_profile is not None:
                 resolved_pacing = PacingController(
@@ -119,9 +146,18 @@ class EmpowerClient:
                     telemetry=resolved_telemetry,
                 )
 
+            effective_circuit_path = circuit_state_path
+            if (
+                effective_circuit_path is None
+                and circuit_breaker is None
+                and transport is None
+                and resolved_transport.kind != TransportKind.REPLAY
+            ):
+                effective_circuit_path = DEFAULT_CIRCUIT_PATH
             resolved_circuit_path = (
-                circuit_state_path.expanduser() if circuit_state_path is not None else None
+                effective_circuit_path.expanduser() if effective_circuit_path is not None else None
             )
+
             self._rpc = RpcClient(
                 resolved_transport,
                 base_url=clean_base,
@@ -200,15 +236,15 @@ class EmpowerClient:
         """Import a 'Copy as cURL' snippet, persist it atomically (`0600`), and return a client."""
         imported = import_session_from_curl(curl_text)
         store = SessionStore(session_path)
-        saved = store.save(imported)
         client = cls(
-            base_url=saved.base_url,
+            base_url=imported.base_url,
             mutation_policy=mutation_policy,
             pacing_profile=pacing_profile,
             circuit_state_path=circuit_state_path,
             session_store=store,
         )
         try:
+            saved = store.save(imported)
             client.auth.apply_session_state(saved)
         except BaseException:
             client.close()

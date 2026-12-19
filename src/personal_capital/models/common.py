@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from personal_capital._typing import is_obj_list, is_str_dict
 
 _CONTROL_OR_REPLACEMENT_RE = re.compile(r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f]")
+_ASCII_EPOCH_RE = re.compile(r"^[+-]?[0-9]+$")
+_UNIX_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def clean_text(value: object, *, default: str = "") -> str:
@@ -19,6 +21,32 @@ def clean_text(value: object, *, default: str = "") -> str:
         return default
     cleaned = _CONTROL_OR_REPLACEMENT_RE.sub("", value).strip()
     return cleaned if cleaned else default
+
+
+def first_present(mapping: dict[str, Any], *keys: str) -> Any:
+    """Return the first non-None, non-blank-string value among `keys` (preserving 0 and 0.0)."""
+    for key in keys:
+        val = mapping.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        return val
+    return None
+
+
+def to_id_str(mapping: dict[str, Any], *keys: str) -> str:
+    """Extract an identifier from candidate keys as a clean string, returning '' when absent."""
+    raw = first_present(mapping, *keys)
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, str):
+        return clean_text(raw)
+    if isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+        return str(int(raw))
+    return ""
 
 
 def to_optional_int(value: object) -> int | None:
@@ -76,26 +104,38 @@ def to_decimal(value: object, *, default: Decimal = Decimal(0)) -> Decimal:
     return parsed if parsed is not None else default
 
 
+def _epoch_to_utc_datetime(raw_number: int | float) -> datetime | None:
+    try:
+        fval = float(raw_number)
+    except OverflowError:
+        return None
+    if not math.isfinite(fval):
+        return None
+    epoch_sec = fval / 1000.0 if abs(fval) > 1e10 else fval
+    try:
+        return _UNIX_EPOCH_UTC + timedelta(seconds=epoch_sec)
+    except (OverflowError, ValueError):
+        return None
+
+
 def to_optional_date(value: object) -> date | None:
-    """Parse 'YYYY-MM-DD', ISO-8601 timestamp, or epoch-milliseconds into datetime.date."""
+    """Parse 'YYYY-MM-DD', ISO-8601 timestamp, or epoch-ms/sec (including pre-1970) into date."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
-        return value.date()
+        return value.astimezone(UTC).date() if value.tzinfo is not None else value.date()
     if isinstance(value, date):
         return value
     if isinstance(value, (int, float)):
-        if not math.isfinite(float(value)) or float(value) <= 0:
-            return None
-        epoch_sec = float(value) / 1000.0 if float(value) > 1e11 else float(value)
-        try:
-            return datetime.fromtimestamp(epoch_sec, tz=UTC).date()
-        except (OSError, OverflowError, ValueError):
-            return None
+        dt = _epoch_to_utc_datetime(value)
+        return dt.date() if dt is not None else None
     if isinstance(value, str):
         stripped = clean_text(value)
         if not stripped:
             return None
+        if _ASCII_EPOCH_RE.fullmatch(stripped):
+            dt = _epoch_to_utc_datetime(int(stripped))
+            return dt.date() if dt is not None else None
         date_prefix = stripped[:10]
         try:
             return date.fromisoformat(date_prefix)
@@ -105,31 +145,25 @@ def to_optional_date(value: object) -> date | None:
 
 
 def to_optional_datetime(value: object) -> datetime | None:
-    """Parse epoch-milliseconds or ISO-8601 string into a UTC-aware datetime."""
+    """Parse epoch-milliseconds/seconds or ISO-8601 string into a UTC-aware datetime."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
     if isinstance(value, (int, float)):
-        if not math.isfinite(float(value)) or float(value) <= 0:
-            return None
-        epoch_sec = float(value) / 1000.0 if float(value) > 1e11 else float(value)
-        try:
-            return datetime.fromtimestamp(epoch_sec, tz=UTC)
-        except (OSError, OverflowError, ValueError):
-            return None
+        return _epoch_to_utc_datetime(value)
     if isinstance(value, str):
         stripped = clean_text(value)
         if not stripped:
             return None
-        if stripped.isdigit():
-            return to_optional_datetime(int(stripped))
+        if _ASCII_EPOCH_RE.fullmatch(stripped):
+            return _epoch_to_utc_datetime(int(stripped))
         normalized = stripped.replace("Z", "+00:00")
         try:
             dt = datetime.fromisoformat(normalized)
         except ValueError:
             return None
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
     return None
 
 

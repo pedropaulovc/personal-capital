@@ -33,7 +33,8 @@ class CategoriesService:
     def list_categories(self) -> tuple[TransactionCategory, ...]:
         """Fetch system and custom transaction categories (`/transactioncategory/getCategories`)."""
         env = self._rpc.call("/transactioncategory/getCategories")
-        return parse_categories(env.data)
+        source: dict[str, object] | list[object] = list(env.items) if env.items else env.data
+        return parse_categories(source)
 
     def get_category_by_id(self, category_id: int) -> TransactionCategory:
         """Locate one category by its numerical `category_id`."""

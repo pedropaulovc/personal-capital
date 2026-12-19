@@ -10,7 +10,8 @@ from personal_capital.enums import MessageReadStatus
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
-    to_int,
+    first_present,
+    to_id_str,
     to_optional_date,
     to_optional_datetime,
 )
@@ -95,12 +96,11 @@ def parse_household_persons(sp_data: dict[str, Any]) -> tuple[HouseholdPerson, .
         rows = [sp_data]
     return tuple(
         HouseholdPerson(
-            person_id=clean_text(item.get("personId") or item.get("id"))
-            or str(to_int(item.get("personId") or item.get("id"))),
-            first_name=clean_text(item.get("firstName") or item.get("name")),
+            person_id=to_id_str(item, "personId", "id"),
+            first_name=clean_text(first_present(item, "firstName", "name")),
             last_name=clean_text(item.get("lastName")),
-            relationship=clean_text(item.get("relationship") or item.get("personType")),
-            birth_date=to_optional_date(item.get("birthDate") or item.get("dateOfBirth")),
+            relationship=clean_text(first_present(item, "relationship", "personType")),
+            birth_date=to_optional_date(first_present(item, "birthDate", "dateOfBirth")),
             raw=dict(item),
         )
         for item in rows
@@ -109,13 +109,12 @@ def parse_household_persons(sp_data: dict[str, Any]) -> tuple[HouseholdPerson, .
 
 def parse_bound_devices(sp_data: dict[str, Any]) -> tuple[BoundDevice, ...]:
     """Parse `/profile/getBoundDevices` spData."""
-    rows = as_dict_list(sp_data.get("devices") or sp_data.get("boundDevices"))
+    rows = as_dict_list(first_present(sp_data, "devices", "boundDevices"))
     return tuple(
         BoundDevice(
-            device_id=clean_text(item.get("deviceId") or item.get("id"))
-            or str(to_int(item.get("deviceId") or item.get("id"))),
-            device_name=clean_text(item.get("deviceName") or item.get("name")),
-            last_used_at=to_optional_datetime(item.get("lastLoginDate") or item.get("lastUsed")),
+            device_id=to_id_str(item, "deviceId", "id"),
+            device_name=clean_text(first_present(item, "deviceName", "name")),
+            last_used_at=to_optional_datetime(first_present(item, "lastLoginDate", "lastUsed")),
             raw=dict(item),
         )
         for item in rows
@@ -124,18 +123,13 @@ def parse_bound_devices(sp_data: dict[str, Any]) -> tuple[BoundDevice, ...]:
 
 def parse_user_messages(sp_data: dict[str, Any]) -> tuple[UserMessage, ...]:
     """Parse `/message/getUserMessages` or `/message/getInsights` spData."""
-    rows = as_dict_list(
-        sp_data.get("messages") or sp_data.get("userMessages") or sp_data.get("insights")
-    )
+    rows = as_dict_list(first_present(sp_data, "messages", "userMessages", "insights"))
     return tuple(
         UserMessage(
-            message_id=clean_text(
-                item.get("userMessageId") or item.get("messageId") or item.get("id")
-            )
-            or str(to_int(item.get("userMessageId") or item.get("id"))),
-            title=clean_text(item.get("title") or item.get("subject")),
-            summary=clean_text(item.get("summary") or item.get("body") or item.get("message")),
-            created_at=to_optional_datetime(item.get("createdDate") or item.get("timestamp")),
+            message_id=to_id_str(item, "userMessageId", "messageId", "id"),
+            title=clean_text(first_present(item, "title", "subject")),
+            summary=clean_text(first_present(item, "summary", "body", "message")),
+            created_at=to_optional_datetime(first_present(item, "createdDate", "timestamp")),
             read_status=(
                 MessageReadStatus.VIEWED
                 if item.get("hasViewed") is True or item.get("isRead") is True
@@ -149,14 +143,13 @@ def parse_user_messages(sp_data: dict[str, Any]) -> tuple[UserMessage, ...]:
 
 def parse_edocuments(sp_data: dict[str, Any]) -> tuple[ElectronicDocument, ...]:
     """Parse `/filecabinet/getEdocuments` spData."""
-    rows = as_dict_list(sp_data.get("documents") or sp_data.get("edocuments"))
+    rows = as_dict_list(first_present(sp_data, "documents", "edocuments"))
     return tuple(
         ElectronicDocument(
-            document_id=clean_text(item.get("documentId") or item.get("id"))
-            or str(to_int(item.get("documentId") or item.get("id"))),
-            name=clean_text(item.get("name") or item.get("fileName") or item.get("title")),
-            document_type=clean_text(item.get("documentType") or item.get("type")),
-            created_at=to_optional_datetime(item.get("createdDate") or item.get("uploadDate")),
+            document_id=to_id_str(item, "documentId", "id"),
+            name=clean_text(first_present(item, "name", "fileName", "title")),
+            document_type=clean_text(first_present(item, "documentType", "type")),
+            created_at=to_optional_datetime(first_present(item, "createdDate", "uploadDate")),
             raw=dict(item),
         )
         for item in rows

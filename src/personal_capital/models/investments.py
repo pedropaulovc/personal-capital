@@ -10,7 +10,9 @@ from personal_capital._typing import empty_any_dict, is_obj_list, is_str_dict
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    first_present,
     to_decimal,
+    to_id_str,
     to_int,
     to_optional_date,
     to_optional_decimal,
@@ -166,8 +168,7 @@ class EquityGrant:
 
 def parse_holding(raw: dict[str, Any]) -> Holding:
     """Parse one position dictionary from `/invest/getHoldings`."""
-    raw_hid = raw.get("holdingId") or raw.get("userHoldingId") or raw.get("sourceAssetId") or ""
-    holding_id = clean_text(raw_hid) if isinstance(raw_hid, str) else str(to_int(raw_hid))
+    holding_id = to_id_str(raw, "holdingId", "userHoldingId", "sourceAssetId")
     return Holding(
         user_account_id=to_int(raw.get("userAccountId")),
         holding_id=holding_id,
@@ -202,7 +203,7 @@ def parse_holdings_snapshot(sp_data: dict[str, Any]) -> HoldingsSnapshot:
                     cls_row.get("assetClass") or cls_row.get("classificationTypeName")
                 ),
                 asset_subclass=clean_text(cls_row.get("assetSubclass") or cls_row.get("subType")),
-                weight=to_decimal(cls_row.get("percent") or cls_row.get("weight")),
+                weight=to_decimal(first_present(cls_row, "percent", "weight")),
             )
         )
     reported_total = to_optional_decimal(sp_data.get("holdingsTotalValue"))
@@ -241,7 +242,7 @@ def parse_performance_snapshot(sp_data: dict[str, Any]) -> PerformanceSnapshot:
         dt = to_optional_date(row.get("date"))
         if dt is None:
             continue
-        aggregate = to_optional_decimal(row.get("aggregatePerformance") or row.get("performance"))
+        aggregate = to_optional_decimal(first_present(row, "aggregatePerformance", "performance"))
         if aggregate is not None:
             inv_points.append(
                 PerformancePoint(
@@ -284,9 +285,9 @@ def parse_performance_snapshot(sp_data: dict[str, Any]) -> PerformanceSnapshot:
             AccountPerformanceSummary(
                 user_account_id=to_int(item.get("userAccountId")),
                 account_name=clean_text(item.get("accountName") or item.get("siteName")),
-                ending_balance=to_decimal(item.get("currentBalance") or item.get("endingBalance")),
+                ending_balance=to_decimal(first_present(item, "currentBalance", "endingBalance")),
                 percent_change=to_optional_decimal(
-                    item.get("dateRangePerformance") or item.get("percentChange")
+                    first_present(item, "dateRangePerformance", "percentChange")
                 ),
                 value_change=to_optional_decimal(item.get("dateRangePerformanceValueChange")),
                 cash_flow=to_optional_decimal(item.get("cashFlow")),
@@ -311,14 +312,14 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
     if is_str_dict(histories_raw):
         you_rows = as_dict_list(histories_raw.get("YOU"))
         inx_by_date: dict[date, Decimal] = {}
-        for inx_row in as_dict_list(histories_raw.get("^INX") or histories_raw.get("INX")):
+        for inx_row in as_dict_list(first_present(histories_raw, "^INX", "INX")):
             dt = to_optional_date(inx_row.get("date"))
-            val = to_optional_decimal(inx_row.get("percentChange") or inx_row.get("close"))
+            val = to_optional_decimal(first_present(inx_row, "percentChange", "close"))
             if dt is not None and val is not None:
                 inx_by_date[dt] = val
         for you_row in you_rows:
             dt = to_optional_date(you_row.get("date"))
-            you_val = to_optional_decimal(you_row.get("percentChange") or you_row.get("close"))
+            you_val = to_optional_decimal(first_present(you_row, "percentChange", "close"))
             if dt is not None and you_val is not None:
                 pvb.append(
                     PortfolioVsBenchmarkPoint(
@@ -335,8 +336,8 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
             pvb.append(
                 PortfolioVsBenchmarkPoint(
                     entry_date=dt,
-                    portfolio_percent=to_decimal(row.get("YOU") or row.get("you")),
-                    benchmark_percent=to_decimal(row.get("^INX") or row.get("benchmark")),
+                    portfolio_percent=to_decimal(first_present(row, "YOU", "you")),
+                    benchmark_percent=to_decimal(first_present(row, "^INX", "benchmark")),
                 )
             )
     pvb.sort(key=lambda p: p.entry_date)
@@ -346,9 +347,9 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
     you_change = Decimal(0)
     you_pct = Decimal(0)
 
-    for q_row in as_dict_list(sp_data.get("quotes") or sp_data.get("latestPortfolioQuotes")):
+    for q_row in as_dict_list(first_present(sp_data, "quotes", "latestPortfolioQuotes")):
         ticker = clean_text(q_row.get("ticker"))
-        last_val = to_decimal(q_row.get("last") or q_row.get("price"))
+        last_val = to_decimal(first_present(q_row, "last", "price"))
         chg_val = to_decimal(q_row.get("change"))
         pct_val = to_decimal(q_row.get("percentChange"))
         if ticker.upper() == "YOU":
@@ -378,17 +379,17 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
 
 def parse_equity_grants(sp_data: dict[str, Any]) -> tuple[EquityGrant, ...]:
     """Parse spData from `/esog/getGrantHistories`."""
-    rows = as_dict_list(sp_data.get("grants") or sp_data.get("grantHistories"))
+    rows = as_dict_list(first_present(sp_data, "grants", "grantHistories"))
     return tuple(
         EquityGrant(
-            grant_id=clean_text(item.get("grantId")) or str(to_int(item.get("grantId"))),
+            grant_id=to_id_str(item, "grantId"),
             user_account_id=to_int(item.get("userAccountId")),
             company_name=clean_text(item.get("companyName")),
             ticker=clean_text(item.get("ticker")),
-            grant_type=clean_text(item.get("grantType") or item.get("type")),
-            total_shares=to_decimal(item.get("totalShares") or item.get("sharesGranted")),
+            grant_type=clean_text(first_present(item, "grantType", "type")),
+            total_shares=to_decimal(first_present(item, "totalShares", "sharesGranted")),
             vested_shares=to_decimal(item.get("vestedShares")),
-            exercise_price=to_optional_decimal(item.get("exercisePrice") or item.get("grantPrice")),
+            exercise_price=to_optional_decimal(first_present(item, "exercisePrice", "grantPrice")),
             raw=dict(item),
         )
         for item in rows
