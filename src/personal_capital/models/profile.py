@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any
 from personal_capital._typing import empty_any_dict
 from personal_capital.enums import MessageReadStatus
 from personal_capital.models.common import (
-    as_dict_list,
     clean_text,
+    first_dict_list,
     first_present,
     to_id_str,
     to_optional_date,
@@ -80,19 +80,19 @@ class ElectronicDocument:
 def parse_user_profile(sp_data: dict[str, Any]) -> UserProfile:
     """Parse `/profile/getUserProfile` spData."""
     return UserProfile(
-        user_guid=clean_text(sp_data.get("userGuid") or sp_data.get("guid")),
-        email=clean_text(sp_data.get("email") or sp_data.get("username")),
+        user_guid=to_id_str(sp_data, "userGuid", "guid"),
+        email=clean_text(first_present(sp_data, "email", "username")),
         first_name=clean_text(sp_data.get("firstName")),
         last_name=clean_text(sp_data.get("lastName")),
-        phone=clean_text(sp_data.get("phone") or sp_data.get("phoneNumber")),
+        phone=clean_text(first_present(sp_data, "phone", "phoneNumber")),
         raw=dict(sp_data),
     )
 
 
 def parse_household_persons(sp_data: dict[str, Any]) -> tuple[HouseholdPerson, ...]:
     """Parse `/person/getPersons` or `/person/getPerson` spData."""
-    rows = as_dict_list(sp_data.get("persons"))
-    if not rows and (sp_data.get("personId") is not None or sp_data.get("id") is not None):
+    rows = first_dict_list(sp_data, "persons", "householdPersons")
+    if not rows and first_present(sp_data, "personId", "id") is not None:
         rows = [sp_data]
     return tuple(
         HouseholdPerson(
@@ -109,7 +109,7 @@ def parse_household_persons(sp_data: dict[str, Any]) -> tuple[HouseholdPerson, .
 
 def parse_bound_devices(sp_data: dict[str, Any]) -> tuple[BoundDevice, ...]:
     """Parse `/profile/getBoundDevices` spData."""
-    rows = as_dict_list(first_present(sp_data, "devices", "boundDevices"))
+    rows = first_dict_list(sp_data, "devices", "boundDevices")
     return tuple(
         BoundDevice(
             device_id=to_id_str(item, "deviceId", "id"),
@@ -123,7 +123,7 @@ def parse_bound_devices(sp_data: dict[str, Any]) -> tuple[BoundDevice, ...]:
 
 def parse_user_messages(sp_data: dict[str, Any]) -> tuple[UserMessage, ...]:
     """Parse `/message/getUserMessages` or `/message/getInsights` spData."""
-    rows = as_dict_list(first_present(sp_data, "messages", "userMessages", "insights"))
+    rows = first_dict_list(sp_data, "messages", "userMessages", "insights")
     return tuple(
         UserMessage(
             message_id=to_id_str(item, "userMessageId", "messageId", "id"),
@@ -143,7 +143,7 @@ def parse_user_messages(sp_data: dict[str, Any]) -> tuple[UserMessage, ...]:
 
 def parse_edocuments(sp_data: dict[str, Any]) -> tuple[ElectronicDocument, ...]:
     """Parse `/filecabinet/getEdocuments` spData."""
-    rows = as_dict_list(first_present(sp_data, "documents", "edocuments"))
+    rows = first_dict_list(sp_data, "documents", "edocuments")
     return tuple(
         ElectronicDocument(
             document_id=to_id_str(item, "documentId", "id"),

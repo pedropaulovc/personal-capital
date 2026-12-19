@@ -23,6 +23,7 @@ from personal_capital.models.cashflow import (
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    first_dict_list,
     first_present,
     to_decimal,
     to_id_str,
@@ -133,6 +134,7 @@ __all__ = [
     "as_dict_list",
     "classify_account_group",
     "clean_text",
+    "first_dict_list",
     "first_present",
     "parse_account",
     "parse_account_balances_history",

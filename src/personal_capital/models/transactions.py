@@ -19,7 +19,10 @@ from personal_capital.enums import (
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    first_dict_list,
+    first_present,
     to_decimal,
+    to_id_str,
     to_int,
     to_optional_date,
     to_optional_decimal,
@@ -142,7 +145,7 @@ def _extract_tags(raw_tags: object) -> tuple[str, ...]:
                 names.append(txt)
             continue
         if is_str_dict(entry):
-            txt = clean_text(entry.get("name") or entry.get("tag") or entry.get("tagName"))
+            txt = clean_text(first_present(entry, "name", "tag", "tagName"))
             if txt:
                 names.append(txt)
     return tuple(names)
@@ -159,6 +162,7 @@ def parse_transaction(raw: dict[str, Any]) -> Transaction:
         if raw.get("includeInCashManager") is False
         else CashManagerInclusion.INCLUDED
     )
+    parsed_tags = _extract_tags(raw.get("tags")) or _extract_tags(raw.get("customTags"))
     return Transaction(
         user_transaction_id=to_int(raw.get("userTransactionId")),
         user_account_id=to_int(raw.get("userAccountId")),
@@ -168,7 +172,7 @@ def parse_transaction(raw: dict[str, Any]) -> Transaction:
         original_description=clean_text(raw.get("originalDescription")),
         simple_description=clean_text(raw.get("simpleDescription")),
         merchant=clean_text(raw.get("merchant")),
-        merchant_id=clean_text(raw.get("merchantId")),
+        merchant_id=to_id_str(raw, "merchantId"),
         category_id=to_int(raw.get("categoryId")),
         category_name=clean_text(raw.get("categoryName")),
         category_type=clean_text(raw.get("categoryType")),
@@ -178,13 +182,13 @@ def parse_transaction(raw: dict[str, Any]) -> Transaction:
         original_amount=to_optional_decimal(raw.get("originalAmount")),
         quantity=to_optional_decimal(raw.get("quantity")),
         price=to_optional_decimal(raw.get("price")),
-        symbol=clean_text(raw.get("symbol") or raw.get("ticker")),
+        symbol=clean_text(first_present(raw, "symbol", "ticker")),
         currency=clean_text(raw.get("currency"), default="USD"),
         direction=_classify_direction(raw),
         status=_classify_status(clean_text(raw.get("status"))),
         editability=editable,
         cash_manager_inclusion=inclusion,
-        tags=_extract_tags(raw.get("tags") or raw.get("customTags")),
+        tags=parsed_tags,
         raw=dict(raw),
     )
 
@@ -233,20 +237,20 @@ def parse_transactions_snapshot(
 def parse_categories(sp_data: dict[str, Any] | list[Any]) -> tuple[TransactionCategory, ...]:
     """Parse `/transactioncategory/getCategories` spData."""
     raw_items = (
-        as_dict_list(sp_data.get("categories") or sp_data.get("transactionCategories"))
+        first_dict_list(sp_data, "categories", "transactionCategories")
         if is_str_dict(sp_data)
         else as_dict_list(sp_data)
     )
     results: list[TransactionCategory] = []
     for item in raw_items:
-        cat_id = to_int(item.get("transactionCategoryId") or item.get("categoryId"))
+        cat_id = to_int(first_present(item, "transactionCategoryId", "categoryId"))
         is_custom = item.get("isCustom") is True or item.get("editable") is True
         results.append(
             TransactionCategory(
                 category_id=cat_id,
-                name=clean_text(item.get("name") or item.get("categoryName")),
+                name=clean_text(first_present(item, "name", "categoryName")),
                 kind=_classify_category_kind(
-                    clean_text(item.get("type") or item.get("categoryType"))
+                    clean_text(first_present(item, "type", "categoryType"))
                 ),
                 origin=AccountOrigin.MANUAL if is_custom else AccountOrigin.AGGREGATED,
                 raw=dict(item),
@@ -256,13 +260,17 @@ def parse_categories(sp_data: dict[str, Any] | list[Any]) -> tuple[TransactionCa
     return tuple(results)
 
 
-def parse_tags(sp_data: dict[str, Any]) -> tuple[TransactionTag, ...]:
+def parse_tags(sp_data: dict[str, Any] | list[Any]) -> tuple[TransactionTag, ...]:
     """Parse `/transactiontag/getTags` spData."""
-    rows = as_dict_list(sp_data.get("tags") or sp_data.get("customTags"))
+    rows = (
+        first_dict_list(sp_data, "tags", "customTags")
+        if is_str_dict(sp_data)
+        else as_dict_list(sp_data)
+    )
     results = [
         TransactionTag(
-            tag_id=to_int(item.get("tagId") or item.get("id")),
-            name=clean_text(item.get("name") or item.get("tag") or item.get("value")),
+            tag_id=to_int(first_present(item, "tagId", "id")),
+            name=clean_text(first_present(item, "name", "tag", "value")),
             raw=dict(item),
         )
         for item in rows

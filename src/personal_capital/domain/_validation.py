@@ -42,6 +42,49 @@ def _require_positive_int_obj(raw_id: object) -> int:
     return raw_id
 
 
+def _require_non_negative_int_obj(raw_val: object, *, field_name: str) -> int:
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 0:
+        raise EmpowerConfigurationError(
+            f"{field_name} must be a non-negative integer, got {raw_val!r}."
+        )
+    return raw_val
+
+
+def require_non_negative_int(value: int, *, field_name: str) -> int:
+    """Require an exact `int >= 0` (rejecting booleans and floats)."""
+    return _require_non_negative_int_obj(value, field_name=field_name)
+
+
+def _require_rows_per_page_obj(raw_val: object) -> int:
+    if (
+        isinstance(raw_val, bool)
+        or not isinstance(raw_val, int)
+        or (raw_val != -1 and raw_val <= 0)
+    ):
+        raise EmpowerConfigurationError(
+            f"rows_per_page must be an integer equal to -1 (all) or > 0, got {raw_val!r}."
+        )
+    return raw_val
+
+
+def require_rows_per_page(value: int) -> int:
+    """Require `rows_per_page` to be an exact `int` equal to `-1` or `> 0`."""
+    return _require_rows_per_page_obj(value)
+
+
+def _require_calendar_year_obj(raw_val: object) -> int:
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int) or not (1900 <= raw_val <= 9999):
+        raise EmpowerConfigurationError(
+            f"year must be an integer calendar year in 1900..9999, got {raw_val!r}."
+        )
+    return raw_val
+
+
+def require_calendar_year(value: int) -> int:
+    """Require `year` to be an exact `int` calendar year in `1900..9999`."""
+    return _require_calendar_year_obj(value)
+
+
 def encode_account_ids(account_ids: Sequence[int] | None) -> str:
     """Encode an optional sequence of integer userAccountIds to Empower's JSON array string."""
     if not account_ids:

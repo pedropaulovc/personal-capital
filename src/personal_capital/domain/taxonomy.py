@@ -61,7 +61,8 @@ class TagsService:
     def list_tags(self) -> tuple[TransactionTag, ...]:
         """Fetch all user-defined transaction tags (`/transactiontag/getTags`)."""
         env = self._rpc.call("/transactiontag/getTags")
-        return parse_tags(env.data)
+        source: dict[str, object] | list[object] = list(env.items) if env.items else env.data
+        return parse_tags(source)
 
     def get_tag_by_id(self, tag_id: int) -> TransactionTag:
         """Locate one tag by its numerical `tag_id`."""

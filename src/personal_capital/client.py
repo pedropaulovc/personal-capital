@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from personal_capital.auth.flows import AuthService
@@ -20,6 +21,7 @@ from personal_capital.enums import (
     MutationPolicy,
     PacingProfile,
     PayloadEncoding,
+    SessionPersistence,
     TransportKind,
     UnknownRoutePolicy,
 )
@@ -54,6 +56,29 @@ def resolve_frontend_origin(base_url: str) -> str:
     if base_url.rstrip("/").lower() == "https://home.personalcapital.com":
         return "https://home.personalcapital.com"
     return DEFAULT_FRONTEND_ORIGIN
+
+
+class _UnsetCircuitPath(Enum):
+    UNSET = "unset"
+
+
+_UNSET_CIRCUIT_PATH = _UnsetCircuitPath.UNSET
+
+
+def _resolve_client_session_store(
+    *,
+    session_store: SessionStore | None,
+    session_path: Path | None,
+    caller_transport: HttpTransport | None,
+    resolved_transport_kind: TransportKind,
+) -> SessionStore:
+    if session_store is not None:
+        return session_store
+    if session_path is not None or (
+        caller_transport is None and resolved_transport_kind != TransportKind.REPLAY
+    ):
+        return SessionStore(session_path)
+    return SessionStore(persistence=SessionPersistence.MEMORY)
 
 
 def _build_client_transport(
@@ -115,7 +140,7 @@ class EmpowerClient:
         pacing_profile: PacingProfile | None = None,
         pacing: PacingController | None = None,
         circuit_breaker: CircuitBreaker | None = None,
-        circuit_state_path: Path | None = None,
+        circuit_state_path: Path | _UnsetCircuitPath | None = _UNSET_CIRCUIT_PATH,
         session_store: SessionStore | None = None,
         session_path: Path | None = None,
         cassette_mode: CassetteMode | None = None,
@@ -128,6 +153,18 @@ class EmpowerClient:
             raise EmpowerConfigurationError(
                 f"Untrusted Empower base_url {base_url!r}; expected one of "
                 f"{sorted(ALLOWED_BASE_URLS)}."
+            )
+        if pacing is not None and pacing_profile is not None:
+            raise EmpowerConfigurationError(
+                "Cannot combine an explicit 'pacing' controller with 'pacing_profile'."
+            )
+        if circuit_breaker is not None and not isinstance(circuit_state_path, _UnsetCircuitPath):
+            raise EmpowerConfigurationError(
+                "Cannot combine an explicit 'circuit_breaker' instance with 'circuit_state_path'."
+            )
+        if session_store is not None and session_path is not None:
+            raise EmpowerConfigurationError(
+                "Cannot combine an explicit 'session_store' instance with 'session_path'."
             )
 
         resolved_transport, owned_transport = _build_client_transport(
@@ -146,14 +183,16 @@ class EmpowerClient:
                     telemetry=resolved_telemetry,
                 )
 
-            effective_circuit_path = circuit_state_path
-            if (
-                effective_circuit_path is None
-                and circuit_breaker is None
-                and transport is None
-                and resolved_transport.kind != TransportKind.REPLAY
-            ):
-                effective_circuit_path = DEFAULT_CIRCUIT_PATH
+            if isinstance(circuit_state_path, _UnsetCircuitPath):
+                effective_circuit_path: Path | None = (
+                    DEFAULT_CIRCUIT_PATH
+                    if circuit_breaker is None
+                    and transport is None
+                    and resolved_transport.kind != TransportKind.REPLAY
+                    else None
+                )
+            else:
+                effective_circuit_path = circuit_state_path
             resolved_circuit_path = (
                 effective_circuit_path.expanduser() if effective_circuit_path is not None else None
             )
@@ -169,8 +208,11 @@ class EmpowerClient:
                 telemetry=resolved_telemetry,
                 timeout_seconds=timeout_seconds,
             )
-            resolved_store = (
-                session_store if session_store is not None else SessionStore(session_path)
+            resolved_store = _resolve_client_session_store(
+                session_store=session_store,
+                session_path=session_path,
+                caller_transport=transport,
+                resolved_transport_kind=resolved_transport.kind,
             )
             self._auth = AuthService(self._rpc, session_store=resolved_store)
             self._accounts = AccountsService(self._rpc)
@@ -192,7 +234,7 @@ class EmpowerClient:
         cls,
         *,
         session_path: Path | None = None,
-        circuit_state_path: Path | None = DEFAULT_CIRCUIT_PATH,
+        circuit_state_path: Path | _UnsetCircuitPath | None = _UNSET_CIRCUIT_PATH,
         mutation_policy: MutationPolicy = MutationPolicy.READ_ONLY,
         pacing_profile: PacingProfile = PacingProfile.STEALTH,
         cassette_mode: CassetteMode | None = None,
@@ -229,7 +271,7 @@ class EmpowerClient:
         curl_text: str,
         *,
         session_path: Path | None = None,
-        circuit_state_path: Path | None = DEFAULT_CIRCUIT_PATH,
+        circuit_state_path: Path | _UnsetCircuitPath | None = _UNSET_CIRCUIT_PATH,
         mutation_policy: MutationPolicy = MutationPolicy.READ_ONLY,
         pacing_profile: PacingProfile = PacingProfile.STEALTH,
     ) -> EmpowerClient:

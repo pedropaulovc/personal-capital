@@ -10,8 +10,10 @@ from personal_capital.enums import SpendingInterval
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    first_dict_list,
     first_present,
     to_decimal,
+    to_id_str,
     to_optional_date,
     to_optional_decimal,
 )
@@ -58,12 +60,15 @@ class TransferSummary:
 def parse_spending_summaries(sp_data: dict[str, Any]) -> tuple[SpendingPeriodSummary, ...]:
     """Parse `/account/getUserSpending` spData across returned intervals."""
     intervals_raw = as_dict_list(sp_data.get("intervals"))
-    if not intervals_raw and sp_data.get("intervalType"):
+    if not intervals_raw and first_present(sp_data, "intervalType", "type") is not None:
         intervals_raw = [sp_data]
 
     results: list[SpendingPeriodSummary] = []
     for item in intervals_raw:
-        raw_type = clean_text(item.get("type") or item.get("intervalType"), default="MONTH").upper()
+        raw_type = clean_text(
+            first_present(item, "type", "intervalType"),
+            default="MONTH",
+        ).upper()
         interval = (
             SpendingInterval(raw_type)
             if raw_type
@@ -110,17 +115,17 @@ def parse_savings_target(sp_data: dict[str, Any]) -> SavingsTargetSummary:
 
 def parse_transfers(sp_data: dict[str, Any]) -> tuple[TransferSummary, ...]:
     """Parse read-only transfer rows from `/transfer/getTransfers` or `getTransfersV3`."""
-    rows = as_dict_list(sp_data.get("transfers") or sp_data.get("recentTransfers"))
+    rows = first_dict_list(sp_data, "transfers", "recentTransfers")
     return tuple(
         TransferSummary(
-            transfer_id=clean_text(item.get("transferId") or item.get("id")),
+            transfer_id=to_id_str(item, "transferId", "id"),
             status=clean_text(item.get("status")),
             amount=to_decimal(item.get("amount")),
             scheduled_date=to_optional_date(
-                item.get("scheduledDate") or item.get("transferDate") or item.get("date")
+                first_present(item, "scheduledDate", "transferDate", "date")
             ),
-            from_account_name=clean_text(item.get("fromAccountName") or item.get("sourceAccount")),
-            to_account_name=clean_text(item.get("toAccountName") or item.get("destinationAccount")),
+            from_account_name=clean_text(first_present(item, "fromAccountName", "sourceAccount")),
+            to_account_name=clean_text(first_present(item, "toAccountName", "destinationAccount")),
             raw=dict(item),
         )
         for item in rows

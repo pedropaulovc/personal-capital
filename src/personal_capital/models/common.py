@@ -35,6 +35,15 @@ def first_present(mapping: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def first_dict_list(mapping: dict[str, Any], *keys: str) -> list[dict[str, Any]]:
+    """Return the first non-empty list of dictionary rows among candidate keys."""
+    for key in keys:
+        rows = as_dict_list(mapping.get(key))
+        if rows:
+            return rows
+    return []
+
+
 def to_id_str(mapping: dict[str, Any], *keys: str) -> str:
     """Extract an identifier from candidate keys as a clean string, returning '' when absent."""
     raw = first_present(mapping, *keys)
@@ -109,7 +118,7 @@ def _epoch_to_utc_datetime(raw_number: int | float) -> datetime | None:
         fval = float(raw_number)
     except OverflowError:
         return None
-    if not math.isfinite(fval):
+    if not math.isfinite(fval) or fval == 0.0:
         return None
     epoch_sec = fval / 1000.0 if abs(fval) > 1e10 else fval
     try:
@@ -118,8 +127,17 @@ def _epoch_to_utc_datetime(raw_number: int | float) -> datetime | None:
         return None
 
 
+def _try_parse_iso_calendar_date(stripped: str) -> date | None:
+    if len(stripped) == 10 or (len(stripped) == 8 and stripped.isascii() and stripped.isdigit()):
+        try:
+            return date.fromisoformat(stripped)
+        except ValueError:
+            return None
+    return None
+
+
 def to_optional_date(value: object) -> date | None:
-    """Parse 'YYYY-MM-DD', ISO-8601 timestamp, or epoch-ms/sec (including pre-1970) into date."""
+    """Parse 'YYYY-MM-DD', 'YYYYMMDD', ISO-8601 timestamp, or non-zero epoch into date."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
@@ -133,19 +151,29 @@ def to_optional_date(value: object) -> date | None:
         stripped = clean_text(value)
         if not stripped:
             return None
+        iso_cal = _try_parse_iso_calendar_date(stripped)
+        if iso_cal is not None:
+            return iso_cal
         if _ASCII_EPOCH_RE.fullmatch(stripped):
-            dt = _epoch_to_utc_datetime(int(stripped))
+            try:
+                epoch_int = int(stripped)
+            except ValueError:
+                return None
+            dt = _epoch_to_utc_datetime(epoch_int)
             return dt.date() if dt is not None else None
-        date_prefix = stripped[:10]
+        normalized = stripped.replace("Z", "+00:00")
         try:
-            return date.fromisoformat(date_prefix)
+            parsed_dt = datetime.fromisoformat(normalized)
         except ValueError:
             return None
+        return (
+            parsed_dt.astimezone(UTC).date() if parsed_dt.tzinfo is not None else parsed_dt.date()
+        )
     return None
 
 
 def to_optional_datetime(value: object) -> datetime | None:
-    """Parse epoch-milliseconds/seconds or ISO-8601 string into a UTC-aware datetime."""
+    """Parse non-zero epoch-milliseconds/seconds or ISO-8601 string into a UTC-aware datetime."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
@@ -156,8 +184,16 @@ def to_optional_datetime(value: object) -> datetime | None:
         stripped = clean_text(value)
         if not stripped:
             return None
+        if len(stripped) == 8 and stripped.isascii() and stripped.isdigit():
+            iso_cal = _try_parse_iso_calendar_date(stripped)
+            if iso_cal is not None:
+                return datetime(iso_cal.year, iso_cal.month, iso_cal.day, tzinfo=UTC)
         if _ASCII_EPOCH_RE.fullmatch(stripped):
-            return _epoch_to_utc_datetime(int(stripped))
+            try:
+                epoch_int = int(stripped)
+            except ValueError:
+                return None
+            return _epoch_to_utc_datetime(epoch_int)
         normalized = stripped.replace("Z", "+00:00")
         try:
             dt = datetime.fromisoformat(normalized)

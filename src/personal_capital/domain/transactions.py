@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from personal_capital.domain._validation import encode_account_ids, validate_date_range
+from personal_capital.domain._validation import (
+    encode_account_ids,
+    require_non_negative_int,
+    require_rows_per_page,
+    validate_date_range,
+)
 from personal_capital.enums import SortOrder
-from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.models.transactions import (
     TransactionsSnapshot,
     parse_transactions_snapshot,
@@ -37,19 +41,15 @@ class TransactionsService:
     ) -> TransactionsSnapshot:
         """Fetch transactions across `start_date..end_date` with deterministic client sorting."""
         start_iso, end_iso = validate_date_range(start_date, end_date)
-        if isinstance(page, bool) or page < 0:
-            raise EmpowerConfigurationError(f"page must be >= 0, got {page!r}.")
-        if isinstance(rows_per_page, bool) or (rows_per_page != -1 and rows_per_page <= 0):
-            raise EmpowerConfigurationError(
-                f"rows_per_page must be -1 (all) or > 0, got {rows_per_page!r}."
-            )
+        valid_page = require_non_negative_int(page, field_name="page")
+        valid_rows = require_rows_per_page(rows_per_page)
 
         sort_rev = "true" if sort_order == SortOrder.DESCENDING else "false"
         payload: dict[str, str] = {
             "sort_cols": "transactionTime",
             "sort_rev": sort_rev,
-            "page": str(page),
-            "rows_per_page": str(rows_per_page),
+            "page": str(valid_page),
+            "rows_per_page": str(valid_rows),
             "startDate": start_iso,
             "endDate": end_iso,
             "component": "DATAGRID",

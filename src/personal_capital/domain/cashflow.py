@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from personal_capital.domain._validation import validate_date_range
+from personal_capital.domain._validation import require_calendar_year, validate_date_range
 from personal_capital.enums import SpendingInterval
 from personal_capital.models.cashflow import (
     SavingsTargetSummary,
@@ -60,7 +60,7 @@ class CashflowService:
         """Fetch annual cashflow breakdown (`/account/getAnnualCashFlow`)."""
         payload: dict[str, str] = {}
         if year is not None:
-            payload["year"] = str(year)
+            payload["year"] = str(require_calendar_year(year))
         return self._rpc.call("/account/getAnnualCashFlow", payload or None).data
 
     def get_annual_cashflow_what_if(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:

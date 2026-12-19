@@ -10,6 +10,7 @@ from personal_capital._typing import empty_any_dict, is_obj_list, is_str_dict
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    first_dict_list,
     first_present,
     to_decimal,
     to_id_str,
@@ -184,9 +185,9 @@ def parse_holding(raw: dict[str, Any]) -> Holding:
         one_day_percent_change=to_optional_decimal(raw.get("oneDayPercentChange")),
         fees_per_year=to_optional_decimal(raw.get("feesPerYear")),
         fund_fees=to_optional_decimal(raw.get("fundFees")),
-        source=clean_text(raw.get("source") or raw.get("priceSource")),
-        holding_type=clean_text(raw.get("holdingType") or raw.get("type")),
-        source_asset_id=clean_text(raw.get("sourceAssetId")),
+        source=clean_text(first_present(raw, "source", "priceSource")),
+        holding_type=clean_text(first_present(raw, "holdingType", "type")),
+        source_asset_id=to_id_str(raw, "sourceAssetId"),
         raw=dict(raw),
     )
 
@@ -200,9 +201,9 @@ def parse_holdings_snapshot(sp_data: dict[str, Any]) -> HoldingsSnapshot:
             AssetClassificationSlice(
                 ticker=clean_text(cls_row.get("ticker")),
                 asset_class=clean_text(
-                    cls_row.get("assetClass") or cls_row.get("classificationTypeName")
+                    first_present(cls_row, "assetClass", "classificationTypeName")
                 ),
-                asset_subclass=clean_text(cls_row.get("assetSubclass") or cls_row.get("subType")),
+                asset_subclass=clean_text(first_present(cls_row, "assetSubclass", "subType")),
                 weight=to_decimal(first_present(cls_row, "percent", "weight")),
             )
         )
@@ -221,13 +222,13 @@ def parse_holdings_snapshot(sp_data: dict[str, Any]) -> HoldingsSnapshot:
 
 def parse_security_matches(sp_data: dict[str, Any]) -> tuple[SecurityMatch, ...]:
     """Parse spData from `/invest/searchSecurity`."""
-    rows = as_dict_list(sp_data.get("securities") or sp_data.get("results"))
+    rows = first_dict_list(sp_data, "securities", "results")
     return tuple(
         SecurityMatch(
-            ticker=clean_text(item.get("ticker") or item.get("symbol")),
+            ticker=clean_text(first_present(item, "ticker", "symbol")),
             cusip=clean_text(item.get("cusip")),
-            description=clean_text(item.get("description") or item.get("name")),
-            security_type=clean_text(item.get("type") or item.get("securityType")),
+            description=clean_text(first_present(item, "description", "name")),
+            security_type=clean_text(first_present(item, "type", "securityType")),
             exchange=clean_text(item.get("exchange")),
             raw=dict(item),
         )
@@ -238,7 +239,7 @@ def parse_security_matches(sp_data: dict[str, Any]) -> tuple[SecurityMatch, ...]
 def parse_performance_snapshot(sp_data: dict[str, Any]) -> PerformanceSnapshot:
     """Parse spData from `/account/getPerformanceHistories`."""
     inv_points: list[PerformancePoint] = []
-    for row in as_dict_list(sp_data.get("performanceHistory") or sp_data.get("histories")):
+    for row in first_dict_list(sp_data, "performanceHistory", "histories"):
         dt = to_optional_date(row.get("date"))
         if dt is None:
             continue
@@ -284,7 +285,7 @@ def parse_performance_snapshot(sp_data: dict[str, Any]) -> PerformanceSnapshot:
         summaries.append(
             AccountPerformanceSummary(
                 user_account_id=to_int(item.get("userAccountId")),
-                account_name=clean_text(item.get("accountName") or item.get("siteName")),
+                account_name=clean_text(first_present(item, "accountName", "siteName")),
                 ending_balance=to_decimal(first_present(item, "currentBalance", "endingBalance")),
                 percent_change=to_optional_decimal(
                     first_present(item, "dateRangePerformance", "percentChange")
@@ -310,9 +311,9 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
     pvb: list[PortfolioVsBenchmarkPoint] = []
     histories_raw = sp_data.get("histories")
     if is_str_dict(histories_raw):
-        you_rows = as_dict_list(histories_raw.get("YOU"))
+        you_rows = first_dict_list(histories_raw, "YOU", "you")
         inx_by_date: dict[date, Decimal] = {}
-        for inx_row in as_dict_list(first_present(histories_raw, "^INX", "INX")):
+        for inx_row in first_dict_list(histories_raw, "^INX", "INX"):
             dt = to_optional_date(inx_row.get("date"))
             val = to_optional_decimal(first_present(inx_row, "percentChange", "close"))
             if dt is not None and val is not None:
@@ -347,7 +348,7 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
     you_change = Decimal(0)
     you_pct = Decimal(0)
 
-    for q_row in as_dict_list(first_present(sp_data, "quotes", "latestPortfolioQuotes")):
+    for q_row in first_dict_list(sp_data, "quotes", "latestPortfolioQuotes"):
         ticker = clean_text(q_row.get("ticker"))
         last_val = to_decimal(first_present(q_row, "last", "price"))
         chg_val = to_decimal(q_row.get("change"))
@@ -360,7 +361,7 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
         quotes.append(
             MarketQuote(
                 ticker=ticker,
-                description=clean_text(q_row.get("longName") or q_row.get("description")),
+                description=clean_text(first_present(q_row, "longName", "description")),
                 last_price=last_val,
                 change=chg_val,
                 percent_change=pct_val,
@@ -379,7 +380,7 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
 
 def parse_equity_grants(sp_data: dict[str, Any]) -> tuple[EquityGrant, ...]:
     """Parse spData from `/esog/getGrantHistories`."""
-    rows = as_dict_list(first_present(sp_data, "grants", "grantHistories"))
+    rows = first_dict_list(sp_data, "grants", "grantHistories")
     return tuple(
         EquityGrant(
             grant_id=to_id_str(item, "grantId"),

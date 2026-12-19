@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import empty_any_dict
 from personal_capital.models.common import (
-    as_dict_list,
     clean_text,
+    first_dict_list,
     first_present,
     to_decimal,
     to_id_str,
@@ -59,8 +59,8 @@ class FinancialPlannerOverview:
 
 def parse_retirement_plans(sp_data: dict[str, Any]) -> tuple[RetirementPlanSummary, ...]:
     """Parse `/invest/getMyLifePlans` or `/invest/getMyLife2` spData."""
-    rows = as_dict_list(first_present(sp_data, "plans", "myLifePlans"))
-    if not rows and sp_data.get("planId") is not None:
+    rows = first_dict_list(sp_data, "plans", "myLifePlans")
+    if not rows and first_present(sp_data, "planId") is not None:
         rows = [sp_data]
     return tuple(
         RetirementPlanSummary(
@@ -82,7 +82,7 @@ def parse_retirement_plans(sp_data: dict[str, Any]) -> tuple[RetirementPlanSumma
 
 def parse_retirement_goals(sp_data: dict[str, Any]) -> tuple[RetirementGoal, ...]:
     """Parse `/invest/getMyLifeGoals` spData."""
-    rows = as_dict_list(first_present(sp_data, "goals", "myLifeGoals"))
+    rows = first_dict_list(sp_data, "goals", "myLifeGoals")
     return tuple(
         RetirementGoal(
             goal_id=to_id_str(item, "goalId"),

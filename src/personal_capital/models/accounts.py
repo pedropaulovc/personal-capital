@@ -15,8 +15,10 @@ from personal_capital.enums import (
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    first_dict_list,
     first_present,
     to_decimal,
+    to_id_str,
     to_int,
     to_optional_date,
     to_optional_datetime,
@@ -152,19 +154,10 @@ class AccountTypeSpec:
 def parse_account(raw: dict[str, Any]) -> Account:
     """Parse one raw account dict from `/newaccount/getAccounts2`."""
     user_account_id = to_int(raw.get("userAccountId"))
-    raw_account_id = raw.get("accountId")
-    account_id = (
-        clean_text(raw_account_id)
-        if isinstance(raw_account_id, str)
-        else str(to_int(raw_account_id, default=user_account_id))
-    )
+    account_id = to_id_str(raw, "accountId", "userAccountId")
     firm = clean_text(raw.get("firmName"))
-    acct_type = clean_text(raw.get("accountType") or raw.get("accountTypeNew"))
-    name = (
-        clean_text(raw.get("name"))
-        or clean_text(raw.get("accountName"))
-        or f"{firm} {acct_type}".strip()
-    )
+    acct_type = clean_text(first_present(raw, "accountType", "accountTypeNew"))
+    name = clean_text(first_present(raw, "name", "accountName")) or f"{firm} {acct_type}".strip()
     original_name = clean_text(raw.get("originalName"))
     grp_str = clean_text(raw.get("accountTypeGroup"))
     prod_str = clean_text(raw.get("productType"))
@@ -232,11 +225,11 @@ def parse_accounts_snapshot(sp_data: dict[str, Any]) -> AccountsSnapshot:
 
 def parse_bill_reminders(sp_data: dict[str, Any]) -> tuple[BillReminder, ...]:
     """Parse spData from `/account/getBillReminders`."""
-    rows = as_dict_list(sp_data.get("billReminders") or sp_data.get("reminders"))
+    rows = first_dict_list(sp_data, "billReminders", "reminders")
     return tuple(
         BillReminder(
             user_account_id=to_int(item.get("userAccountId")),
-            account_name=clean_text(item.get("accountName") or item.get("name")),
+            account_name=clean_text(first_present(item, "accountName", "name")),
             due_date=to_optional_date(first_present(item, "paymentDueDate", "dueDate")),
             amount_due=to_optional_decimal(first_present(item, "amountDue", "paymentAmount")),
             min_payment=to_optional_decimal(item.get("minPayment")),
@@ -249,12 +242,12 @@ def parse_bill_reminders(sp_data: dict[str, Any]) -> tuple[BillReminder, ...]:
 
 def parse_account_types(sp_data: dict[str, Any]) -> tuple[AccountTypeSpec, ...]:
     """Parse spData from `/account/getAccountTypes2`."""
-    rows = as_dict_list(sp_data.get("accountTypes") or sp_data.get("types"))
+    rows = first_dict_list(sp_data, "accountTypes", "types")
     return tuple(
         AccountTypeSpec(
-            type_name=clean_text(item.get("name") or item.get("accountType")),
-            group=clean_text(item.get("accountTypeGroup") or item.get("group")),
-            description=clean_text(item.get("description") or item.get("displayName")),
+            type_name=clean_text(first_present(item, "name", "accountType")),
+            group=clean_text(first_present(item, "accountTypeGroup", "group")),
+            description=clean_text(first_present(item, "description", "displayName")),
             nature=BalanceNature.LIABILITY if item.get("isAsset") is False else BalanceNature.ASSET,
             raw=dict(item),
         )

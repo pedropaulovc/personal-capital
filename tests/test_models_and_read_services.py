@@ -918,7 +918,10 @@ def test_investments_transactions_taxonomy_cashflow_planners_and_profile() -> No
         assert client.profile.list_planning_topics()["ok"] is True
 
 
-def test_empower_client_factories_and_validation(tmp_path: Path) -> None:
+def test_empower_client_factories_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     with pytest.raises(EmpowerConfigurationError, match="Untrusted Empower base_url"):
         EmpowerClient(_build_full_read_stub(), base_url="https://untrusted.example.com")
 
@@ -968,29 +971,113 @@ def test_empower_client_factories_and_validation(tmp_path: Path) -> None:
             cassette_mode=CassetteMode.REPLAY_ONLY,
         )
 
-    # Parser edge cases: numeric epoch closedDate, pre-1970 birthDate, integer messageId
+    # Parser edge cases: numeric epoch closedDate, 0 sentinel, compact ISO, pre-1970, big digit str
+    from personal_capital.circuit_breaker import CircuitBreaker
     from personal_capital.enums import PacingProfile
     from personal_capital.models import (
         parse_account,
         parse_financial_planner_overview,
+        parse_quotes_snapshot,
+        parse_spending_summaries,
+        parse_transfers,
         parse_user_messages,
         to_optional_date,
         to_optional_datetime,
     )
+    from personal_capital.pacing import PacingController
 
     closed_acct = parse_account({"userAccountId": 5, "closedDate": 1734566400000})
     assert closed_acct.lifecycle == AccountLifecycle.CLOSED
     assert closed_acct.closed_date == date(2024, 12, 19)
 
+    # Zero epoch sentinels (0, "0") must stay None -> AccountLifecycle.OPEN
+    open_zero_int = parse_account({"userAccountId": 6, "accountId": "   ", "closedDate": 0})
+    assert open_zero_int.lifecycle == AccountLifecycle.OPEN
+    assert open_zero_int.closed_date is None
+    assert open_zero_int.account_id == "6"
+
+    open_zero_str = parse_account({"closedDate": "0", "accountType": "   ", "accountTypeNew": "CD"})
+    assert open_zero_str.lifecycle == AccountLifecycle.OPEN
+    assert open_zero_str.account_id == ""
+    assert open_zero_str.account_type == "CD"
+
+    assert to_optional_date(0) is None
+    assert to_optional_date("0") is None
+    assert to_optional_date("20261219") == date(2026, 12, 19)
+    assert to_optional_datetime("20261219") == datetime(2026, 12, 19, tzinfo=UTC)
+    assert to_optional_date("2026-12-19T22:00:00-08:00") == date(2026, 12, 20)
+    assert to_optional_date("2026-12-19GARBAGE") is None
+    assert to_optional_date("9" * 5000) is None
+    assert to_optional_datetime("9" * 5000) is None
     assert to_optional_date("-63158400000") == date(1968, 1, 1)
     assert to_optional_date("²") is None
     assert to_optional_date(10**400) is None
     aware = to_optional_datetime("2026-12-19T10:00:00-08:00")
     assert aware is not None and aware.tzinfo == UTC and aware.hour == 18
 
-    msgs = parse_user_messages({"messages": [{"messageId": 42, "title": "Hi"}, {"title": "NoID"}]})
+    # Empty primary array falls back to populated secondary key via first_dict_list
+    msgs = parse_user_messages(
+        {
+            "messages": [],
+            "insights": [
+                {"messageId": 42, "title": "   ", "subject": "Fallback Title"},
+                {"title": "NoID"},
+            ],
+        }
+    )
+    assert len(msgs) == 2
     assert msgs[0].message_id == "42"
+    assert msgs[0].title == "Fallback Title"
     assert msgs[1].message_id == ""
+
+    # List-shaped getQuotes histories branch + latestPortfolioQuotes fallback when quotes=[]
+    list_quotes = parse_quotes_snapshot(
+        {
+            "histories": [
+                {"date": "2026-12-18", "YOU": 0.0, "^INX": 0.0},
+                {"date": "2026-12-19", "you": "3.25", "benchmark": "2.75"},
+            ],
+            "quotes": [],
+            "latestPortfolioQuotes": [
+                {
+                    "ticker": "^INX",
+                    "longName": "   ",
+                    "description": "S&P 500",
+                    "last": "6100.00",
+                    "change": "10.00",
+                    "percentChange": "0.16",
+                }
+            ],
+        }
+    )
+    assert len(list_quotes.portfolio_vs_benchmark) == 2
+    assert list_quotes.portfolio_vs_benchmark[0].portfolio_percent == Decimal("0")
+    assert list_quotes.portfolio_vs_benchmark[1].portfolio_percent == Decimal("3.25")
+    assert list_quotes.market_quotes[0].description == "S&P 500"
+
+    # Numeric transferId and single-interval spending keyed by "type"
+    xfers = parse_transfers(
+        {
+            "transfers": [],
+            "recentTransfers": [
+                {
+                    "transferId": 10042,
+                    "amount": "250.00",
+                    "scheduledDate": "   ",
+                    "date": "2026-12-19",
+                    "fromAccountName": "   ",
+                    "sourceAccount": "Checking",
+                }
+            ],
+        }
+    )
+    assert xfers[0].transfer_id == "10042"
+    assert xfers[0].scheduled_date == date(2026, 12, 19)
+    assert xfers[0].from_account_name == "Checking"
+
+    single_spend = parse_spending_summaries({"type": "WEEK", "current": "120.00"})
+    assert len(single_spend) == 1
+    assert single_spend[0].interval == SpendingInterval.WEEK
 
     debt_free = parse_financial_planner_overview({"totalDebt": 0, "emergencySavingsBalance": 0.0})
     assert debt_free.total_debt_balance == Decimal("0")
@@ -999,7 +1086,7 @@ def test_empower_client_factories_and_validation(tmp_path: Path) -> None:
     with EmpowerClient(_build_full_read_stub()) as guard_client:
         with pytest.raises(EmpowerConfigurationError, match=r"datetime\.date"):
             guard_client.histories.get_net_worth(
-                datetime(2026, 12, 1, tzinfo=UTC),
+                datetime(2026, 12, 1, tzinfo=UTC),  # type: ignore[arg-type]
                 date(2026, 12, 19),
             )
         with pytest.raises(EmpowerConfigurationError, match="at least one account ID"):
@@ -1008,6 +1095,74 @@ def test_empower_client_factories_and_validation(tmp_path: Path) -> None:
                 date(2026, 12, 19),
                 account_ids=[],
             )
+        with pytest.raises(EmpowerConfigurationError, match="page"):
+            guard_client.transactions.list_transactions(
+                date(2026, 12, 1),
+                date(2026, 12, 19),
+                page=1.5,  # type: ignore[arg-type]
+            )
+        with pytest.raises(EmpowerConfigurationError, match="rows_per_page"):
+            guard_client.transactions.list_transactions(
+                date(2026, 12, 1),
+                date(2026, 12, 19),
+                rows_per_page=10.5,  # type: ignore[arg-type]
+            )
+        with pytest.raises(EmpowerConfigurationError, match="year"):
+            guard_client.cashflow.get_annual_cashflow(year=True)  # type: ignore[arg-type]
+        with pytest.raises(EmpowerConfigurationError, match="year"):
+            guard_client.cashflow.get_annual_cashflow(year=0)
+
+    # Explicit circuit_state_path=None opts out of disk persistence even when tripped
+    default_cb_probe = tmp_path / "default_circuit_probe.json"
+    default_sess_probe = tmp_path / "default_session_probe.json"
+    monkeypatch.setattr("personal_capital.client.DEFAULT_CIRCUIT_PATH", default_cb_probe)
+    monkeypatch.setattr("personal_capital.session.DEFAULT_SESSION_PATH", default_sess_probe)
+    from personal_capital.enums import CircuitTripReason, SessionPersistence
+    from personal_capital.models import parse_tags
+
+    with EmpowerClient.from_cached_session(
+        session_path=seeded_sess,
+        circuit_state_path=None,
+    ) as mem_cb_client:
+        mem_cb_client.rpc.circuit_breaker.trip(
+            reason=CircuitTripReason.HTTP_FORBIDDEN,
+            endpoint="/newaccount/getAccounts2",
+            cooldown_seconds=60.0,
+        )
+    assert not default_cb_probe.exists()
+
+    # Injected/replay transport defaults to SessionPersistence.MEMORY (no disk write)
+    with EmpowerClient(_build_full_read_stub()) as injected_client:
+        assert injected_client.auth.session_store.persistence == SessionPersistence.MEMORY
+        injected_client.auth.keepalive()
+    assert not default_sess_probe.exists()
+
+    # List-shaped tags spData and lowercase "you" in dict-shaped quotes histories
+    assert parse_tags([{"tagId": 99, "name": "list-tag"}])[0].tag_id == 99
+    lc_quotes = parse_quotes_snapshot(
+        {"histories": {"you": [{"date": "2026-12-19", "percentChange": "2.5"}]}}
+    )
+    assert lc_quotes.portfolio_vs_benchmark[0].portfolio_percent == Decimal("2.5")
+
+    # Mutually exclusive EmpowerClient constructor args raise EmpowerConfigurationError
+    with pytest.raises(EmpowerConfigurationError, match="pacing"):
+        EmpowerClient(
+            _build_full_read_stub(),
+            pacing=PacingController(PacingProfile.STEALTH),
+            pacing_profile=PacingProfile.STEALTH,
+        )
+    with pytest.raises(EmpowerConfigurationError, match="circuit_breaker"):
+        EmpowerClient(
+            _build_full_read_stub(),
+            circuit_breaker=CircuitBreaker(),
+            circuit_state_path=None,
+        )
+    with pytest.raises(EmpowerConfigurationError, match="session_store"):
+        EmpowerClient(
+            _build_full_read_stub(),
+            session_store=SessionStore(seeded_sess),
+            session_path=seeded_sess,
+        )
 
     # from_curl with invalid PacingProfile.OFF must NOT overwrite existing curl_sess file
     with pytest.raises(EmpowerConfigurationError):
