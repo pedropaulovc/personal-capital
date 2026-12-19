@@ -14,6 +14,7 @@ import json
 import math
 import os
 import platform
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -43,7 +44,21 @@ ALLOWED_BASE_URLS: frozenset[str] = frozenset(
     }
 )
 
-_CLOUDFLARE_EPHEMERAL_COOKIE_PREFIXES: tuple[str, ...] = ("__cf_bm",)
+_CLOUDFLARE_EPHEMERAL_COOKIE_PREFIXES: tuple[str, ...] = ("cf_", "__cf", "_cf")
+_TRUSTED_COOKIE_DOMAINS: tuple[str, ...] = ("empower-retirement.com", "personalcapital.com")
+_VALID_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+
+
+def is_trusted_empower_domain(domain_or_host: str) -> bool:
+    """Return True iff `domain_or_host` is a valid DNS host under Empower or Personal Capital."""
+    clean = domain_or_host.strip().lower()
+    if clean.startswith("."):
+        clean = clean[1:]
+    if not clean or not _VALID_HOSTNAME_RE.fullmatch(clean):
+        return False
+    return any(clean == root or clean.endswith("." + root) for root in _TRUSTED_COOKIE_DOMAINS)
 
 
 def resolve_default_session_path() -> Path:
@@ -84,7 +99,8 @@ def _opt_str(value: object, *, default: str = "") -> str:
     return value if isinstance(value, str) else default
 
 
-def _opt_finite_int(value: object) -> int | None:
+def parse_finite_int(value: object) -> int | None:
+    """Convert an int or finite float JSON number to int, rejecting bools and NaN/Inf."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -135,7 +151,7 @@ class SessionStore:
             name = _opt_str(entry.get("name")).strip()
             if not name:
                 continue
-            expires_val = _opt_finite_int(entry.get("expires_epoch"))
+            expires_val = parse_finite_int(entry.get("expires_epoch"))
             sec_raw = _opt_str(entry.get("security"), default=CookieSecurity.SECURE_ONLY.value)
             security = (
                 CookieSecurity(sec_raw)
@@ -168,7 +184,7 @@ class SessionStore:
         if not fingerprint:
             fingerprint = generate_device_fingerprint()
 
-        change_id_parsed = _opt_finite_int(decoded.get("last_server_change_id"))
+        change_id_parsed = parse_finite_int(decoded.get("last_server_change_id"))
         change_id = change_id_parsed if change_id_parsed is not None else -1
 
         saved_at_raw = decoded.get("saved_at_epoch")
@@ -216,12 +232,29 @@ class SessionStore:
                 else generate_device_fingerprint()
             )
 
-        saved_at = state.saved_at_epoch if state.saved_at_epoch > 0.0 else time.time()
-        filtered_cookies = tuple(
-            c
-            for c in state.cookies
-            if not c.name.lower().startswith(_CLOUDFLARE_EPHEMERAL_COOKIE_PREFIXES)
+        saved_at = (
+            state.saved_at_epoch
+            if math.isfinite(state.saved_at_epoch) and state.saved_at_epoch > 0.0
+            else time.time()
         )
+        filtered_list: list[CookieRecord] = []
+        for c in state.cookies:
+            if c.name.lower().startswith(_CLOUDFLARE_EPHEMERAL_COOKIE_PREFIXES):
+                continue
+            clean_dom = c.domain.strip().lower()
+            if clean_dom and not is_trusted_empower_domain(clean_dom):
+                continue
+            filtered_list.append(
+                CookieRecord(
+                    name=c.name,
+                    value=c.value,
+                    domain=clean_dom,
+                    path=c.path,
+                    expires_epoch=c.expires_epoch,
+                    security=c.security,
+                )
+            )
+        filtered_cookies = tuple(filtered_list)
         normalized = SessionState(
             csrf=state.csrf,
             cookies=filtered_cookies,

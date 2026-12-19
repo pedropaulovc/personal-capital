@@ -38,6 +38,7 @@ from personal_capital.session import (
     generate_device_fingerprint,
 )
 from personal_capital.transport.curl_cffi_transport import (
+    DEFAULT_API_BASE_URL,
     DEFAULT_USER_AGENT,
     CurlCffiTransport,
 )
@@ -243,6 +244,7 @@ class AuthService:
             )
 
         if env.header.auth_level not in _AUTHENTICATED_LEVELS:
+            self._rpc.set_csrf("")
             if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
                 self._state.transition(AuthPhase.SESSION_EXPIRED)
             return SessionHealth(
@@ -458,6 +460,7 @@ class AuthService:
         return self.persist_current_session()
 
     def _start_myerira_flow(self, credentials: Credentials) -> None:
+        self._rpc.set_base_url(DEFAULT_API_BASE_URL)
         auth_payload: dict[str, Any] = {
             "deviceFingerPrint": self._device_fingerprint,
             "userAgent": self._user_agent,
@@ -595,6 +598,13 @@ class AuthService:
             self._raise_legacy_rejection(pw_env.header)
 
         if pw_env.header.auth_level not in _AUTHENTICATED_LEVELS:
+            if (
+                self._state.phase == AuthPhase.MFA_VERIFIED
+                or pw_env.header.auth_level in (None, "NONE")
+                or not self._rpc.csrf
+            ):
+                self._state.transition(AuthPhase.REJECTED)
+                self._raise_legacy_rejection(pw_env.header)
             raise TwoFactorRequiredError(
                 f"Password accepted with authLevel={pw_env.header.auth_level}; MFA still required."
             )
