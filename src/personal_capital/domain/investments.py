@@ -1,0 +1,166 @@
+"""Investments, holdings, quotes, performance, checkup, fees, and equity grants service."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from personal_capital.domain._validation import encode_account_ids, validate_date_range
+from personal_capital.enums import ConsolidationMode
+from personal_capital.models.investments import (
+    EquityGrant,
+    HoldingsSnapshot,
+    PerformanceSnapshot,
+    QuotesSnapshot,
+    SecurityMatch,
+    parse_equity_grants,
+    parse_holdings_snapshot,
+    parse_performance_snapshot,
+    parse_quotes_snapshot,
+    parse_security_matches,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from datetime import date
+
+    from personal_capital.rpc import RpcClient
+
+
+class InvestmentsService:
+    """High-level interface to Empower investment holdings, quotes, performance, and grants."""
+
+    def __init__(self, rpc: RpcClient) -> None:
+        self._rpc = rpc
+
+    def list_holdings(
+        self,
+        *,
+        account_ids: Sequence[int] | None = None,
+        consolidation: ConsolidationMode = ConsolidationMode.PER_ACCOUNT,
+    ) -> HoldingsSnapshot:
+        """Fetch current investment positions and market values (`/invest/getHoldings`)."""
+        consolidate_str = "true" if consolidation == ConsolidationMode.CONSOLIDATED else "false"
+        env = self._rpc.call(
+            "/invest/getHoldings",
+            {
+                "userAccountIds": encode_account_ids(account_ids),
+                "classificationStyles": '["none"]',
+                "consolidateMultipleAccounts": consolidate_str,
+            },
+        )
+        return parse_holdings_snapshot(env.data)
+
+    def list_classified_holdings(
+        self,
+        *,
+        account_ids: Sequence[int] | None = None,
+    ) -> HoldingsSnapshot:
+        """Fetch holdings with asset-class breakdown (`/invest/getClassifiedHoldings`)."""
+        env = self._rpc.call(
+            "/invest/getClassifiedHoldings",
+            {
+                "userAccountIds": encode_account_ids(account_ids),
+            },
+        )
+        return parse_holdings_snapshot(env.data)
+
+    def list_holdings_by_type(
+        self,
+        *,
+        account_ids: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch holdings grouped by security/asset type (`/invest/getHoldingsByType`)."""
+        return self._rpc.call(
+            "/invest/getHoldingsByType",
+            {"userAccountIds": encode_account_ids(account_ids)},
+        ).data
+
+    def get_asset_classification(self, ticker: str) -> dict[str, Any]:
+        """Fetch asset classification for a ticker (`/invest/getAssetClassification`)."""
+        return self._rpc.call(
+            "/invest/getAssetClassification",
+            {"ticker": ticker.strip().upper()},
+        ).data
+
+    def search_securities(self, query: str) -> tuple[SecurityMatch, ...]:
+        """Search tickers, mutual funds, and CUSIPs (`/invest/searchSecurity`)."""
+        env = self._rpc.call(
+            "/invest/searchSecurity",
+            {"searchTerm": query.strip()},
+        )
+        return parse_security_matches(env.data)
+
+    def get_performance(
+        self,
+        start_date: date,
+        end_date: date,
+        *,
+        account_ids: Sequence[int],
+    ) -> PerformanceSnapshot:
+        """Fetch cumulative investment return, benchmarks, and account summaries."""
+        validate_date_range(start_date, end_date)
+        env = self._rpc.call(
+            "/account/getPerformanceHistories",
+            {
+                "startDate": start_date.isoformat(),
+                "endDate": end_date.isoformat(),
+                "interval": "DAY",
+                "requireBenchmark": "true",
+                "userAccountIds": encode_account_ids(account_ids),
+            },
+        )
+        return parse_performance_snapshot(env.data)
+
+    def get_quotes(
+        self,
+        start_date: date,
+        end_date: date,
+        *,
+        account_ids: Sequence[int] | None = None,
+    ) -> QuotesSnapshot:
+        """Fetch You-Index vs benchmark curve and market quotes (`/invest/getQuotes`)."""
+        validate_date_range(start_date, end_date)
+        env = self._rpc.call(
+            "/invest/getQuotes",
+            {
+                "userAccountIds": encode_account_ids(account_ids),
+                "startDate": start_date.isoformat(),
+                "endDate": end_date.isoformat(),
+                "intervalType": "DAY",
+                "includeHistory": "true",
+                "includeYOUHistory": "true",
+            },
+        )
+        return parse_quotes_snapshot(env.data)
+
+    def get_market_movers(self) -> dict[str, Any]:
+        """Fetch daily market movers (`/invest/getMarketMovers`)."""
+        return self._rpc.call("/invest/getMarketMovers").data
+
+    def get_gains(self, *, account_ids: Sequence[int] | None = None) -> dict[str, Any]:
+        """Fetch unrealized gain/loss details (`/invest/getGains`)."""
+        return self._rpc.call(
+            "/invest/getGains",
+            {"userAccountIds": encode_account_ids(account_ids)},
+        ).data
+
+    def get_investment_checkup(self) -> dict[str, Any]:
+        """Fetch portfolio allocation and risk analysis (`/invest/getInvestmentCheckup2`)."""
+        return self._rpc.call("/invest/getInvestmentCheckup2").data
+
+    def get_401k_fund_fees(self) -> dict[str, Any]:
+        """Fetch 401(k) plan expense ratio analysis (`/fundfee/get401kFundFees`)."""
+        return self._rpc.call("/fundfee/get401kFundFees").data
+
+    def get_fee_projection(self) -> dict[str, Any]:
+        """Fetch multi-year fund fee drag projection (`/fundfee/getFeeProjectionData`)."""
+        return self._rpc.call("/fundfee/getFeeProjectionData").data
+
+    def list_equity_grants(self) -> tuple[EquityGrant, ...]:
+        """Fetch employee stock option and RSU grant histories (`/esog/getGrantHistories`)."""
+        env = self._rpc.call("/esog/getGrantHistories")
+        return parse_equity_grants(env.data)
+
+    def list_grant_companies(self) -> dict[str, Any]:
+        """Fetch companies associated with stock option grants (`/esog/getCompanies`)."""
+        return self._rpc.call("/esog/getCompanies").data

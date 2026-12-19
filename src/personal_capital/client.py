@@ -1,0 +1,302 @@
+"""Unified synchronous Empower Personal Dashboard client (`EmpowerClient`)."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from personal_capital.auth.flows import AuthService
+from personal_capital.auth.importers import import_session_from_curl
+from personal_capital.domain.accounts import AccountsService
+from personal_capital.domain.cashflow import CashflowService
+from personal_capital.domain.histories import HistoriesService
+from personal_capital.domain.investments import InvestmentsService
+from personal_capital.domain.planners import PlannersService
+from personal_capital.domain.profile import ProfileService
+from personal_capital.domain.taxonomy import CategoriesService, TagsService
+from personal_capital.domain.transactions import TransactionsService
+from personal_capital.enums import (
+    CassetteMode,
+    EnvelopeCheckMode,
+    MutationPolicy,
+    PacingProfile,
+    PayloadEncoding,
+    UnknownRoutePolicy,
+)
+from personal_capital.exceptions import EmpowerConfigurationError, SessionExpiredError
+from personal_capital.pacing import PacingController
+from personal_capital.rpc import RpcClient, RpcEnvelope
+from personal_capital.scrubber import CassetteStore
+from personal_capital.session import (
+    ALLOWED_BASE_URLS,
+    DEFAULT_CIRCUIT_PATH,
+    SessionState,
+    SessionStore,
+)
+from personal_capital.telemetry import TelemetryInstruments, build_telemetry
+from personal_capital.transport.curl_cffi_transport import (
+    DEFAULT_API_BASE_URL,
+    DEFAULT_FRONTEND_ORIGIN,
+    CurlCffiTransport,
+)
+from personal_capital.transport.replay_transport import ReplayTransport
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from types import TracebackType
+
+    from personal_capital.circuit_breaker import CircuitBreaker
+    from personal_capital.transport.protocol import HttpTransport
+
+
+class EmpowerClient:
+    """Anti-bot-aware, typed Python client for Empower Personal Dashboard."""
+
+    def __init__(
+        self,
+        transport: HttpTransport | None = None,
+        *,
+        base_url: str = DEFAULT_API_BASE_URL,
+        mutation_policy: MutationPolicy = MutationPolicy.READ_ONLY,
+        unknown_route_policy: UnknownRoutePolicy = UnknownRoutePolicy.TREAT_AS_DASHBOARD_MUTATION,
+        pacing_profile: PacingProfile | None = None,
+        pacing: PacingController | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
+        circuit_state_path: Path | None = None,
+        session_store: SessionStore | None = None,
+        session_path: Path | None = None,
+        cassette_mode: CassetteMode | None = None,
+        cassette_dir: Path | None = None,
+        telemetry: TelemetryInstruments | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        clean_base = base_url.rstrip("/")
+        if clean_base not in ALLOWED_BASE_URLS:
+            raise EmpowerConfigurationError(
+                f"Untrusted Empower base_url {base_url!r}; expected one of "
+                f"{sorted(ALLOWED_BASE_URLS)}."
+            )
+
+        owned_transport: HttpTransport | None = None
+        try:
+            resolved_telemetry = telemetry if telemetry is not None else build_telemetry()
+            resolved_transport = transport
+            if resolved_transport is None:
+                if cassette_mode == CassetteMode.REPLAY_ONLY:
+                    store = (
+                        CassetteStore(cassette_dir.expanduser())
+                        if cassette_dir is not None
+                        else None
+                    )
+                    resolved_transport = ReplayTransport(
+                        mode=CassetteMode.REPLAY_ONLY,
+                        store=store,
+                    )
+                else:
+                    frontend = (
+                        "https://home.personalcapital.com"
+                        if clean_base == "https://home.personalcapital.com"
+                        else DEFAULT_FRONTEND_ORIGIN
+                    )
+                    owned_transport = CurlCffiTransport(frontend_origin=frontend)
+                    resolved_transport = owned_transport
+
+            if cassette_mode is not None and not isinstance(resolved_transport, ReplayTransport):
+                store = (
+                    CassetteStore(cassette_dir.expanduser()) if cassette_dir is not None else None
+                )
+                inner = None if cassette_mode == CassetteMode.REPLAY_ONLY else resolved_transport
+                resolved_transport = ReplayTransport(
+                    mode=cassette_mode,
+                    store=store,
+                    inner=inner,
+                )
+
+            resolved_pacing = pacing
+            if resolved_pacing is None and pacing_profile is not None:
+                resolved_pacing = PacingController(
+                    pacing_profile,
+                    transport_kind=resolved_transport.kind,
+                    telemetry=resolved_telemetry,
+                )
+
+            resolved_circuit_path = (
+                circuit_state_path.expanduser() if circuit_state_path is not None else None
+            )
+            self._rpc = RpcClient(
+                resolved_transport,
+                base_url=clean_base,
+                mutation_policy=mutation_policy,
+                unknown_route_policy=unknown_route_policy,
+                pacing=resolved_pacing,
+                circuit_breaker=circuit_breaker,
+                circuit_state_path=resolved_circuit_path,
+                telemetry=resolved_telemetry,
+                timeout_seconds=timeout_seconds,
+            )
+            resolved_store = (
+                session_store if session_store is not None else SessionStore(session_path)
+            )
+            self._auth = AuthService(self._rpc, session_store=resolved_store)
+            self._accounts = AccountsService(self._rpc)
+            self._histories = HistoriesService(self._rpc)
+            self._investments = InvestmentsService(self._rpc)
+            self._transactions = TransactionsService(self._rpc)
+            self._categories = CategoriesService(self._rpc)
+            self._tags = TagsService(self._rpc)
+            self._cashflow = CashflowService(self._rpc)
+            self._planners = PlannersService(self._rpc)
+            self._profile = ProfileService(self._rpc)
+        except BaseException:
+            if owned_transport is not None:
+                owned_transport.close()
+            raise
+
+    @classmethod
+    def from_cached_session(
+        cls,
+        *,
+        session_path: Path | None = None,
+        circuit_state_path: Path | None = DEFAULT_CIRCUIT_PATH,
+        mutation_policy: MutationPolicy = MutationPolicy.READ_ONLY,
+        pacing_profile: PacingProfile = PacingProfile.STEALTH,
+        cassette_mode: CassetteMode | None = None,
+        cassette_dir: Path | None = None,
+    ) -> EmpowerClient:
+        """Construct a live client pre-loaded from the persisted `0600` session file."""
+        store = SessionStore(session_path)
+        cached = store.load()
+        if cached is None:
+            raise SessionExpiredError(
+                f"No cached Empower session found at {store.path}. "
+                "Run `pc auth browser`, `pc auth import-curl`, or `pc auth login` first.",
+                endpoint="/login/querySession",
+            )
+        client = cls(
+            base_url=cached.base_url,
+            mutation_policy=mutation_policy,
+            pacing_profile=pacing_profile,
+            circuit_state_path=circuit_state_path,
+            session_store=store,
+            cassette_mode=cassette_mode,
+            cassette_dir=cassette_dir,
+        )
+        try:
+            client.auth.apply_session_state(cached)
+        except BaseException:
+            client.close()
+            raise
+        return client
+
+    @classmethod
+    def from_curl(
+        cls,
+        curl_text: str,
+        *,
+        session_path: Path | None = None,
+        circuit_state_path: Path | None = DEFAULT_CIRCUIT_PATH,
+        mutation_policy: MutationPolicy = MutationPolicy.READ_ONLY,
+        pacing_profile: PacingProfile = PacingProfile.STEALTH,
+    ) -> EmpowerClient:
+        """Import a 'Copy as cURL' snippet, persist it atomically (`0600`), and return a client."""
+        imported = import_session_from_curl(curl_text)
+        store = SessionStore(session_path)
+        saved = store.save(imported)
+        client = cls(
+            base_url=saved.base_url,
+            mutation_policy=mutation_policy,
+            pacing_profile=pacing_profile,
+            circuit_state_path=circuit_state_path,
+            session_store=store,
+        )
+        try:
+            client.auth.apply_session_state(saved)
+        except BaseException:
+            client.close()
+            raise
+        return client
+
+    @property
+    def rpc(self) -> RpcClient:
+        return self._rpc
+
+    @property
+    def auth(self) -> AuthService:
+        return self._auth
+
+    @property
+    def accounts(self) -> AccountsService:
+        return self._accounts
+
+    @property
+    def histories(self) -> HistoriesService:
+        return self._histories
+
+    @property
+    def investments(self) -> InvestmentsService:
+        return self._investments
+
+    @property
+    def transactions(self) -> TransactionsService:
+        return self._transactions
+
+    @property
+    def categories(self) -> CategoriesService:
+        return self._categories
+
+    @property
+    def tags(self) -> TagsService:
+        return self._tags
+
+    @property
+    def cashflow(self) -> CashflowService:
+        return self._cashflow
+
+    @property
+    def planners(self) -> PlannersService:
+        return self._planners
+
+    @property
+    def profile(self) -> ProfileService:
+        return self._profile
+
+    @property
+    def mutation_policy(self) -> MutationPolicy:
+        return self._rpc.mutation_policy
+
+    def set_mutation_policy(self, policy: MutationPolicy) -> None:
+        self._rpc.set_mutation_policy(policy)
+
+    def restore_session(self) -> SessionState | None:
+        """Restore cached session state from disk into the active transport."""
+        return self._auth.restore_cached_session()
+
+    def raw_call(
+        self,
+        endpoint: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        encoding: PayloadEncoding = PayloadEncoding.FORM_URLENCODED,
+        check_mode: EnvelopeCheckMode = EnvelopeCheckMode.RAISE_ON_FAILURE,
+    ) -> RpcEnvelope:
+        """Escape hatch to invoke any cataloged or policy-permitted `/api/` RPC endpoint."""
+        return self._rpc.call(
+            endpoint,
+            payload,
+            encoding=encoding,
+            check_mode=check_mode,
+        )
+
+    def close(self) -> None:
+        """Close the underlying HTTP transport."""
+        self._rpc.transport.close()
+
+    def __enter__(self) -> EmpowerClient:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
