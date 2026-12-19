@@ -1176,7 +1176,7 @@ def test_empower_client_factories_and_validation(
             "username": "legacy-login-id",
             "realName": {"firstName": "Alex", "lastName": "Rivera", "middleName": "J"},
             "contacts": [
-                {"id": 1, "type": "PHONE", "primary": False, "value": "(555) 010-0100"},
+                {"id": 1, "type": "MOBILE", "primary": False, "value": 2065550144},
                 {"id": 2, "type": "EMAIL", "primary": True, "value": "user@example.test"},
             ],
         },
@@ -1185,7 +1185,7 @@ def test_empower_client_factories_and_validation(
     assert live_prof.user_guid == "guid-from-spheader"
     assert live_prof.first_name == "Alex"
     assert live_prof.last_name == "Rivera"
-    assert live_prof.phone == "(555) 010-0100"
+    assert live_prof.phone == "2065550144"
     assert live_prof.email == "user@example.test"
 
     # ProfileService.get_user_profile reads spHeader.userGuid end-to-end

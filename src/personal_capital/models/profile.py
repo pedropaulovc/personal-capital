@@ -78,13 +78,16 @@ class ElectronicDocument:
     raw: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
-def _extract_contact_value(contacts: list[dict[str, Any]], contact_type: str) -> str:
-    target = contact_type.upper()
+def _extract_contact_value(
+    contacts: list[dict[str, Any]],
+    contact_types: tuple[str, ...],
+) -> str:
+    targets = {t.upper() for t in contact_types}
     fallback = ""
     for item in contacts:
-        if clean_text(item.get("type")).upper() != target:
+        if clean_text(item.get("type")).upper() not in targets:
             continue
-        val = clean_text(item.get("value"))
+        val = clean_text(item.get("value")) or to_id_str(item, "value")
         if not val:
             continue
         if item.get("primary") is True:
@@ -107,13 +110,13 @@ def parse_user_profile(
     user_guid = to_id_str(sp_data, "userGuid", "guid") or clean_text(header_user_guid)
     email = (
         clean_text(sp_data.get("email"))
-        or _extract_contact_value(contacts, "EMAIL")
+        or _extract_contact_value(contacts, ("EMAIL",))
         or clean_text(sp_data.get("username"))
     )
     first_name = clean_text(sp_data.get("firstName")) or clean_text(real_name.get("firstName"))
     last_name = clean_text(sp_data.get("lastName")) or clean_text(real_name.get("lastName"))
     phone = clean_text(first_present(sp_data, "phone", "phoneNumber")) or _extract_contact_value(
-        contacts, "PHONE"
+        contacts, ("PHONE", "MOBILE", "SMS")
     )
     return UserProfile(
         user_guid=user_guid,

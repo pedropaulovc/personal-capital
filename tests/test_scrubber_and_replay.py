@@ -337,6 +337,7 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
                 {"type": "EMAIL", "value": "jane.doe@realcorp.org"},
                 {"type": "PHONE", "value": 2065550144},
                 {"type": "PHONE", "value": ""},
+                {"Type": "ZIP", "value": 98109},
             ],
             "devices": [
                 {"deviceId": "real-dev-uuid-1234", "deviceName": "Jane MacBook"},
@@ -348,6 +349,7 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
     assert scrubbed_prof["contacts"][0]["value"] == "user@example.test"
     assert scrubbed_prof["contacts"][1]["value"] == "(555) 010-0100"
     assert scrubbed_prof["contacts"][2]["value"] == ""
+    assert scrubbed_prof["contacts"][3]["value"] == "synthetic-redacted-token"
     assert scrubbed_prof["devices"][0]["deviceId"] == "person-001"
     assert scrubbed_prof["devices"][1]["deviceId"] == ""
 

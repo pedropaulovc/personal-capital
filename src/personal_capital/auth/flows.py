@@ -146,6 +146,7 @@ class SessionHealth:
 
 
 class _SessionDelta(StrEnum):
+    WIPED_OR_EMPTY = "wiped_or_empty"
     UNCHANGED = "unchanged"
     NO_BASELINE = "no_baseline"
     DIVERGED = "diverged"
@@ -230,9 +231,6 @@ class AuthService:
         return saved
 
     def _compare_session_baseline(self) -> _SessionDelta:
-        baseline = self._last_persisted_session
-        if baseline is None:
-            return _SessionDelta.NO_BASELINE
         current_csrf = self._rpc.csrf
         clean_base = self._rpc.base_url.rstrip("/")
         cookie_dom = default_cookie_domain_for_base_url(clean_base)
@@ -240,6 +238,13 @@ class AuthService:
             self._rpc.transport.export_cookies(),
             default_domain=cookie_dom,
         )
+        if not current_csrf and not current_cookies:
+            return _SessionDelta.WIPED_OR_EMPTY
+        baseline = self._last_persisted_session
+        if baseline is None:
+            return _SessionDelta.NO_BASELINE
+        if baseline.csrf and not current_csrf:
+            return _SessionDelta.WIPED_OR_EMPTY
         baseline_base = baseline.base_url.rstrip("/")
         baseline_cookies = sanitize_session_cookies(
             baseline.cookies,
@@ -293,10 +298,8 @@ class AuthService:
 
     def persist_if_rotated(self) -> SessionState | None:
         """Persist runtime session state only if live traffic rotated CSRF, cookies, or version."""
-        if not self._rpc.csrf and not self._rpc.transport.export_cookies():
-            return None
         delta = self._compare_session_baseline()
-        if delta == _SessionDelta.UNCHANGED:
+        if delta in (_SessionDelta.WIPED_OR_EMPTY, _SessionDelta.UNCHANGED):
             return None
         if (
             delta == _SessionDelta.NO_BASELINE

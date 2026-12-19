@@ -1401,3 +1401,55 @@ def test_authenticate_username_mismatch_query_920_and_bad_sms_code(tmp_path: Pat
         encoding="utf-8",
     )
     assert import_session_from_har(har_b64).csrf == "b64-good-csrf"
+
+    # 6) persist_if_rotated guards against CSRF wipe clobbering session.json, CF-only empty writes,
+    # and unbaselined RECORD_CACHE_HIT writes while allowing cookie-only rotations
+    wipe_path = tmp_path / "wipe_guard.json"
+    wipe_store = SessionStore(wipe_path)
+    wipe_saved = wipe_store.save(
+        SessionState(
+            csrf="keep-csrf-1",
+            cookies=(
+                CookieRecord(name="JSESSIONID", value="sid-1", domain=".empower-retirement.com"),
+            ),
+        )
+    )
+    wipe_tr = ReplayTransport()
+    wipe_rpc = RpcClient(wipe_tr)
+    wipe_svc = AuthService(wipe_rpc, session_store=wipe_store)
+    wipe_svc.apply_session_state(wipe_saved)
+    # Simulate 401/expiry clearing csrf while cookies stay in transport
+    wipe_rpc.set_csrf("")
+    assert wipe_svc.persist_if_rotated() is None
+    reloaded_wipe = wipe_store.load()
+    assert reloaded_wipe is not None and reloaded_wipe.csrf == "keep-csrf-1"
+
+    # CF-only cookies + empty csrf on unbaselined store does NOT write an empty session
+    cf_only_path = tmp_path / "cf_only.json"
+    cf_tr = ReplayTransport()
+    cf_tr.import_cookies(
+        (CookieRecord(name="__cf_bm", value="cf1", domain=".empower-retirement.com"),)
+    )
+    cf_svc = AuthService(RpcClient(cf_tr), session_store=SessionStore(cf_only_path))
+    assert cf_svc.persist_if_rotated() is None
+    assert not cf_only_path.exists()
+
+    # Cookie-only session (baseline.csrf == "") persists rotated Empower cookies
+    cookie_only_path = tmp_path / "cookie_only.json"
+    co_store = SessionStore(cookie_only_path)
+    co_saved = co_store.save(
+        SessionState(
+            csrf="",
+            cookies=(
+                CookieRecord(name="JSESSIONID", value="co-1", domain=".empower-retirement.com"),
+            ),
+        )
+    )
+    co_tr = ReplayTransport()
+    co_svc = AuthService(RpcClient(co_tr), session_store=co_store)
+    co_svc.apply_session_state(co_saved)
+    co_tr.import_cookies(
+        (CookieRecord(name="JSESSIONID", value="co-2", domain=".empower-retirement.com"),)
+    )
+    rotated_co = co_svc.persist_if_rotated()
+    assert rotated_co is not None and rotated_co.cookies[0].value == "co-2"
