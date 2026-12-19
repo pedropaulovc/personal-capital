@@ -1070,3 +1070,63 @@ def test_authenticate_username_mismatch_query_920_and_bad_sms_code(tmp_path: Pat
     # query_session() on code-920 cached session returns SESSION_EXPIRED instead of raising
     health_920 = svc.query_session()
     assert health_920.phase == AuthPhase.SESSION_EXPIRED
+
+    # snapshot_from_runtime with empty username_hint must NOT inherit Alice's stale username_hint
+    from personal_capital.auth.flows import parse_dotenv_file, resolve_token_endpoint
+    from personal_capital.enums import SessionPersistence
+
+    snap_anon = store.snapshot_from_runtime(
+        transport=ReplayTransport(),
+        csrf="bob-imported-csrf",
+        last_server_change_id=10,
+        username_hint="",
+    )
+    assert snap_anon.username_hint == ""
+
+    # SessionPersistence.MEMORY keeps state strictly in memory without creating files on disk
+    mem_store = SessionStore(persistence=SessionPersistence.MEMORY)
+    saved_mem = mem_store.save(
+        SessionState(
+            csrf="mem-csrf",
+            cookies=(
+                CookieRecord(name="JSESSIONID", value="m1", domain=""),
+                CookieRecord(name="__cf_bm", value="drop", domain=".empower-retirement.com"),
+                CookieRecord(name="leak", value="drop", domain=".evil.example"),
+            ),
+        )
+    )
+    assert len(saved_mem.cookies) == 1
+    assert saved_mem.cookies[0].domain == ".empower-retirement.com"
+    assert mem_store.load() == saved_mem
+    mem_store.clear()
+    assert mem_store.load() is None
+
+    # apply_session_state sanitizes cookies before importing into transport
+    recorded_imported: list[tuple[CookieRecord, ...]] = []
+
+    class _CookieSpyTransport(ReplayTransport):
+        def import_cookies(self, cookies: tuple[CookieRecord, ...]) -> None:
+            recorded_imported.append(cookies)
+
+    spy_svc = AuthService(RpcClient(_CookieSpyTransport()), session_store=mem_store)
+    spy_svc.apply_session_state(
+        SessionState(
+            csrf="c1",
+            cookies=(
+                CookieRecord(name="JSESSIONID", value="ok", domain=""),
+                CookieRecord(name="cf_clearance", value="drop", domain=".empower-retirement.com"),
+                CookieRecord(name="third", value="drop", domain=".other.org"),
+            ),
+        )
+    )
+    assert len(recorded_imported[-1]) == 1
+    assert recorded_imported[-1][0].name == "JSESSIONID"
+
+    # UTF-8 BOM in .env and malformed bracketed destinationUrl
+    bom_env = tmp_path / "bom.env"
+    bom_env.write_bytes(b"\xef\xbb\xbfEMPOWER_USERNAME=bom@example.test\nEMPOWER_PASSWORD=secret\n")
+    parsed_bom = parse_dotenv_file(bom_env)
+    assert parsed_bom["EMPOWER_USERNAME"] == "bom@example.test"
+    assert resolve_token_endpoint("https://bad[host/api/credential/authenticateToken") == (
+        "/credential/authenticateToken"
+    )

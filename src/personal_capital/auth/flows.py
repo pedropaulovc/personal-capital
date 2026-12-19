@@ -35,7 +35,9 @@ from personal_capital.session import (
     ALLOWED_BASE_URLS,
     SessionState,
     SessionStore,
+    default_cookie_domain_for_base_url,
     generate_device_fingerprint,
+    sanitize_session_cookies,
 )
 from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_API_BASE_URL,
@@ -71,7 +73,7 @@ def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
     if not dotenv_path.exists():
         return {}
     entries: dict[str, str] = {}
-    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in dotenv_path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -113,11 +115,14 @@ def resolve_credentials(
     return Credentials(username=resolved_user, password=resolved_pass)
 
 
-def _resolve_token_endpoint(dest_raw: object) -> str:
+def resolve_token_endpoint(dest_raw: object) -> str:
     default_ep = "/credential/authenticateToken"
     if not isinstance(dest_raw, str) or not dest_raw.strip():
         return default_ep
-    parsed = urlparse(dest_raw.strip())
+    try:
+        parsed = urlparse(dest_raw.strip())
+    except ValueError:
+        return default_ep
     if parsed.scheme and parsed.scheme.lower() != "https":
         return default_ep
     if parsed.hostname and not is_trusted_empower_domain(parsed.hostname):
@@ -191,7 +196,11 @@ class AuthService:
         curl_tr = _unwrap_curl_transport(self._rpc.transport)
         if curl_tr is not None:
             curl_tr.set_user_agent(self._user_agent)
-        self._rpc.transport.import_cookies(state.cookies)
+        sanitized = sanitize_session_cookies(
+            state.cookies,
+            default_domain=default_cookie_domain_for_base_url(clean_base),
+        )
+        self._rpc.transport.import_cookies(sanitized)
         self._rpc.set_csrf(state.csrf)
         self._rpc.set_last_server_change_id(state.last_server_change_id)
         self._device_fingerprint = state.device_fingerprint
@@ -307,10 +316,7 @@ class AuthService:
         Never automatically retries rejected credentials or bot challenges.
         """
         target_user = credentials.username.strip().lower()
-        try:
-            cached = self._store.load()
-        except EmpowerConfigurationError:
-            cached = None
+        cached = self._store.load_or_none_on_invalid()
 
         if cached is not None and (
             not cached.username_hint.strip() or cached.username_hint.strip().lower() == target_user
@@ -517,7 +523,7 @@ class AuthService:
                 errors=({"message": err_detail},),
             )
 
-        token_endpoint = _resolve_token_endpoint(auth_resp.get("destinationUrl"))
+        token_endpoint = resolve_token_endpoint(auth_resp.get("destinationUrl"))
         token_env = self._rpc.call(
             token_endpoint,
             {"idToken": id_token},
@@ -667,4 +673,7 @@ def _prompt_sms_code_stderr() -> str:
         )
     sys.stderr.write("Enter Empower SMS verification code: ")
     sys.stderr.flush()
-    return input().strip()
+    try:
+        return input().strip()
+    except EOFError:
+        raise EmpowerAuthError("SMS verification cancelled (EOF on stdin).") from None

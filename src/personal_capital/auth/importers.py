@@ -661,9 +661,10 @@ def bootstrap_session_via_headed_playwright(
     if platform.system() != "Windows":
         os.chmod(resolved_profile_dir, 0o700)
 
-    pw: Any = sync_api.sync_playwright().start()
+    pw: Any = None
     ctx: Any = None
     try:
+        pw = sync_api.sync_playwright().start()
         ctx = pw.chromium.launch_persistent_context(
             user_data_dir=str(resolved_profile_dir),
             headless=False,
@@ -697,8 +698,12 @@ def bootstrap_session_via_headed_playwright(
                     break
             if csrf:
                 break
-            with contextlib.suppress(Exception):
-                live_pages[-1].wait_for_timeout(1000)
+            wait_s = min(1.0, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0.0:
+                try:
+                    live_pages[-1].wait_for_timeout(int(wait_s * 1000))
+                except Exception:
+                    time.sleep(wait_s)
 
         if not csrf:
             raise EmpowerAuthError(
@@ -724,10 +729,16 @@ def bootstrap_session_via_headed_playwright(
             user_agent=ua,
             saved_at_epoch=time.time(),
         )
+    except EmpowerAuthError:
+        raise
+    except Exception as exc:
+        raise EmpowerAuthError(f"Headed Playwright session bootstrap failed: {exc}") from exc
     finally:
         try:
             if ctx is not None:
                 with contextlib.suppress(Exception):
                     ctx.close()
         finally:
-            pw.stop()
+            if pw is not None:
+                with contextlib.suppress(Exception):
+                    pw.stop()

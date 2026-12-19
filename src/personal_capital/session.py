@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import is_obj_list, is_str_dict
 from personal_capital.circuit_breaker import write_private_atomic
-from personal_capital.enums import CookieSecurity
+from personal_capital.enums import CookieSecurity, SessionPersistence
 from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_API_BASE_URL,
@@ -148,17 +148,34 @@ def parse_finite_int(value: object) -> int | None:
 
 
 class SessionStore:
-    """Manages loading, saving, and applying SessionState on disk and transports."""
+    """Manages loading, saving, and applying SessionState on disk or in memory."""
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        persistence: SessionPersistence = SessionPersistence.DISK,
+    ) -> None:
+        if persistence == SessionPersistence.MEMORY and path is not None:
+            raise EmpowerConfigurationError(
+                "Cannot combine SessionPersistence.MEMORY with an explicit disk path."
+            )
+        self._persistence = persistence
         self._path = (path if path is not None else resolve_default_session_path()).expanduser()
+        self._memory_state: SessionState | None = None
 
     @property
     def path(self) -> Path:
         return self._path
 
+    @property
+    def persistence(self) -> SessionPersistence:
+        return self._persistence
+
     def load(self) -> SessionState | None:
-        """Load session from disk, returning None if absent or malformed."""
+        """Load session from disk (or memory), returning None if absent or malformed."""
+        if self._persistence == SessionPersistence.MEMORY:
+            return self._memory_state
         try:
             if not self._path.exists():
                 return None
@@ -292,6 +309,10 @@ class SessionStore:
             username_hint=state.username_hint,
             saved_at_epoch=saved_at,
         )
+        if self._persistence == SessionPersistence.MEMORY:
+            self._memory_state = normalized
+            return normalized
+
         payload: dict[str, Any] = {
             "version": SESSION_SCHEMA_VERSION,
             "csrf": normalized.csrf,
@@ -317,7 +338,10 @@ class SessionStore:
         return normalized
 
     def clear(self) -> None:
-        """Delete the persisted session file if present."""
+        """Delete the persisted session file (or clear in-memory state) if present."""
+        if self._persistence == SessionPersistence.MEMORY:
+            self._memory_state = None
+            return
         self._path.unlink(missing_ok=True)
 
     def snapshot_from_runtime(
@@ -331,18 +355,13 @@ class SessionStore:
         device_fingerprint: str = "",
         username_hint: str = "",
     ) -> SessionState:
-        """Capture active transport cookies + RPC CSRF/change-id and save to disk."""
-        existing = (
-            self.load_or_none_on_invalid()
-            if (not device_fingerprint or not username_hint)
-            else None
-        )
+        """Capture active transport cookies + RPC CSRF/change-id and save to store."""
+        existing = self.load_or_none_on_invalid() if not device_fingerprint else None
         fp = (
             device_fingerprint
             or (existing.device_fingerprint if existing is not None else "")
             or generate_device_fingerprint()
         )
-        hint = username_hint or (existing.username_hint if existing is not None else "")
         state = SessionState(
             csrf=csrf,
             cookies=transport.export_cookies(),
@@ -350,7 +369,7 @@ class SessionStore:
             device_fingerprint=fp,
             base_url=base_url,
             user_agent=user_agent,
-            username_hint=hint,
+            username_hint=username_hint,
             saved_at_epoch=time.time(),
         )
         return self.save(state)
