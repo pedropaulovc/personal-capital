@@ -233,7 +233,10 @@ class AuthService:
     def query_session(self) -> SessionHealth:
         """Validate the current session via `/login/querySession` and persist rotated CSRF."""
         try:
-            env = self._rpc.call("/login/querySession")
+            env = self._rpc.call(
+                "/login/querySession",
+                check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
+            )
         except SessionExpiredError:
             if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
                 self._state.transition(AuthPhase.SESSION_EXPIRED)
@@ -243,7 +246,10 @@ class AuthService:
                 server_change_id=self._rpc.last_server_change_id,
             )
 
-        if env.header.auth_level not in _AUTHENTICATED_LEVELS:
+        if (
+            env.header.status != HeaderStatus.SUCCESS
+            or env.header.auth_level not in _AUTHENTICATED_LEVELS
+        ):
             self._rpc.set_csrf("")
             if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
                 self._state.transition(AuthPhase.SESSION_EXPIRED)
@@ -254,6 +260,8 @@ class AuthService:
                 username=env.header.username,
             )
 
+        if env.header.username:
+            self._username_hint = env.header.username
         if self._state.phase == AuthPhase.REJECTED:
             self._state.reset()
         if self._state.phase != AuthPhase.SESSION_AUTHENTICATED:
@@ -298,17 +306,24 @@ class AuthService:
 
         Never automatically retries rejected credentials or bot challenges.
         """
+        target_user = credentials.username.strip().lower()
         try:
-            restored = self.restore_cached_session()
+            cached = self._store.load()
         except EmpowerConfigurationError:
-            restored = None
-        if restored is not None:
+            cached = None
+
+        if cached is not None and (
+            not cached.username_hint.strip() or cached.username_hint.strip().lower() == target_user
+        ):
+            self.apply_session_state(cached)
             health = self.query_session()
-            if health.phase == AuthPhase.SESSION_AUTHENTICATED:
+            if health.phase == AuthPhase.SESSION_AUTHENTICATED and (
+                not health.username or health.username.strip().lower() == target_user
+            ):
                 return (
                     self._last_persisted_session
                     if self._last_persisted_session is not None
-                    else restored
+                    else cached
                 )
 
         try:
@@ -424,37 +439,52 @@ class AuthService:
     ) -> SessionState:
         """Submit the user's SMS code and finalize device-bound session establishment."""
         self._state.require_phase(AuthPhase.CHALLENGE_SENT, action="complete_sms_challenge")
+        clean_code = code.strip()
+        if not clean_code:
+            raise EmpowerAuthError("Empty SMS verification code supplied.")
         bind_str = "true" if device_binding == DeviceBinding.BIND else "false"
 
         if self._active_flow == AuthFlowKind.UNIFIED_MYERIRA:
             sms_env = self._rpc.call(
                 "/credential/authenticateSmsFreemium",
                 {
-                    "code": code.strip(),
+                    "code": clean_code,
                     "challengeReason": "DEVICE_AUTH",
                     "challengeMethod": "OP",
                     "bindDevice": bind_str,
                 },
+                check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
             )
-            if sms_env.header.auth_level not in _AUTHENTICATED_LEVELS:
+            if (
+                sms_env.header.status != HeaderStatus.SUCCESS
+                or sms_env.header.auth_level not in _AUTHENTICATED_LEVELS
+            ):
                 self._state.transition(AuthPhase.REJECTED)
+                msg = (
+                    sms_env.header.errors[0].message
+                    if sms_env.header.errors
+                    else f"SMS verification rejected (authLevel={sms_env.header.auth_level!r})."
+                )
                 raise LoginRejectedError(
-                    "Empower SMS verification did not establish an authenticated session "
-                    f"(authLevel={sms_env.header.auth_level!r}).",
+                    f"Empower SMS verification failed: {msg}",
                     errors=tuple(e.raw for e in sms_env.header.errors),
                 )
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
             return self.persist_current_session()
 
-        self._rpc.call(
+        legacy_sms_env = self._rpc.call(
             "/credential/authenticateSms",
             {
-                "code": code.strip(),
+                "code": clean_code,
                 "challengeReason": "DEVICE_AUTH",
                 "challengeMethod": "OP",
                 "bindDevice": "false",
             },
+            check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
         )
+        if legacy_sms_env.header.status != HeaderStatus.SUCCESS:
+            self._state.transition(AuthPhase.REJECTED)
+            self._raise_legacy_rejection(legacy_sms_env.header)
         self._state.transition(AuthPhase.MFA_VERIFIED)
         self._submit_legacy_password(credentials.password, device_binding=device_binding)
         return self.persist_current_session()
