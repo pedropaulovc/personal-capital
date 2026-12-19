@@ -11,16 +11,17 @@ Stores:
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import secrets
-import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from personal_capital._typing import is_obj_list, is_str_dict
+from personal_capital.circuit_breaker import write_private_atomic
 from personal_capital.enums import CookieSecurity
 from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.transport.curl_cffi_transport import (
@@ -35,7 +36,7 @@ DEFAULT_SESSION_PATH = DEFAULT_STATE_DIR / "session.json"
 DEFAULT_CIRCUIT_PATH = DEFAULT_STATE_DIR / "circuit_breaker.json"
 DEFAULT_BROWSER_PROFILE_DIR = DEFAULT_STATE_DIR / "browser-profile"
 
-_ALLOWED_BASE_URLS: frozenset[str] = frozenset(
+ALLOWED_BASE_URLS: frozenset[str] = frozenset(
     {
         "https://pc-api.empower-retirement.com",
         "https://home.personalcapital.com",
@@ -72,26 +73,25 @@ class SessionState:
     saved_at_epoch: float = 0.0
 
 
-def _write_owner_only_atomic(target: Path, text: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_suffix(target.suffix + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(tmp_path, flags, stat.S_IRUSR | stat.S_IWUSR)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        tmp_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
-        tmp_path.replace(target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def _has_insecure_posix_permissions(path: Path) -> bool:
     if platform.system() == "Windows":
         return False
     mode = path.stat().st_mode
     return (mode & 0o077) != 0
+
+
+def _opt_str(value: object, *, default: str = "") -> str:
+    return value if isinstance(value, str) else default
+
+
+def _opt_finite_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    return None
 
 
 class SessionStore:
@@ -115,7 +115,7 @@ class SessionStore:
             )
         try:
             decoded: object = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
         if not is_str_dict(decoded):
@@ -131,12 +131,11 @@ class SessionStore:
         for entry in raw_cookies:
             if not is_str_dict(entry):
                 continue
-            name = str(entry.get("name", "")).strip()
+            name = _opt_str(entry.get("name")).strip()
             if not name:
                 continue
-            expires_raw = entry.get("expires_epoch")
-            expires_val = int(expires_raw) if isinstance(expires_raw, (int, float)) else None
-            sec_raw = str(entry.get("security", CookieSecurity.SECURE_ONLY.value))
+            expires_val = _opt_finite_int(entry.get("expires_epoch"))
+            sec_raw = _opt_str(entry.get("security"), default=CookieSecurity.SECURE_ONLY.value)
             security = (
                 CookieSecurity(sec_raw)
                 if sec_raw in (CookieSecurity.SECURE_ONLY.value, CookieSecurity.ANY_SCHEME.value)
@@ -145,32 +144,41 @@ class SessionStore:
             cookies.append(
                 CookieRecord(
                     name=name,
-                    value=str(entry.get("value", "")),
-                    domain=str(entry.get("domain", "")),
-                    path=str(entry.get("path", "/")),
+                    value=_opt_str(entry.get("value")),
+                    domain=_opt_str(entry.get("domain")),
+                    path=_opt_str(entry.get("path"), default="/") or "/",
                     expires_epoch=expires_val,
                     security=security,
                 )
             )
 
-        csrf = str(decoded.get("csrf", ""))
+        csrf = _opt_str(decoded.get("csrf"))
         if not csrf and not cookies:
             return None
 
-        base_url = str(decoded.get("base_url", DEFAULT_API_BASE_URL)).rstrip("/")
-        if base_url not in _ALLOWED_BASE_URLS:
+        raw_base = _opt_str(decoded.get("base_url"), default=DEFAULT_API_BASE_URL).strip()
+        base_url = (raw_base or DEFAULT_API_BASE_URL).rstrip("/")
+        if base_url not in ALLOWED_BASE_URLS:
             raise EmpowerConfigurationError(
                 f"Session file {self._path} specifies untrusted base_url {base_url!r}."
             )
 
-        fingerprint = str(decoded.get("device_fingerprint", "")).strip()
+        fingerprint = _opt_str(decoded.get("device_fingerprint")).strip()
         if not fingerprint:
             fingerprint = generate_device_fingerprint()
 
-        change_id_raw = decoded.get("last_server_change_id", -1)
-        change_id = int(change_id_raw) if isinstance(change_id_raw, int) else -1
-        saved_at_raw = decoded.get("saved_at_epoch", 0.0)
-        saved_at = float(saved_at_raw) if isinstance(saved_at_raw, (int, float)) else 0.0
+        change_id_parsed = _opt_finite_int(decoded.get("last_server_change_id"))
+        change_id = change_id_parsed if change_id_parsed is not None else -1
+
+        saved_at_raw = decoded.get("saved_at_epoch")
+        saved_at = (
+            float(saved_at_raw)
+            if isinstance(saved_at_raw, (int, float))
+            and not isinstance(saved_at_raw, bool)
+            and math.isfinite(float(saved_at_raw))
+            else 0.0
+        )
+        user_agent = _opt_str(decoded.get("user_agent"), default=DEFAULT_USER_AGENT).strip()
 
         return SessionState(
             csrf=csrf,
@@ -178,18 +186,27 @@ class SessionStore:
             last_server_change_id=change_id,
             device_fingerprint=fingerprint,
             base_url=base_url,
-            user_agent=str(decoded.get("user_agent", DEFAULT_USER_AGENT)),
-            username_hint=str(decoded.get("username_hint", "")),
+            user_agent=user_agent or DEFAULT_USER_AGENT,
+            username_hint=_opt_str(decoded.get("username_hint")),
             saved_at_epoch=saved_at,
         )
 
     def save(self, state: SessionState) -> SessionState:
         """Persist SessionState atomically with owner-only (0600) permissions."""
-        if state.base_url.rstrip("/") not in _ALLOWED_BASE_URLS:
+        clean_base = state.base_url.rstrip("/")
+        if clean_base not in ALLOWED_BASE_URLS:
             raise EmpowerConfigurationError(
                 f"Refusing to persist untrusted base_url {state.base_url!r}."
             )
-        fingerprint = state.device_fingerprint or generate_device_fingerprint()
+        fingerprint = state.device_fingerprint
+        if not fingerprint:
+            existing = self.load()
+            fingerprint = (
+                existing.device_fingerprint
+                if existing is not None and existing.device_fingerprint
+                else generate_device_fingerprint()
+            )
+
         saved_at = state.saved_at_epoch if state.saved_at_epoch > 0.0 else time.time()
         filtered_cookies = tuple(
             c
@@ -201,8 +218,8 @@ class SessionStore:
             cookies=filtered_cookies,
             last_server_change_id=state.last_server_change_id,
             device_fingerprint=fingerprint,
-            base_url=state.base_url.rstrip("/"),
-            user_agent=state.user_agent,
+            base_url=clean_base,
+            user_agent=state.user_agent or DEFAULT_USER_AGENT,
             username_hint=state.username_hint,
             saved_at_epoch=saved_at,
         )
@@ -227,7 +244,7 @@ class SessionStore:
                 for c in normalized.cookies
             ],
         }
-        _write_owner_only_atomic(self._path, json.dumps(payload, indent=2) + "\n")
+        write_private_atomic(self._path, json.dumps(payload, indent=2) + "\n")
         return normalized
 
     def clear(self) -> None:
@@ -246,7 +263,7 @@ class SessionStore:
         username_hint: str = "",
     ) -> SessionState:
         """Capture active transport cookies + RPC CSRF/change-id and save to disk."""
-        existing = self.load()
+        existing = self.load() if (not device_fingerprint or not username_hint) else None
         fp = (
             device_fingerprint
             or (existing.device_fingerprint if existing is not None else "")
