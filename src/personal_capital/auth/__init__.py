@@ -14,6 +14,7 @@ from personal_capital.auth.importers import (
     import_session_from_curl,
     import_session_from_har,
     import_session_from_playwright_storage,
+    is_trusted_empower_domain,
     parse_cookie_header_records,
 )
 from personal_capital.auth.state_machine import AuthStateMachine
@@ -29,6 +30,7 @@ __all__ = [
     "import_session_from_curl",
     "import_session_from_har",
     "import_session_from_playwright_storage",
+    "is_trusted_empower_domain",
     "parse_cookie_header_records",
     "parse_dotenv_file",
     "resolve_credentials",

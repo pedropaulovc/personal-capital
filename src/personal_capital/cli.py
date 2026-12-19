@@ -27,7 +27,11 @@ from personal_capital.session import (
     SessionStore,
     resolve_default_session_path,
 )
-from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
+from personal_capital.transport.curl_cffi_transport import (
+    DEFAULT_API_BASE_URL,
+    DEFAULT_USER_AGENT,
+    CurlCffiTransport,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -37,7 +41,7 @@ def _emit_json(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, indent=2) + "\n")
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     parser = argparse.ArgumentParser(
         prog="pc",
         description="Anti-bot-aware Empower Personal Dashboard (ira.empower-retirement.com) CLI",
@@ -137,19 +141,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     auth_sub.add_parser("reset-circuit", help="Reset an open anti-bot circuit breaker")
     auth_sub.add_parser("logout", help="Delete local cached session file")
-    return parser
+    return parser, auth_cmd
 
 
 def _build_live_auth_service(args: argparse.Namespace, store: SessionStore) -> AuthService:
-    transport = CurlCffiTransport()
+    cached = store.load()
+    ua = cached.user_agent if cached is not None else DEFAULT_USER_AGENT
+    base_url = cached.base_url if cached is not None else DEFAULT_API_BASE_URL
+    transport = CurlCffiTransport(user_agent=ua)
     pacing_profile = PacingProfile(str(args.pacing))
     pacer = PacingController(pacing_profile, transport_kind=transport.kind)
     breaker = CircuitBreaker(state_path=args.circuit_file)
-    rpc = RpcClient(transport, pacing=pacer, circuit_breaker=breaker)
+    rpc = RpcClient(
+        transport,
+        base_url=base_url,
+        pacing=pacer,
+        circuit_breaker=breaker,
+    )
     return AuthService(rpc, session_store=store)
 
 
-def _handle_auth(args: argparse.Namespace) -> int:
+def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser) -> int:
     session_path: Path = (
         args.session if args.session is not None else resolve_default_session_path()
     )
@@ -179,7 +191,7 @@ def _handle_auth(args: argparse.Namespace) -> int:
                 result["verified_auth_level"] = health.auth_level
                 result["last_server_change_id"] = health.server_change_id
             finally:
-                svc._rpc.transport.close()  # pyright: ignore[reportPrivateUsage]
+                svc.close()
         _emit_json(result)
         return 0
 
@@ -264,7 +276,7 @@ def _handle_auth(args: argparse.Namespace) -> int:
                 prompt_policy=prompt_policy,
             )
         finally:
-            svc._rpc.transport.close()  # pyright: ignore[reportPrivateUsage]
+            svc.close()
         _emit_json(
             {
                 "status": "authenticated",
@@ -285,11 +297,12 @@ def _handle_auth(args: argparse.Namespace) -> int:
         _emit_json({"status": "cleared", "session_path": str(store.path)})
         return 0
 
+    auth_parser.print_help(sys.stderr)
     return 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
+    parser, auth_parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "routes":
         items = serialize_routes(args.domain)
@@ -297,10 +310,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "auth":
-        rc = _handle_auth(args)
-        if rc == 1:
-            parser.parse_args(["auth", "--help"])
-        return rc
+        return _handle_auth(args, auth_parser)
 
     parser.print_help(sys.stderr)
     return 1

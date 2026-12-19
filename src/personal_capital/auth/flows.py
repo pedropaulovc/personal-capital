@@ -3,32 +3,40 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from personal_capital._typing import is_str_dict
-from personal_capital.auth.importers import extract_csrf_from_html
+from personal_capital.auth.importers import extract_csrf_from_html, is_trusted_empower_domain
 from personal_capital.auth.state_machine import AuthStateMachine
 from personal_capital.enums import (
     AuthFlowKind,
     AuthPhase,
     ChallengeChannel,
     DeviceBinding,
+    EndpointSafety,
     EnvelopeCheckMode,
+    HeaderStatus,
     HttpMethod,
     PayloadEncoding,
     PromptPolicy,
+    UnknownRoutePolicy,
 )
 from personal_capital.exceptions import (
-    AccountMigratedError,
     EmpowerAuthError,
     InteractivePromptRequiredError,
     LoginRejectedError,
     SessionExpiredError,
     TwoFactorRequiredError,
 )
+from personal_capital.routes import lookup_route
 from personal_capital.session import SessionState, SessionStore, generate_device_fingerprint
-from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
+from personal_capital.transport.curl_cffi_transport import (
+    DEFAULT_USER_AGENT,
+    CurlCffiTransport,
+)
 from personal_capital.transport.protocol import HttpRequest
 
 if TYPE_CHECKING:
@@ -99,6 +107,26 @@ def resolve_credentials(
     return Credentials(username=resolved_user, password=resolved_pass)
 
 
+def _resolve_token_endpoint(dest_raw: object) -> str:
+    default_ep = "/credential/authenticateToken"
+    if not isinstance(dest_raw, str) or not dest_raw.strip():
+        return default_ep
+    parsed = urlparse(dest_raw.strip())
+    if parsed.scheme and parsed.scheme.lower() != "https":
+        return default_ep
+    if parsed.hostname and not is_trusted_empower_domain(parsed.hostname):
+        return default_ep
+    if not parsed.path:
+        return default_ep
+    try:
+        spec = lookup_route(parsed.path, unknown_policy=UnknownRoutePolicy.BLOCK_UNCATALOGED)
+    except Exception:
+        return default_ep
+    if spec is None or spec.safety != EndpointSafety.AUTH_FLOW:
+        return default_ep
+    return spec.path
+
+
 @dataclass(frozen=True, slots=True)
 class SessionHealth:
     """Result of validating an active or persisted session against /login/querySession."""
@@ -124,6 +152,11 @@ class AuthService:
         self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
         self._device_fingerprint = ""
         self._username_hint = ""
+        self._user_agent = (
+            rpc.transport.user_agent
+            if isinstance(rpc.transport, CurlCffiTransport)
+            else DEFAULT_USER_AGENT
+        )
 
     @property
     def phase(self) -> AuthPhase:
@@ -133,45 +166,43 @@ class AuthService:
     def session_store(self) -> SessionStore:
         return self._store
 
+    def close(self) -> None:
+        """Close the underlying RPC transport."""
+        self._rpc.transport.close()
+
+    def _apply_session_to_runtime(self, state: SessionState) -> None:
+        self._rpc.transport.import_cookies(state.cookies)
+        self._rpc.set_csrf(state.csrf)
+        self._rpc.set_last_server_change_id(state.last_server_change_id)
+        self._device_fingerprint = state.device_fingerprint
+        self._username_hint = state.username_hint
+        self._user_agent = state.user_agent or DEFAULT_USER_AGENT
+        if self._state.phase == AuthPhase.REJECTED:
+            self._state.reset()
+        self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+
     def restore_cached_session(self) -> SessionState | None:
         """Load cookies, CSRF, and lastServerChangeId from disk into the RPC transport."""
         loaded = self._store.load()
         if loaded is None:
             return None
-        self._rpc.transport.import_cookies(loaded.cookies)
-        self._rpc.set_csrf(loaded.csrf)
-        self._rpc.set_last_server_change_id(loaded.last_server_change_id)
-        self._device_fingerprint = loaded.device_fingerprint
-        self._username_hint = loaded.username_hint
-        self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+        self._apply_session_to_runtime(loaded)
         return loaded
 
     def apply_imported_session(self, session: SessionState) -> SessionState:
         """Apply an imported SessionState (from cURL, HAR, or Playwright) and persist it."""
         saved = self._store.save(session)
-        self._rpc.transport.import_cookies(saved.cookies)
-        self._rpc.set_csrf(saved.csrf)
-        self._rpc.set_last_server_change_id(saved.last_server_change_id)
-        self._device_fingerprint = saved.device_fingerprint
-        self._username_hint = saved.username_hint
-        if self._state.phase == AuthPhase.REJECTED:
-            self._state.reset()
-        self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+        self._apply_session_to_runtime(saved)
         return saved
 
     def persist_current_session(self) -> SessionState:
         """Snapshot current transport cookies + RPC CSRF/change-id to disk."""
-        ua = (
-            self._rpc.transport.user_agent
-            if isinstance(self._rpc.transport, CurlCffiTransport)
-            else SessionState(csrf="", cookies=()).user_agent
-        )
         return self._store.snapshot_from_runtime(
             transport=self._rpc.transport,
             csrf=self._rpc.csrf,
             last_server_change_id=self._rpc.last_server_change_id,
             base_url=self._rpc.base_url,
-            user_agent=ua,
+            user_agent=self._user_agent,
             device_fingerprint=self._device_fingerprint,
             username_hint=self._username_hint,
         )
@@ -189,6 +220,18 @@ class AuthService:
                 server_change_id=self._rpc.last_server_change_id,
             )
 
+        if env.header.auth_level not in _AUTHENTICATED_LEVELS:
+            if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
+                self._state.transition(AuthPhase.SESSION_EXPIRED)
+            return SessionHealth(
+                phase=AuthPhase.SESSION_EXPIRED,
+                auth_level=env.header.auth_level or "NONE",
+                server_change_id=self._rpc.last_server_change_id,
+                username=env.header.username,
+            )
+
+        if self._state.phase == AuthPhase.REJECTED:
+            self._state.reset()
         if self._state.phase != AuthPhase.SESSION_AUTHENTICATED:
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
         self.persist_current_session()
@@ -201,7 +244,12 @@ class AuthService:
 
     def keepalive(self) -> RpcEnvelope:
         """Extend the server-side session inactivity timer via `/login/keepalive`."""
-        env = self._rpc.call("/login/keepalive")
+        try:
+            env = self._rpc.call("/login/keepalive")
+        except SessionExpiredError:
+            if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
+                self._state.transition(AuthPhase.SESSION_EXPIRED)
+            raise
         self.persist_current_session()
         return env
 
@@ -222,16 +270,24 @@ class AuthService:
         if restored is not None:
             health = self.query_session()
             if health.phase == AuthPhase.SESSION_AUTHENTICATED:
-                return self.persist_current_session()
+                reloaded = self._store.load()
+                return reloaded if reloaded is not None else restored
 
         try:
-            self.start_login(credentials, flow=flow)
+            self.start_login(credentials, flow=flow, device_binding=device_binding)
         except TwoFactorRequiredError:
-            if sms_code_provider is None and prompt_policy == PromptPolicy.NON_INTERACTIVE:
-                raise InteractivePromptRequiredError(
-                    "Empower requires SMS 2FA verification, and PromptPolicy.NON_INTERACTIVE "
-                    "forbids sending an unattended SMS challenge."
-                ) from None
+            if sms_code_provider is None:
+                if prompt_policy == PromptPolicy.NON_INTERACTIVE:
+                    raise InteractivePromptRequiredError(
+                        "Empower requires SMS 2FA verification, and PromptPolicy.NON_INTERACTIVE "
+                        "forbids sending an unattended SMS challenge."
+                    ) from None
+                if not sys.stdin or not sys.stdin.isatty():
+                    raise InteractivePromptRequiredError(
+                        "SMS 2FA code prompt requires an interactive TTY on stdin; "
+                        "no SMS challenge was sent."
+                    ) from None
+
             self.request_sms_challenge(device_binding=device_binding)
             code = (
                 sms_code_provider().strip()
@@ -248,6 +304,11 @@ class AuthService:
 
         return self.persist_current_session()
 
+    def _clear_runtime_auth_artifacts(self) -> None:
+        self._rpc.transport.import_cookies(())
+        self._rpc.set_csrf("")
+        self._rpc.set_last_server_change_id(-1)
+
     def start_login(
         self,
         credentials: Credentials,
@@ -257,6 +318,7 @@ class AuthService:
     ) -> None:
         """Execute Phase 1 of authentication; raises TwoFactorRequiredError if SMS MFA is needed."""
         self._state.reset()
+        self._clear_runtime_auth_artifacts()
 
         self._username_hint = credentials.username
         if not self._device_fingerprint:
@@ -353,14 +415,9 @@ class AuthService:
         return self.persist_current_session()
 
     def _start_myerira_flow(self, credentials: Credentials) -> None:
-        ua = (
-            self._rpc.transport.user_agent
-            if isinstance(self._rpc.transport, CurlCffiTransport)
-            else SessionState(csrf="", cookies=()).user_agent
-        )
         auth_payload: dict[str, Any] = {
             "deviceFingerPrint": self._device_fingerprint,
-            "userAgent": ua,
+            "userAgent": self._user_agent,
             "language": "en-US",
             "hasLiedLanguages": False,
             "hasLiedResolution": False,
@@ -376,7 +433,7 @@ class AuthService:
             auth_payload,
         )
         id_token = auth_resp.get("idToken")
-        if not auth_resp.get("success") or not isinstance(id_token, str) or not id_token:
+        if auth_resp.get("success") is not True or not isinstance(id_token, str) or not id_token:
             self._state.transition(AuthPhase.REJECTED)
             err_detail = str(auth_resp.get("errorMessage") or auth_resp.get("status") or "rejected")
             raise LoginRejectedError(
@@ -384,18 +441,13 @@ class AuthService:
                 errors=({"message": err_detail},),
             )
 
-        dest_raw = auth_resp.get("destinationUrl")
-        token_endpoint = (
-            str(dest_raw)
-            if isinstance(dest_raw, str) and dest_raw.strip()
-            else "/credential/authenticateToken"
-        )
+        token_endpoint = _resolve_token_endpoint(auth_resp.get("destinationUrl"))
         token_env = self._rpc.call(
             token_endpoint,
             {"idToken": id_token},
             check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
         )
-        if token_env.header.status_ok:
+        if token_env.header.status == HeaderStatus.SUCCESS:
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
             return
 
@@ -428,33 +480,31 @@ class AuthService:
         self._rpc.set_csrf(initial_csrf)
         self._state.transition(AuthPhase.CSRF_ACQUIRED)
 
-        try:
-            id_env = self._rpc.call(
-                "/login/identifyUser",
-                {
-                    "username": credentials.username,
-                    "bindDevice": "false",
-                    "skipLinkAccount": "false",
-                    "redirectTo": "",
-                    "skipFirstUse": "",
-                    "referrerId": "",
-                },
-                check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
-            )
-        except AccountMigratedError:
-            self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
-            self._state.reset()
-            self._start_myerira_flow(credentials)
-            return
+        id_env = self._rpc.call(
+            "/login/identifyUser",
+            {
+                "username": credentials.username,
+                "bindDevice": "false",
+                "skipLinkAccount": "false",
+                "redirectTo": "",
+                "skipFirstUse": "",
+                "referrerId": "",
+            },
+            check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
+        )
 
-        if any(str(e.code) == "920" for e in id_env.header.errors):
+        is_migrated = any(
+            str(e.code) == "920" or "migrated" in e.message.lower() for e in id_env.header.errors
+        )
+        if is_migrated:
             self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
             self._state.reset()
+            self._clear_runtime_auth_artifacts()
             self._start_myerira_flow(credentials)
             return
 
         if (
-            not id_env.header.status_ok
+            id_env.header.status != HeaderStatus.SUCCESS
             or not self._rpc.csrf
             or id_env.header.auth_level in (None, "NONE")
         ):
@@ -487,7 +537,7 @@ class AuthService:
             },
             check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
         )
-        if not pw_env.header.status_ok:
+        if pw_env.header.status != HeaderStatus.SUCCESS:
             self._state.transition(AuthPhase.REJECTED)
             self._raise_legacy_rejection(pw_env.header)
 
@@ -501,6 +551,7 @@ class AuthService:
         landing_url = f"{self._rpc.base_url}/page/login/goHome"
         self._rpc.circuit_breaker.before_request("/page/login/goHome")
         self._rpc.pacing.wait_turn("/page/login/goHome")
+        self._rpc.circuit_breaker.before_request("/page/login/goHome")
 
         if isinstance(self._rpc.transport, CurlCffiTransport):
             resp = self._rpc.transport.fetch_isolated_get(landing_url)
@@ -512,8 +563,7 @@ class AuthService:
                     encoding=PayloadEncoding.EMPTY,
                 )
             )
-        if resp.status_code in (403, 429) or resp.header("cf-mitigated"):
-            self._rpc.circuit_breaker.inspect_rpc_response("/page/login/goHome", resp)
+        self._rpc.circuit_breaker.inspect_html_response("/page/login/goHome", resp)
 
         extracted = extract_csrf_from_html(resp.text)
         if not extracted:
@@ -532,8 +582,6 @@ class AuthService:
 
 
 def _prompt_sms_code_stderr() -> str:
-    import sys
-
     if not sys.stdin or not sys.stdin.isatty():
         raise InteractivePromptRequiredError(
             "SMS 2FA code prompt requires an interactive TTY on stdin."

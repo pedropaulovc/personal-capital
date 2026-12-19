@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shlex
@@ -13,9 +14,9 @@ from personal_capital._typing import is_obj_list, is_str_dict
 from personal_capital.enums import CookieSecurity
 from personal_capital.exceptions import EmpowerAuthError
 from personal_capital.session import (
+    ALLOWED_BASE_URLS,
     DEFAULT_BROWSER_PROFILE_DIR,
     SessionState,
-    generate_device_fingerprint,
 )
 from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_API_BASE_URL,
@@ -32,6 +33,7 @@ _CSRF_JS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"""\bcsrf\s*[:=]\s*['"]([a-f0-9-]{20,})['"]"""),
 )
 
+_TRUSTED_COOKIE_DOMAINS: tuple[str, ...] = ("empower-retirement.com", "personalcapital.com")
 _CLOUDFLARE_FILTER_PREFIXES: tuple[str, ...] = ("cf_", "__cf", "_cf")
 _BRACKETED_PASTE_MARKERS: tuple[str, ...] = ("\x1b[200~", "\x1b[201~")
 _CURL_DATA_FLAGS: tuple[str, ...] = (
@@ -44,6 +46,20 @@ _CURL_DATA_FLAGS: tuple[str, ...] = (
 )
 _CURL_COOKIE_FLAGS: tuple[str, ...] = ("-b", "--cookie")
 _CURL_HEADER_FLAGS: tuple[str, ...] = ("-H", "--header")
+_CURL_UA_FLAGS: tuple[str, ...] = ("-A", "--user-agent")
+_CURL_IGNORED_VALUE_FLAGS: tuple[str, ...] = (
+    "-e",
+    "--referer",
+    "-X",
+    "--request",
+    "-o",
+    "--output",
+    "-m",
+    "--max-time",
+    "--connect-timeout",
+    "-x",
+    "--proxy",
+)
 _ANSI_ESCAPES: dict[str, str] = {
     "'": "'",
     '"': '"',
@@ -52,6 +68,31 @@ _ANSI_ESCAPES: dict[str, str] = {
     "r": "\r",
     "t": "\t",
 }
+
+
+def is_trusted_empower_domain(domain_or_host: str) -> bool:
+    """Return True iff `domain_or_host` equals or is a subdomain of Empower or Personal Capital."""
+    clean = domain_or_host.strip().lower().lstrip(".")
+    if not clean:
+        return False
+    return any(clean == root or clean.endswith("." + root) for root in _TRUSTED_COOKIE_DOMAINS)
+
+
+def _derive_origin_and_cookie_domain(urls: list[str]) -> tuple[str, str]:
+    for raw_url in urls:
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").lower()
+        if not is_trusted_empower_domain(host):
+            continue
+        candidate_base = f"https://{host}"
+        base_url = candidate_base if candidate_base in ALLOWED_BASE_URLS else DEFAULT_API_BASE_URL
+        cookie_domain = (
+            ".personalcapital.com"
+            if host == "personalcapital.com" or host.endswith(".personalcapital.com")
+            else ".empower-retirement.com"
+        )
+        return base_url, cookie_domain
+    return DEFAULT_API_BASE_URL, ".empower-retirement.com"
 
 
 def extract_csrf_from_html(html: str) -> str | None:
@@ -143,22 +184,32 @@ def _normalize_posix_curl(text: str) -> str:
             idx += 1
             continue
         if in_double:
-            if ch == "\\" and idx + 1 < length and text[idx + 1] == "\n":
+            if ch == "\\" and idx + 1 < length:
+                if text[idx + 1] == "\n":
+                    idx += 2
+                    continue
+                if idx + 2 < length and text[idx + 1 : idx + 3] == "\r\n":
+                    idx += 3
+                    continue
+                out.append(ch)
+                out.append(text[idx + 1])
                 idx += 2
-                continue
-            if ch == "\\" and idx + 2 < length and text[idx + 1 : idx + 3] == "\r\n":
-                idx += 3
                 continue
             out.append(ch)
             if ch == '"':
                 in_double = False
             idx += 1
             continue
-        if ch == "\\" and idx + 1 < length and text[idx + 1] == "\n":
+        if ch == "\\" and idx + 1 < length:
+            if text[idx + 1] == "\n":
+                idx += 2
+                continue
+            if idx + 2 < length and text[idx + 1 : idx + 3] == "\r\n":
+                idx += 3
+                continue
+            out.append(ch)
+            out.append(text[idx + 1])
             idx += 2
-            continue
-        if ch == "\\" and idx + 2 < length and text[idx + 1 : idx + 3] == "\r\n":
-            idx += 3
             continue
         if ch == "$" and idx + 1 < length and text[idx + 1] == "'":
             decoded, idx = _decode_ansi_c_quoted(text, idx + 2)
@@ -242,7 +293,7 @@ def import_session_from_curl(curl_text: str) -> SessionState:
     if not tokens or tokens[0].lower() not in ("curl", "curl.exe"):
         raise EmpowerAuthError("Snippet does not start with `curl` or `curl.exe`.")
 
-    cookie_map: dict[str, CookieRecord] = {}
+    raw_cookie_headers: list[str] = []
     header_csrf = ""
     user_agent = DEFAULT_USER_AGENT
     bodies: list[str] = []
@@ -255,8 +306,7 @@ def import_session_from_curl(curl_text: str) -> SessionState:
             h_name, sep, h_val = header_val.partition(":")
             lower_name = h_name.strip().lower()
             if sep and lower_name == "cookie":
-                for rec in parse_cookie_header_records(h_val):
-                    cookie_map[rec.name] = rec
+                raw_cookie_headers.append(h_val)
             if sep and lower_name == "x-csrf" and h_val.strip():
                 header_csrf = clean_csrf_string(h_val)
             if sep and lower_name == "user-agent" and h_val.strip():
@@ -266,8 +316,7 @@ def import_session_from_curl(curl_text: str) -> SessionState:
 
         cookie_val, next_idx = _consume_flag(tokens, idx, _CURL_COOKIE_FLAGS)
         if cookie_val is not None:
-            for rec in parse_cookie_header_records(cookie_val):
-                cookie_map[rec.name] = rec
+            raw_cookie_headers.append(cookie_val)
             idx = next_idx
             continue
 
@@ -277,9 +326,21 @@ def import_session_from_curl(curl_text: str) -> SessionState:
             idx = next_idx
             continue
 
+        ua_val, next_idx = _consume_flag(tokens, idx, _CURL_UA_FLAGS)
+        if ua_val is not None:
+            if ua_val.strip():
+                user_agent = ua_val.strip()
+            idx = next_idx
+            continue
+
         url_val, next_idx = _consume_flag(tokens, idx, ("--url",))
         if url_val is not None:
             urls.append(url_val)
+            idx = next_idx
+            continue
+
+        ignored_val, next_idx = _consume_flag(tokens, idx, _CURL_IGNORED_VALUE_FLAGS)
+        if ignored_val is not None:
             idx = next_idx
             continue
 
@@ -287,6 +348,12 @@ def import_session_from_curl(curl_text: str) -> SessionState:
         if tok.startswith(("http://", "https://")):
             urls.append(tok)
         idx += 1
+
+    base_url, cookie_domain = _derive_origin_and_cookie_domain(urls)
+    cookie_map: dict[str, CookieRecord] = {}
+    for raw_hdr in raw_cookie_headers:
+        for rec in parse_cookie_header_records(raw_hdr, default_domain=cookie_domain):
+            cookie_map[rec.name] = rec
 
     if not cookie_map:
         raise EmpowerAuthError(
@@ -302,8 +369,7 @@ def import_session_from_curl(curl_text: str) -> SessionState:
     return SessionState(
         csrf=csrf,
         cookies=tuple(cookie_map.values()),
-        device_fingerprint=generate_device_fingerprint(),
-        base_url=DEFAULT_API_BASE_URL,
+        base_url=base_url,
         user_agent=user_agent,
         saved_at_epoch=time.time(),
     )
@@ -323,34 +389,7 @@ def import_session_from_playwright_storage(
     if not is_obj_list(raw_cookies):
         raise EmpowerAuthError(f"No cookies array in storage state file: {storage_state_path}")
 
-    records: list[CookieRecord] = []
-    for item in raw_cookies:
-        if not is_str_dict(item):
-            continue
-        domain = str(item.get("domain", ""))
-        if "empower" not in domain and "personalcapital" not in domain:
-            continue
-        name = str(item.get("name", "")).strip()
-        if not name or name.lower().startswith(_CLOUDFLARE_FILTER_PREFIXES):
-            continue
-        expires_raw = item.get("expires")
-        expires_val = (
-            int(expires_raw) if isinstance(expires_raw, (int, float)) and expires_raw > 0 else None
-        )
-        security = (
-            CookieSecurity.SECURE_ONLY if item.get("secure", True) else CookieSecurity.ANY_SCHEME
-        )
-        records.append(
-            CookieRecord(
-                name=name,
-                value=str(item.get("value", "")),
-                domain=domain,
-                path=str(item.get("path", "/")),
-                expires_epoch=expires_val,
-                security=security,
-            )
-        )
-
+    records = _filter_playwright_cookies(raw_cookies)
     cleaned_csrf = clean_csrf_string(csrf)
     if not records or not cleaned_csrf:
         raise EmpowerAuthError(
@@ -359,12 +398,50 @@ def import_session_from_playwright_storage(
 
     return SessionState(
         csrf=cleaned_csrf,
-        cookies=tuple(records),
-        device_fingerprint=generate_device_fingerprint(),
+        cookies=records,
         base_url=DEFAULT_API_BASE_URL,
         user_agent=user_agent,
         saved_at_epoch=time.time(),
     )
+
+
+def _filter_playwright_cookies(raw_cookies: list[Any]) -> tuple[CookieRecord, ...]:
+    records: list[CookieRecord] = []
+    for item in raw_cookies:
+        if not is_str_dict(item):
+            continue
+        domain_val = item.get("domain")
+        domain = domain_val if isinstance(domain_val, str) else ""
+        if not is_trusted_empower_domain(domain):
+            continue
+        name_val = item.get("name")
+        name = name_val.strip() if isinstance(name_val, str) else ""
+        if not name or name.lower().startswith(_CLOUDFLARE_FILTER_PREFIXES):
+            continue
+        expires_raw = item.get("expires")
+        expires_val = (
+            int(expires_raw)
+            if isinstance(expires_raw, (int, float))
+            and not isinstance(expires_raw, bool)
+            and expires_raw > 0
+            else None
+        )
+        security = (
+            CookieSecurity.SECURE_ONLY if item.get("secure", True) else CookieSecurity.ANY_SCHEME
+        )
+        val_raw = item.get("value")
+        path_raw = item.get("path")
+        records.append(
+            CookieRecord(
+                name=name,
+                value=val_raw if isinstance(val_raw, str) else "",
+                domain=domain,
+                path=path_raw if isinstance(path_raw, str) and path_raw else "/",
+                expires_epoch=expires_val,
+                security=security,
+            )
+        )
+    return tuple(records)
 
 
 def import_session_from_har(har_path: Path) -> SessionState:
@@ -385,8 +462,12 @@ def import_session_from_har(har_path: Path) -> SessionState:
         req = entry.get("request")
         if not is_str_dict(req):
             continue
-        url = str(req.get("url", ""))
-        if "empower-retirement.com/api/" not in url and "personalcapital.com/api/" not in url:
+        url_val = req.get("url")
+        url = url_val if isinstance(url_val, str) else ""
+        parsed = urlparse(url)
+        if not is_trusted_empower_domain(parsed.hostname or "") or not parsed.path.startswith(
+            "/api/"
+        ):
             continue
         state = _extract_state_from_har_request(req, url)
         if state is not None:
@@ -398,6 +479,7 @@ def import_session_from_har(har_path: Path) -> SessionState:
 
 
 def _extract_state_from_har_request(req: dict[str, Any], url: str) -> SessionState | None:
+    base_url, cookie_domain = _derive_origin_and_cookie_domain([url])
     cookies_map: dict[str, CookieRecord] = {}
     user_agent = DEFAULT_USER_AGENT
     header_csrf = ""
@@ -407,10 +489,12 @@ def _extract_state_from_har_request(req: dict[str, Any], url: str) -> SessionSta
         for h_item in headers:
             if not is_str_dict(h_item):
                 continue
-            name = str(h_item.get("name", "")).strip().lower()
-            val = str(h_item.get("value", ""))
+            name_raw = h_item.get("name")
+            val_raw = h_item.get("value")
+            name = name_raw.strip().lower() if isinstance(name_raw, str) else ""
+            val = val_raw if isinstance(val_raw, str) else ""
             if name == "cookie":
-                for rec in parse_cookie_header_records(val):
+                for rec in parse_cookie_header_records(val, default_domain=cookie_domain):
                     cookies_map[rec.name] = rec
             if name == "x-csrf" and val.strip():
                 header_csrf = clean_csrf_string(val)
@@ -422,36 +506,57 @@ def _extract_state_from_har_request(req: dict[str, Any], url: str) -> SessionSta
         for c_item in har_cookies:
             if not is_str_dict(c_item):
                 continue
-            c_name = str(c_item.get("name", "")).strip()
+            c_name_raw = c_item.get("name")
+            c_name = c_name_raw.strip() if isinstance(c_name_raw, str) else ""
             if not c_name or c_name.lower().startswith(_CLOUDFLARE_FILTER_PREFIXES):
                 continue
+            c_val_raw = c_item.get("value")
             cookies_map[c_name] = CookieRecord(
                 name=c_name,
-                value=str(c_item.get("value", "")),
-                domain=".empower-retirement.com",
+                value=c_val_raw if isinstance(c_val_raw, str) else "",
+                domain=cookie_domain,
                 path="/",
                 security=CookieSecurity.SECURE_ONLY,
             )
 
     bodies: list[str] = []
+    param_csrf = ""
     post_data = req.get("postData")
     if is_str_dict(post_data):
         text = post_data.get("text")
         if isinstance(text, str) and text:
             bodies.append(text)
+        params = post_data.get("params")
+        if is_obj_list(params):
+            for p_item in params:
+                if not is_str_dict(p_item):
+                    continue
+                p_name = p_item.get("name")
+                p_val = p_item.get("value")
+                if (
+                    isinstance(p_name, str)
+                    and p_name.strip().lower() == "csrf"
+                    and isinstance(p_val, str)
+                    and p_val.strip()
+                ):
+                    param_csrf = clean_csrf_string(p_val)
 
-    csrf = _extract_csrf_from_bodies(bodies, [url]) or header_csrf
+    csrf = _extract_csrf_from_bodies(bodies, [url]) or param_csrf or header_csrf
     if not cookies_map or not csrf:
         return None
 
     return SessionState(
         csrf=csrf,
         cookies=tuple(cookies_map.values()),
-        device_fingerprint=generate_device_fingerprint(),
-        base_url=DEFAULT_API_BASE_URL,
+        base_url=base_url,
         user_agent=user_agent,
         saved_at_epoch=time.time(),
     )
+
+
+def _is_dashboard_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return is_trusted_empower_domain(parsed.hostname or "") and parsed.path.startswith("/dashboard")
 
 
 def bootstrap_session_via_headed_playwright(
@@ -485,59 +590,45 @@ def bootstrap_session_via_headed_playwright(
         deadline = time.monotonic() + timeout_seconds
         csrf = ""
         while time.monotonic() < deadline:
-            current_url = str(page.url)
-            if "/dashboard" in current_url:
-                evaluated: Any = page.evaluate(
-                    "() => (typeof window.csrf === 'string' && window.csrf) || ''"
-                )
-                csrf = str(evaluated or "").strip()
-                if not csrf:
-                    csrf = extract_csrf_from_html(str(page.content())) or ""
+            current_url = str(getattr(page, "url", "") or "")
+            if _is_dashboard_url(current_url):
+                with contextlib.suppress(Exception):
+                    evaluated: Any = page.evaluate(
+                        "() => (typeof window.csrf === 'string' && window.csrf) || ''"
+                    )
+                    csrf = str(evaluated or "").strip()
+                    if not csrf:
+                        csrf = extract_csrf_from_html(str(page.content())) or ""
                 if csrf:
                     break
-            time.sleep(1.0)
+            page.wait_for_timeout(1000)
 
         if not csrf:
             raise EmpowerAuthError(
                 "Timed out waiting for interactive login on /dashboard with active window.csrf."
             )
 
-        ua = str(page.evaluate("() => navigator.userAgent") or DEFAULT_USER_AGENT)
-        raw_cookies: list[dict[str, Any]] = list(ctx.cookies())
-        records: list[CookieRecord] = []
-        for item in raw_cookies:
-            domain = str(item.get("domain", ""))
-            if "empower" not in domain and "personalcapital" not in domain:
-                continue
-            name = str(item.get("name", "")).strip()
-            if not name or name.lower().startswith(_CLOUDFLARE_FILTER_PREFIXES):
-                continue
-            exp_raw = item.get("expires")
-            exp_val = int(exp_raw) if isinstance(exp_raw, (int, float)) and exp_raw > 0 else None
-            sec = (
-                CookieSecurity.SECURE_ONLY
-                if item.get("secure", True)
-                else CookieSecurity.ANY_SCHEME
-            )
-            records.append(
-                CookieRecord(
-                    name=name,
-                    value=str(item.get("value", "")),
-                    domain=domain,
-                    path=str(item.get("path", "/")),
-                    expires_epoch=exp_val,
-                    security=sec,
-                )
-            )
+        ua = DEFAULT_USER_AGENT
+        with contextlib.suppress(Exception):
+            eval_ua = page.evaluate("() => navigator.userAgent")
+            if isinstance(eval_ua, str) and eval_ua.strip():
+                ua = eval_ua.strip()
+
+        raw_cookies: list[Any] = list(ctx.cookies())
+        records = _filter_playwright_cookies(raw_cookies)
+        if not records:
+            raise EmpowerAuthError("No Empower session cookies captured from headed browser.")
+
         return SessionState(
             csrf=csrf,
-            cookies=tuple(records),
-            device_fingerprint=generate_device_fingerprint(),
+            cookies=records,
             base_url=DEFAULT_API_BASE_URL,
             user_agent=ua,
             saved_at_epoch=time.time(),
         )
     finally:
-        if ctx is not None:
-            ctx.close()
-        pw.stop()
+        try:
+            if ctx is not None:
+                ctx.close()
+        finally:
+            pw.stop()
