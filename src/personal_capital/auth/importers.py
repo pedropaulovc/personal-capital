@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import json
 import math
@@ -10,12 +12,15 @@ import platform
 import re
 import shlex
 import time
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from personal_capital._typing import is_obj_list, is_str_dict
-from personal_capital.enums import CookieSecurity
-from personal_capital.exceptions import EmpowerAuthError
+from personal_capital.enums import CookieSecurity, EndpointSafety, HeaderStatus
+from personal_capital.exceptions import EmpowerAuthError, EmpowerConfigurationError
+from personal_capital.routes import lookup_route
+from personal_capital.rpc import parse_sp_header
 from personal_capital.session import (
     CLOUDFLARE_COOKIE_PREFIXES,
     DEFAULT_BROWSER_PROFILE_DIR,
@@ -285,13 +290,35 @@ def _normalize_posix_curl(text: str) -> str:
     return "".join(out)
 
 
-def _detect_windows_cmd_curl(cleaned: str) -> bool:
+_WIN_CARET_TRIGGER_RE = re.compile(r'"|[ \t]*\r?\n')
+
+
+class _CurlDialect(StrEnum):
+    POSIX = "posix"
+    WINDOWS_CMD = "windows_cmd"
+
+
+class _HarEntryDisposition(StrEnum):
+    ACCEPT = "accept"
+    SKIP = "skip"
+
+
+def _detect_curl_dialect(cleaned: str) -> _CurlDialect:
     in_single = False
+    in_ansi_single = False
     in_double = False
     idx = 0
     length = len(cleaned)
     while idx < length:
         ch = cleaned[idx]
+        if in_ansi_single:
+            if ch == "\\" and idx + 1 < length:
+                idx += 2
+                continue
+            if ch == "'":
+                in_ansi_single = False
+            idx += 1
+            continue
         if in_single:
             if ch == "'":
                 in_single = False
@@ -308,6 +335,10 @@ def _detect_windows_cmd_curl(cleaned: str) -> bool:
         if ch == "\\" and idx + 1 < length:
             idx += 2
             continue
+        if ch == "$" and idx + 1 < length and cleaned[idx + 1] == "'":
+            in_ansi_single = True
+            idx += 2
+            continue
         if ch == "'":
             in_single = True
             idx += 1
@@ -316,26 +347,25 @@ def _detect_windows_cmd_curl(cleaned: str) -> bool:
             in_double = True
             idx += 1
             continue
-        if ch == "^":
-            rest = cleaned[idx + 1 :]
-            if rest.startswith('"') or bool(re.match(r"[ \t]*\r?\n", rest)):
-                return True
+        if ch == "^" and _WIN_CARET_TRIGGER_RE.match(cleaned, idx + 1) is not None:
+            return _CurlDialect.WINDOWS_CMD
         idx += 1
-    return False
+    return _CurlDialect.POSIX
 
 
 def _preprocess_curl_text(cleaned: str) -> str:
-    if _detect_windows_cmd_curl(cleaned):
+    if _detect_curl_dialect(cleaned) == _CurlDialect.WINDOWS_CMD:
         collapsed = re.sub(r"\^[ \t]*\r?\n", " ", cleaned)
         return re.sub(r"\^(.)", r"\1", collapsed)
     return _normalize_posix_curl(cleaned)
 
 
 def _tokenize_curl(text: str) -> list[str]:
-    cleaned = text.lstrip("\ufeff")
+    cleaned = text
     for marker in _BRACKETED_PASTE_MARKERS:
         cleaned = cleaned.replace(marker, "")
-    normalized = _preprocess_curl_text(cleaned.strip())
+    cleaned = cleaned.strip().lstrip("\ufeff").strip()
+    normalized = _preprocess_curl_text(cleaned)
     try:
         return shlex.split(normalized, posix=True)
     except ValueError as exc:
@@ -547,33 +577,57 @@ def _filter_playwright_cookies(raw_cookies: list[Any]) -> tuple[CookieRecord, ..
     return tuple(records)
 
 
-def _har_entry_is_authenticated_ok(entry: dict[str, Any], api_path: str) -> bool:
-    lower_path = api_path.lower()
-    if lower_path.startswith(("/api/auth/", "/api/credential/")) or lower_path in (
-        "/api/login/identifyuser",
-        "/api/login/switchuser",
-    ):
-        return False
+def _decode_har_response_text(content_obj: dict[str, Any]) -> str:
+    raw_text = content_obj.get("text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return ""
+    if str(content_obj.get("encoding") or "").strip().lower() != "base64":
+        return raw_text.strip()
+    try:
+        return base64.b64decode(raw_text).decode("utf-8", errors="replace").strip()
+    except (ValueError, binascii.Error):
+        return ""
+
+
+def _evaluate_har_entry(entry: dict[str, Any], api_path: str) -> _HarEntryDisposition:
+    lower_path = api_path.lower().rstrip("/")
+    if lower_path == "/api/login/logout":
+        return _HarEntryDisposition.SKIP
+    try:
+        spec = lookup_route(api_path)
+    except EmpowerConfigurationError:
+        return _HarEntryDisposition.SKIP
+    if spec is not None and spec.safety == EndpointSafety.AUTH_FLOW:
+        return _HarEntryDisposition.SKIP
+
     resp = entry.get("response")
-    if is_str_dict(resp):
-        status_val = parse_finite_int(resp.get("status"))
-        if status_val is not None and not (200 <= status_val < 300):
-            return False
-        content_obj = resp.get("content")
-        if is_str_dict(content_obj):
-            body_txt = content_obj.get("text")
-            if isinstance(body_txt, str) and body_txt.strip().startswith("{"):
-                with contextlib.suppress(json.JSONDecodeError):
-                    body_json: object = json.loads(body_txt)
-                    if is_str_dict(body_json):
-                        sp_hdr = body_json.get("spHeader")
-                        if is_str_dict(sp_hdr):
-                            if sp_hdr.get("success") is False:
-                                return False
-                            auth_lvl = sp_hdr.get("authLevel")
-                            if isinstance(auth_lvl, str) and auth_lvl != "SESSION_AUTHENTICATED":
-                                return False
-    return True
+    if not is_str_dict(resp):
+        return _HarEntryDisposition.ACCEPT
+    status_val = parse_finite_int(resp.get("status"))
+    if status_val is not None and not (200 <= status_val < 300):
+        return _HarEntryDisposition.SKIP
+
+    content_obj = resp.get("content")
+    if not is_str_dict(content_obj):
+        return _HarEntryDisposition.ACCEPT
+    body_txt = _decode_har_response_text(content_obj)
+    if not body_txt.startswith("{"):
+        return _HarEntryDisposition.ACCEPT
+    try:
+        body_json: object = json.loads(body_txt)
+    except json.JSONDecodeError:
+        return _HarEntryDisposition.ACCEPT
+    if not is_str_dict(body_json):
+        return _HarEntryDisposition.ACCEPT
+    sp_hdr = body_json.get("spHeader")
+    if not is_str_dict(sp_hdr):
+        return _HarEntryDisposition.ACCEPT
+    parsed_hdr = parse_sp_header(sp_hdr)
+    if parsed_hdr.status != HeaderStatus.SUCCESS:
+        return _HarEntryDisposition.SKIP
+    if parsed_hdr.auth_level not in (None, "SESSION_AUTHENTICATED"):
+        return _HarEntryDisposition.SKIP
+    return _HarEntryDisposition.ACCEPT
 
 
 def import_session_from_har(har_path: Path) -> SessionState:
@@ -606,7 +660,7 @@ def import_session_from_har(har_path: Path) -> SessionState:
             or not parsed.path.startswith("/api/")
         ):
             continue
-        if not _har_entry_is_authenticated_ok(entry, parsed.path):
+        if _evaluate_har_entry(entry, parsed.path) != _HarEntryDisposition.ACCEPT:
             continue
         state = _extract_state_from_har_request(req, url)
         if state is not None:

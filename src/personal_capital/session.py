@@ -99,29 +99,52 @@ def sanitize_session_cookies(
     return tuple(sanitized)
 
 
-def _read_dotenv_session_override(dotenv_path: Path) -> str:
+def _parse_dotenv_value(raw_val: str) -> str:
+    stripped = raw_val.strip()
+    if not stripped or stripped.startswith("#"):
+        return ""
+    if stripped[0] in ("'", '"'):
+        quote = stripped[0]
+        idx = 1
+        chars: list[str] = []
+        while idx < len(stripped):
+            ch = stripped[idx]
+            if quote == '"' and ch == "\\" and idx + 1 < len(stripped):
+                chars.append(stripped[idx + 1])
+                idx += 2
+                continue
+            if ch == quote:
+                return "".join(chars)
+            chars.append(ch)
+            idx += 1
+        return "".join(chars)
+    match = re.search(r"\s+#", stripped)
+    if match is not None:
+        return stripped[: match.start()].strip()
+    return stripped
+
+
+def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE lines from a local .env file without mutating os.environ."""
     try:
         if not dotenv_path.is_file():
-            return ""
-        text = dotenv_path.read_text(encoding="utf-8-sig")
+            return {}
+        raw_lines = dotenv_path.read_text(encoding="utf-8-sig").splitlines()
     except (OSError, UnicodeDecodeError):
-        return ""
-    for raw_line in text.splitlines():
+        return {}
+    entries: dict[str, str] = {}
+    for raw_line in raw_lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        line = re.sub(r"^export\s+", "", line)
+        line = re.sub(r"^export\s+", "", line).strip()
         key, sep, val = line.partition("=")
-        if not sep or key.strip() != "PC_SESSION_PATH":
+        if not sep:
             continue
-        clean_val = val.strip()
-        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ("'", '"'):
-            return clean_val[1:-1].strip()
-        comment_idx = re.search(r"\s+#", clean_val)
-        if comment_idx is not None:
-            clean_val = clean_val[: comment_idx.start()].strip()
-        return clean_val
-    return ""
+        clean_key = key.strip()
+        if clean_key:
+            entries[clean_key] = _parse_dotenv_value(val)
+    return entries
 
 
 def resolve_default_session_path(dotenv_path: Path | None = None) -> Path:
@@ -130,7 +153,9 @@ def resolve_default_session_path(dotenv_path: Path | None = None) -> Path:
     if override:
         return Path(override).expanduser()
     candidate_dotenv = dotenv_path if dotenv_path is not None else Path(".env")
-    dotenv_override = _read_dotenv_session_override(candidate_dotenv.expanduser())
+    dotenv_override = (
+        parse_dotenv_file(candidate_dotenv.expanduser()).get("PC_SESSION_PATH", "").strip()
+    )
     if dotenv_override:
         return Path(dotenv_override).expanduser()
     return DEFAULT_SESSION_PATH
@@ -191,7 +216,11 @@ class SessionStore:
                 "Cannot combine SessionPersistence.MEMORY with an explicit disk path."
             )
         self._persistence = persistence
-        self._path = (path if path is not None else resolve_default_session_path()).expanduser()
+        self._path = (
+            DEFAULT_SESSION_PATH
+            if persistence == SessionPersistence.MEMORY
+            else (path if path is not None else resolve_default_session_path()).expanduser()
+        )
         self._memory_state: SessionState | None = None
 
     @property

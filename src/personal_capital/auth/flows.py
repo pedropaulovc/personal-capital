@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -39,6 +38,7 @@ from personal_capital.session import (
     SessionStore,
     default_cookie_domain_for_base_url,
     generate_device_fingerprint,
+    parse_dotenv_file,
     sanitize_session_cookies,
 )
 from personal_capital.telemetry import redact_sensitive, redact_text
@@ -69,39 +69,6 @@ class Credentials:
 
     def __repr__(self) -> str:
         return "Credentials(username='***REDACTED***', password='***REDACTED***')"
-
-
-def _strip_unquoted_inline_comment(val: str) -> str:
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-        return val[1:-1]
-    match = re.search(r"\s+#", val)
-    if match is not None:
-        return val[: match.start()].strip()
-    return val
-
-
-def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
-    """Parse simple KEY=VALUE lines from a local .env file without mutating os.environ."""
-    try:
-        if not dotenv_path.is_file():
-            return {}
-        raw_lines = dotenv_path.read_text(encoding="utf-8-sig").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return {}
-    entries: dict[str, str] = {}
-    for raw_line in raw_lines:
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        line = re.sub(r"^export\s+", "", line).strip()
-        key, sep, val = line.partition("=")
-        if not sep:
-            continue
-        clean_key = key.strip()
-        clean_val = _strip_unquoted_inline_comment(val.strip())
-        if clean_key:
-            entries[clean_key] = clean_val
-    return entries
 
 
 def _first_non_blank(*candidates: str | None) -> str:
@@ -322,6 +289,7 @@ class AuthService:
         try:
             env = self._rpc.call("/login/keepalive")
         except (SessionExpiredError, AccountMigratedError):
+            self._rpc.set_csrf("")
             self._expire_or_reset_state()
             raise
         if env.header.auth_level not in _AUTHENTICATED_LEVELS:
@@ -711,7 +679,7 @@ def _redact_sp_errors(header: SpHeader) -> tuple[dict[str, Any], ...]:
     for err in header.errors:
         if not is_str_dict(err.raw):
             continue
-        cleaned = redact_sensitive(err.raw)
+        cleaned = redact_sensitive(err.raw, _parent_key="errors")
         if is_str_dict(cleaned):
             redacted_list.append(dict(cleaned))
     return tuple(redacted_list)
