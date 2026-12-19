@@ -105,8 +105,10 @@ def parse_user_profile(
     contacts = as_dict_list(sp_data.get("contacts"))
 
     user_guid = to_id_str(sp_data, "userGuid", "guid") or clean_text(header_user_guid)
-    email = clean_text(first_present(sp_data, "email", "username")) or _extract_contact_value(
-        contacts, "EMAIL"
+    email = (
+        clean_text(sp_data.get("email"))
+        or _extract_contact_value(contacts, "EMAIL")
+        or clean_text(sp_data.get("username"))
     )
     first_name = clean_text(sp_data.get("firstName")) or clean_text(real_name.get("firstName"))
     last_name = clean_text(sp_data.get("lastName")) or clean_text(real_name.get("lastName"))
@@ -141,6 +143,14 @@ def parse_household_persons(sp_data: dict[str, Any]) -> tuple[HouseholdPerson, .
     )
 
 
+def _first_valid_datetime(item: dict[str, Any], *keys: str) -> datetime | None:
+    for key in keys:
+        parsed = to_optional_datetime(item.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def parse_bound_devices(sp_data: dict[str, Any]) -> tuple[BoundDevice, ...]:
     """Parse `/profile/getBoundDevices` or `/profile/getUserProfile` device entries."""
     rows = first_dict_list(sp_data, "devices", "boundDevices")
@@ -148,9 +158,7 @@ def parse_bound_devices(sp_data: dict[str, Any]) -> tuple[BoundDevice, ...]:
         BoundDevice(
             device_id=to_id_str(item, "deviceId", "id"),
             device_name=clean_text(first_present(item, "deviceName", "name")),
-            last_used_at=to_optional_datetime(
-                first_present(item, "lastLoginDate", "lastLogin", "lastUsed")
-            ),
+            last_used_at=_first_valid_datetime(item, "lastLoginDate", "lastLogin", "lastUsed"),
             raw=dict(item),
         )
         for item in rows

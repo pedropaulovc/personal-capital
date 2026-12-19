@@ -147,6 +147,7 @@ class SessionHealth:
 
 class _SessionDelta(StrEnum):
     UNCHANGED = "unchanged"
+    NO_BASELINE = "no_baseline"
     DIVERGED = "diverged"
 
 
@@ -229,12 +230,10 @@ class AuthService:
         return saved
 
     def _compare_session_baseline(self) -> _SessionDelta:
-        current_csrf = self._rpc.csrf
-        if not current_csrf:
-            return _SessionDelta.UNCHANGED
         baseline = self._last_persisted_session
         if baseline is None:
-            return _SessionDelta.DIVERGED
+            return _SessionDelta.NO_BASELINE
+        current_csrf = self._rpc.csrf
         clean_base = self._rpc.base_url.rstrip("/")
         cookie_dom = default_cookie_domain_for_base_url(clean_base)
         current_cookies = sanitize_session_cookies(
@@ -274,7 +273,7 @@ class AuthService:
         if (
             self._store.persistence == SessionPersistence.DISK
             and self._rpc.last_response_origin == ResponseOrigin.RECORD_CACHE_HIT
-            and self._compare_session_baseline() == _SessionDelta.UNCHANGED
+            and self._compare_session_baseline() != _SessionDelta.DIVERGED
         ):
             if self._last_persisted_session is not None:
                 return self._last_persisted_session
@@ -294,7 +293,16 @@ class AuthService:
 
     def persist_if_rotated(self) -> SessionState | None:
         """Persist runtime session state only if live traffic rotated CSRF, cookies, or version."""
-        if self._compare_session_baseline() == _SessionDelta.UNCHANGED:
+        if not self._rpc.csrf and not self._rpc.transport.export_cookies():
+            return None
+        delta = self._compare_session_baseline()
+        if delta == _SessionDelta.UNCHANGED:
+            return None
+        if (
+            delta == _SessionDelta.NO_BASELINE
+            and self._store.persistence == SessionPersistence.DISK
+            and self._rpc.last_response_origin == ResponseOrigin.RECORD_CACHE_HIT
+        ):
             return None
         return self._snapshot_and_record_session()
 
@@ -368,7 +376,7 @@ class AuthService:
             self._state.reset()
         if self._state.phase != AuthPhase.SESSION_AUTHENTICATED:
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
-        self.persist_if_rotated()
+        self.persist_current_session()
         return env
 
     def authenticate(

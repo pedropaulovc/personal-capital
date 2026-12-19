@@ -80,6 +80,7 @@ def test_read_only_blocks_mutations_and_dry_run_skips_network() -> None:
         assert dry_receipt.execution_status == ExecutionStatus.DRY_RUN_SKIPPED
         assert dry_receipt.endpoint == "/transactiontag/addTag"
         assert dry_receipt.redacted_request_payload["tag"] == "sandbox-tag"
+        assert dry_receipt.redacted_request_payload["tagName"] == "sandbox-tag"
         assert dry_receipt.redacted_request_payload["csrf"] == "***REDACTED***"
         assert len(transport.recorded_requests) == 0
 
@@ -96,10 +97,12 @@ def test_taxonomy_and_transactions_crud_mutations() -> None:
         t_add = client.tags.create_tag("  reimbursable  ")
         assert t_add.execution_status == ExecutionStatus.EXECUTED
         assert t_add.data["receivedPayload"]["name"] == "reimbursable"
+        assert t_add.data["receivedPayload"]["tagName"] == "reimbursable"
 
         t_upd = client.tags.update_tag(71, name="work-reimbursable")
         assert t_upd.data["receivedPayload"]["tagId"] == "71"
         assert t_upd.data["receivedPayload"]["name"] == "work-reimbursable"
+        assert t_upd.data["receivedPayload"]["tagName"] == "work-reimbursable"
 
         t_del = client.tags.delete_tag(71)
         assert t_del.data["receivedPayload"]["tagId"] == "71"

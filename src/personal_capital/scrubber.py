@@ -113,9 +113,6 @@ class FixtureScrubber:
         ):
             return SYNTHETIC_REDACTED_TOKEN
 
-        if parent_field == "contacts" and norm_field == "value" and isinstance(value, str):
-            return "user@example.test" if "@" in value else "(555) 010-0100"
-
         if norm_field in _TEXT_PII_FIELDS and isinstance(value, str):
             return _TEXT_PII_FIELDS[norm_field]
 
@@ -272,6 +269,22 @@ class FixtureScrubber:
                 return ",".join(self._resolve_person_id(part, id_mode=id_mode) for part in parts)
         return self._resolve_person_id(stripped, id_mode=id_mode)
 
+    def _scrub_contact_value(self, raw_val: Any, *, raw_type: object) -> Any:
+        if raw_val is None or isinstance(raw_val, bool):
+            return raw_val
+        if isinstance(raw_val, str) and not raw_val.strip():
+            return raw_val
+        contact_type = str(raw_type or "").strip().upper()
+        if contact_type == "EMAIL" or (
+            not contact_type and isinstance(raw_val, str) and "@" in raw_val
+        ):
+            return _TEXT_PII_FIELDS["email"]
+        if contact_type in ("PHONE", "SMS", "MOBILE") or isinstance(raw_val, (int, float)):
+            return _TEXT_PII_FIELDS["phone"]
+        if not contact_type and isinstance(raw_val, str):
+            return _TEXT_PII_FIELDS["phone"]
+        return SYNTHETIC_REDACTED_TOKEN
+
     def _scrub_dict(
         self,
         mapping: dict[str, Any],
@@ -283,6 +296,9 @@ class FixtureScrubber:
         result: dict[str, Any] = {}
         for raw_key, raw_val in mapping.items():
             key_str = str(raw_key)
+            if parent_field == "contacts" and normalize_field_key(key_str) == "value":
+                result[key_str] = self._scrub_contact_value(raw_val, raw_type=mapping.get("type"))
+                continue
             if parent_field == "balances" and id_mode != IdMappingMode.PRESERVE_IDS:
                 mapped_key = self._scrub_balance_map_key(key_str, id_mode=id_mode)
                 result[mapped_key] = self.scrub_value(
@@ -382,7 +398,7 @@ class FixtureScrubber:
         return (str(mapped) if isinstance(value, str) else mapped), next_id
 
     def _resolve_person_id(self, clean_id: str, *, id_mode: IdMappingMode) -> str:
-        if id_mode == IdMappingMode.PRESERVE_IDS:
+        if not clean_id or id_mode == IdMappingMode.PRESERVE_IDS:
             return clean_id
         if id_mode == IdMappingMode.REGISTER_LOADED_IDS:
             if clean_id:

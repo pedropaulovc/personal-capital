@@ -1173,10 +1173,10 @@ def test_empower_client_factories_and_validation(
 
     live_prof = parse_user_profile(
         {
-            "username": "user@example.test",
+            "username": "legacy-login-id",
             "realName": {"firstName": "Alex", "lastName": "Rivera", "middleName": "J"},
             "contacts": [
-                {"id": 1, "type": "PHONE", "primary": True, "value": "(555) 010-0100"},
+                {"id": 1, "type": "PHONE", "primary": False, "value": "(555) 010-0100"},
                 {"id": 2, "type": "EMAIL", "primary": True, "value": "user@example.test"},
             ],
         },
@@ -1188,8 +1188,36 @@ def test_empower_client_factories_and_validation(
     assert live_prof.phone == "(555) 010-0100"
     assert live_prof.email == "user@example.test"
 
+    # ProfileService.get_user_profile reads spHeader.userGuid end-to-end
+    hdr_prof_tr = ReplayTransport(
+        stub_handler=lambda req: HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=json.dumps(
+                {
+                    "spHeader": {"success": True, "userGuid": "hdr-guid-99"},
+                    "spData": {"realName": {"firstName": "Sam"}},
+                }
+            ),
+            url=req.url,
+        )
+    )
+    with EmpowerClient(hdr_prof_tr) as hdr_prof_client:
+        svc_prof = hdr_prof_client.profile.get_user_profile()
+        assert svc_prof.user_guid == "hdr-guid-99"
+        assert svc_prof.first_name == "Sam"
+
     live_devs = parse_bound_devices(
-        {"devices": [{"deviceId": "d-9", "deviceName": "Laptop", "lastLogin": 1734566400000}]}
+        {
+            "devices": [
+                {
+                    "deviceId": "d-9",
+                    "deviceName": "Laptop",
+                    "lastLoginDate": 0,
+                    "lastLogin": 1734566400000,
+                }
+            ]
+        }
     )
     assert live_devs[0].last_used_at == datetime(2024, 12, 19, tzinfo=UTC)
     lc_quotes = parse_quotes_snapshot(
