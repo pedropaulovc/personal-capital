@@ -7,6 +7,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
+import pytest
+
 from personal_capital.enums import (
     CassetteMode,
     CookieIsolation,
@@ -16,6 +18,7 @@ from personal_capital.enums import (
     PacingSafetyGate,
     PayloadEncoding,
 )
+from personal_capital.exceptions import EmpowerNetworkError
 from personal_capital.pacing import PacingController
 from personal_capital.rpc import RpcClient
 from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
@@ -30,8 +33,10 @@ class _LocalTestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         assert self.headers.get("Origin") is None
+        probe = self.headers.get("X-Custom-Probe") or ""
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
+        self.send_header("X-Echo-Probe", probe)
         self.send_header("Set-Cookie", "JSESSIONID=unauth-landing-cookie; Path=/")
         self.end_headers()
         self.wfile.write(b"<html><script>window.csrf = 'abc-123';</script></html>")
@@ -91,6 +96,13 @@ def test_curl_cffi_transport_headers_cookies_and_isolated_get() -> None:
         assert len(exported) == 1
         assert exported[0].value == "authenticated-session-xyz"
         assert exported[0].expires_epoch == 1999999999
+
+        # Direct fetch_isolated_get forwards custom headers without mutating main cookie jar
+        isolated_resp = transport.fetch_isolated_get(
+            f"http://127.0.0.1:{port}/page/login/goHome",
+            headers={"X-Custom-Probe": "probe-42"},
+        )
+        assert isolated_resp.header("X-Echo-Probe") == "probe-42"
 
         # POST carries Origin, Referer, and preserved JSESSIONID
         resp = transport.send(
@@ -195,7 +207,18 @@ def test_playwright_fetch_transport_and_raw_json_rpc() -> None:
     remaining = pw_transport.export_cookies()
     assert [c.name for c in remaining] == ["other"]
 
-    # Unauthenticated context (even with third-party cookies) uses credentialsMode="include"
+    # Unauthenticated context (even with Empower non-session bootstrap cookies like cf_clearance)
+    # uses credentialsMode="include" so Set-Cookie: JSESSIONID is accepted on landing GET
+    fake_page.context.add_cookies(
+        [
+            {
+                "name": "cf_clearance",
+                "value": "bootstrap-token",
+                "domain": ".empower-retirement.com",
+                "path": "/",
+            }
+        ]
+    )
     pw_transport.send(
         HttpRequest(
             method=HttpMethod.GET,
@@ -205,6 +228,35 @@ def test_playwright_fetch_transport_and_raw_json_rpc() -> None:
         )
     )
     assert fake_page.last_eval_args["credentialsMode"] == "include"
+
+    # Localhost JSESSIONID also isolates custom/localhost landing GETs
+    fake_page.context.add_cookies(
+        [{"name": "JSESSIONID", "value": "local-sid", "domain": "127.0.0.1", "path": "/"}]
+    )
+    pw_transport.send(
+        HttpRequest(
+            method=HttpMethod.GET,
+            url="http://127.0.0.1:8080/page/login/goHome",
+            encoding=PayloadEncoding.EMPTY,
+            cookie_isolation=CookieIsolation.ISOLATED_IF_AUTHENTICATED,
+        )
+    )
+    assert fake_page.last_eval_args["credentialsMode"] == "omit"
+
+    # Disconnected context throwing in cookies() is wrapped in EmpowerNetworkError
+    def _raise_closed() -> list[dict[str, Any]]:
+        raise RuntimeError("Target page, context or browser has been closed")
+
+    fake_page.context.cookies = _raise_closed  # type: ignore[method-assign]
+    with pytest.raises(EmpowerNetworkError, match="Target page"):
+        pw_transport.send(
+            HttpRequest(
+                method=HttpMethod.GET,
+                url="https://pc-api.empower-retirement.com/page/login/goHome",
+                encoding=PayloadEncoding.EMPTY,
+                cookie_isolation=CookieIsolation.ISOLATED_IF_AUTHENTICATED,
+            )
+        )
     pw_transport.close()
 
     # Unopened PlaywrightFetchTransport.clear_cookies() must be a safe no-op (no browser launch)

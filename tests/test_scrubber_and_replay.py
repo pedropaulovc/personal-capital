@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from personal_capital.enums import CassetteMode, HttpMethod, PayloadEncoding
-from personal_capital.exceptions import CassetteMissError
-from personal_capital.scrubber import CassetteStore, FixtureScrubber
+from personal_capital.enums import CassetteMode, HttpMethod, IdMappingMode, PayloadEncoding
+from personal_capital.exceptions import CassetteMissError, EmpowerConfigurationError
+from personal_capital.scrubber import CassetteStore, FixtureScrubber, compute_cassette_key
 from personal_capital.transport.protocol import CookieRecord, HttpRequest, HttpResponse
 from personal_capital.transport.replay_transport import ReplayTransport
 
@@ -215,51 +215,125 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
     with pytest.raises(CassetteMissError):
         offline.send(missing_req)
 
-    # Second RECORD_ONCE process: reserves synthetic IDs from userAccountIds & balances maps,
-    # avoids remapping synthetic 100002 -> 100001, and never overwrites existing cassettes
+    # Second RECORD_ONCE process: pre-registers synthetic IDs from existing cassettes on disk,
+    # separately tests userAccountIds (100002) and balances (100003), preserves synthetic IDs
+    # under REMAP_IDS, and honors RECORD_ONCE keep-existing without poisoning _account_id_map.
     second_store = CassetteStore(cassette_dir)
-    # Record 2 real accounts in second_store so real 6667890 maps to synthetic 100002
-    second_store.scrubber.scrub_value(
-        [{"userAccountId": 5551234}, {"userAccountId": 6667890}],
+    # peek_record_key seeds existing 100001 from disk without mutating _account_id_map
+    peek_before = second_store.scrubber.snapshot_state()
+    _ = second_store.peek_record_key(
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/invest/getHoldings",
+        payload={"userAccountIds": "[6667890]"},
     )
+    after_seed = second_store.scrubber.snapshot_state()
+    assert after_seed[0] == {}  # _account_id_map stayed unmutated
+    assert "100001" in after_seed[1]  # seeded from Process 1's cassette on disk
+    _ = peek_before
+
+    # Real 6667890 gets 100002 (registered only via request_payload userAccountIds; empty spData)
     second_store.save(
         method="POST",
-        url="https://pc-api.empower-retirement.com/api/account/getHistories",
+        url="https://pc-api.empower-retirement.com/api/invest/getQuotes",
         request_payload={"userAccountIds": "[6667890]"},
         status_code=200,
         response_headers={"Content-Type": "application/json"},
-        response_body='{"spHeader":{"success":true},"spData":{"histories":[{"balances":{"6667890":99.0,"6667890Annotation":"STALE"}}]}}',
-    )
-    # Fresh RECORD_ONCE session loads cassette -> reserves 100002 -> allocates 100003 for new ID
-    third_store = CassetteStore(cassette_dir)
-    third_live = CountingLiveTransport(
-        HttpResponse(
-            status_code=200,
-            headers={"Content-Type": "application/json"},
-            text='{"spHeader":{"success":true},"spData":{"accounts":[{"userAccountId":7778889}]}}',
-            url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts",
-        )
-    )
-    third_rec = ReplayTransport(
+        response_body='{"spHeader":{"success":true},"spData":{}}',
         mode=CassetteMode.RECORD_ONCE,
-        store=third_store,
-        inner=third_live,
     )
-    cached_hist = third_rec.send(
-        HttpRequest(
-            method=HttpMethod.POST,
-            url="https://pc-api.empower-retirement.com/api/account/getHistories",
-            payload={"userAccountIds": "[100002]"},
-        )
+    # Real 7771234 gets 100003 (registered only via response balances map)
+    hist_entry = second_store.save(
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/account/getHistories",
+        request_payload={},
+        status_code=200,
+        response_headers={"Content-Type": "application/json"},
+        response_body='{"spHeader":{"success":true},"spData":{"histories":[{"balances":{"7771234":99.0,"7771234Annotation":"STALE"}}]}}',
+        mode=CassetteMode.RECORD_ONCE,
     )
-    assert "100002" in cached_hist.text
-    assert third_live.calls == 0
 
-    third_rec.send(
-        HttpRequest(
-            method=HttpMethod.POST,
-            url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts",
-        )
+    # Fresh third store: pre-seeds 100001, 100002 (from userAccountIds), and 100003 (from balances)
+    third_store = CassetteStore(cassette_dir)
+    # RECORD_ONCE save against pre-existing key keeps original body and rolls back speculative IDs
+    kept = third_store.save(
+        key=hist_entry.key,
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/account/getHistories",
+        request_payload={"userAccountIds": "[8889999]"},
+        status_code=200,
+        response_headers={"Content-Type": "application/json"},
+        response_body='{"spHeader":{"success":true},"spData":{"overwritten":true}}',
+        mode=CassetteMode.RECORD_ONCE,
     )
-    assert third_live.calls == 1
-    assert third_store.scrubber.scrub_value(7778889, field_name="userAccountId") == 100003
+    assert "overwritten" not in kept.response_body
+    assert "100003" in kept.response_body
+    # 8889999 was NOT poisoned into third_store's ID map by the skipped RECORD_ONCE save
+    assert (
+        third_store.scrubber.scrub_value(
+            8889999,
+            field_name="userAccountId",
+            id_mode=IdMappingMode.PEEK_EXISTING_IDS,
+        )
+        == 8889999
+    )
+
+    # REMAP_IDS preserves already-assigned synthetic IDs 100002 and 100003 and allocates 100004 next
+    assert (
+        third_store.scrubber.scrub_value(
+            100002,
+            field_name="userAccountId",
+            id_mode=IdMappingMode.REMAP_IDS,
+        )
+        == 100002
+    )
+    assert (
+        third_store.scrubber.scrub_value(
+            100003,
+            field_name="userAccountId",
+            id_mode=IdMappingMode.REMAP_IDS,
+        )
+        == 100003
+    )
+    assert (
+        third_store.scrubber.scrub_value(
+            9990001,
+            field_name="userAccountId",
+            id_mode=IdMappingMode.REMAP_IDS,
+        )
+        == 100004
+    )
+
+    # PRESERVE_IDS strips surrounding whitespace on string IDs; custom scrubber works in replay_key
+    custom_scrubber = FixtureScrubber()
+    assert (
+        custom_scrubber.scrub_value(
+            "  100002  ",
+            field_name="userAccountId",
+            id_mode=IdMappingMode.PRESERVE_IDS,
+        )
+        == "100002"
+    )
+    custom_store = CassetteStore(cassette_dir, scrubber=custom_scrubber)
+    assert custom_store.replay_key(
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/invest/getQuotes",
+        payload={"userAccountIds": "[ 100002 ]"},
+    ) == compute_cassette_key(
+        method="POST",
+        url="https://pc-api.empower-retirement.com/api/invest/getQuotes",
+        payload={"userAccountIds": "[100002]"},
+        scrubber=custom_scrubber,
+    )
+
+    # Non-recording modes are rejected by CassetteStore.save
+    for invalid_mode in (CassetteMode.REPLAY_ONLY, CassetteMode.PASSTHROUGH):
+        with pytest.raises(EmpowerConfigurationError, match="RECORD_ONCE or RECORD_OVERWRITE"):
+            third_store.save(
+                method="POST",
+                url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+                request_payload={},
+                status_code=200,
+                response_headers={},
+                response_body="{}",
+                mode=invalid_mode,
+            )

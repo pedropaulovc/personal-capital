@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import is_obj_list, is_obj_tuple, is_str_dict
 from personal_capital.enums import CassetteMode, IdMappingMode, ScrubScope
+from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.telemetry import NORMALIZED_SENSITIVE_KEYS, normalize_field_key, redact_text
 
 if TYPE_CHECKING:
@@ -281,17 +282,18 @@ class FixtureScrubber:
         # IdMappingMode.REMAP_IDS
         if clean in assigned_set and _is_ascii_digits(clean):
             mapped = int(clean)
-        else:
-            existing = table.get(clean)
-            if existing is not None:
-                mapped = existing
-            else:
-                while str(next_id) in assigned_set:
-                    next_id += 1
-                mapped = next_id
-                next_id += 1
-                table[clean] = mapped
-                assigned_set.add(str(mapped))
+            return (str(mapped) if isinstance(value, str) else mapped), next_id
+
+        existing = table.get(clean)
+        if existing is not None:
+            return (str(existing) if isinstance(value, str) else existing), next_id
+
+        while str(next_id) in assigned_set:
+            next_id += 1
+        mapped = next_id
+        next_id += 1
+        table[clean] = mapped
+        assigned_set.add(str(mapped))
         return (str(mapped) if isinstance(value, str) else mapped), next_id
 
     def _resolve_person_id(self, clean_id: str, *, id_mode: IdMappingMode) -> str:
@@ -322,18 +324,148 @@ class FixtureScrubber:
         self._assigned_person_ids.add(assigned)
         return assigned
 
+    def snapshot_state(
+        self,
+    ) -> tuple[
+        dict[str, int],
+        set[str],
+        int,
+        dict[str, int],
+        set[str],
+        int,
+        dict[str, str],
+        set[str],
+        int,
+    ]:
+        """Capture a point-in-time snapshot of all in-memory ID mapping tables."""
+        return (
+            dict(self._account_id_map),
+            set(self._assigned_account_ids),
+            self._next_account_id,
+            dict(self._txn_id_map),
+            set(self._assigned_txn_ids),
+            self._next_txn_id,
+            dict(self._person_id_map),
+            set(self._assigned_person_ids),
+            self._next_person_seq,
+        )
+
+    def restore_state(
+        self,
+        snapshot: tuple[
+            dict[str, int],
+            set[str],
+            int,
+            dict[str, int],
+            set[str],
+            int,
+            dict[str, str],
+            set[str],
+            int,
+        ],
+    ) -> None:
+        """Restore in-memory ID mapping tables from a prior snapshot."""
+        (
+            acct_map,
+            acct_set,
+            next_acct,
+            txn_map,
+            txn_set,
+            next_txn,
+            person_map,
+            person_set,
+            next_person,
+        ) = snapshot
+        self._account_id_map = dict(acct_map)
+        self._assigned_account_ids = set(acct_set)
+        self._next_account_id = next_acct
+        self._txn_id_map = dict(txn_map)
+        self._assigned_txn_ids = set(txn_set)
+        self._next_txn_id = next_txn
+        self._person_id_map = dict(person_map)
+        self._assigned_person_ids = set(person_set)
+        self._next_person_seq = next_person
+
     def register_loaded_synthetic_ids(
         self,
         value: Any,
         *,
         scope: ScrubScope = ScrubScope.RESPONSE,
     ) -> None:
-        """Reserve already-scrubbed synthetic IDs loaded from cached cassettes."""
-        self.scrub_value(
-            value,
-            scope=scope,
-            id_mode=IdMappingMode.REGISTER_LOADED_IDS,
-        )
+        """Reserve already-scrubbed synthetic IDs without allocating copies or running regexes."""
+        _ = scope
+        self._walk_register_ids(value)
+
+    def _walk_register_ids(
+        self,
+        value: Any,
+        *,
+        field_name: str = "",
+        parent_field: str = "",
+    ) -> None:
+        if value is None or isinstance(value, bool):
+            return
+
+        norm_field = normalize_field_key(field_name)
+        if norm_field in _ID_FIELDS_ACCOUNT and isinstance(value, (int, str)):
+            self._resolve_account_id(value, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            return
+
+        if norm_field == "useraccountids":
+            self._register_account_ids_field(value)
+            return
+
+        if norm_field in _ID_FIELDS_TRANSACTION and isinstance(value, (int, str)):
+            self._resolve_txn_id(value, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            return
+
+        if norm_field in _ID_FIELDS_PERSON and isinstance(value, (int, str)):
+            self._resolve_person_id(str(value).strip(), id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            return
+
+        if is_str_dict(value):
+            for raw_key, raw_val in value.items():
+                key_str = str(raw_key)
+                if parent_field == "balances":
+                    self._scrub_balance_map_key(key_str, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+                self._walk_register_ids(raw_val, field_name=key_str, parent_field=norm_field)
+            return
+
+        if is_obj_list(value) or is_obj_tuple(value):
+            for item in value:
+                self._walk_register_ids(item, field_name=field_name, parent_field=norm_field)
+
+    def _register_account_ids_field(self, value: Any) -> None:
+        if is_obj_list(value) or is_obj_tuple(value):
+            for item in value:
+                self._walk_register_ids(item, field_name="userAccountId")
+            return
+        if isinstance(value, int):
+            self._resolve_account_id(value, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            return
+        if not isinstance(value, str):
+            return
+
+        stripped = value.strip()
+        if not stripped:
+            return
+        if stripped.startswith("["):
+            try:
+                parsed: object = json.loads(stripped)
+            except json.JSONDecodeError:
+                return
+            if is_obj_list(parsed):
+                for item in parsed:
+                    self._walk_register_ids(item, field_name="userAccountId")
+            return
+        if "," in stripped:
+            parts = [part.strip() for part in stripped.split(",") if part.strip()]
+            if parts and all(_is_ascii_digits(part) for part in parts):
+                for part in parts:
+                    self._resolve_account_id(part, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+            return
+        if _is_ascii_digits(stripped):
+            self._resolve_account_id(stripped, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
 
 
 _STATELESS_KEY_SCRUBBER = FixtureScrubber()
@@ -407,6 +539,7 @@ class CassetteStore:
     def __init__(self, directory: Path, *, scrubber: FixtureScrubber | None = None) -> None:
         self._directory = directory
         self._scrubber = scrubber if scrubber is not None else FixtureScrubber()
+        self._seeded_files: set[Path] = set()
 
     @property
     def directory(self) -> Path:
@@ -419,8 +552,29 @@ class CassetteStore:
     def path_for_key(self, key: str) -> Path:
         return self._directory / f"{key}.json"
 
+    def _seed_existing_cassettes(self) -> None:
+        if not self._directory.is_dir():
+            return
+        for candidate in sorted(self._directory.glob("*.json")):
+            if candidate in self._seeded_files:
+                continue
+            self._seeded_files.add(candidate)
+            try:
+                decoded: object = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not is_str_dict(decoded):
+                continue
+            req_raw = decoded.get("request_payload")
+            if is_str_dict(req_raw):
+                self._scrubber.register_loaded_synthetic_ids(req_raw, scope=ScrubScope.REQUEST)
+            resp_raw = decoded.get("response_json")
+            if resp_raw is not None:
+                self._scrubber.register_loaded_synthetic_ids(resp_raw, scope=ScrubScope.RESPONSE)
+
     def scrub_request_payload(self, payload: dict[str, Any] | None) -> dict[str, Any]:
         """Scrub a request payload using the store's in-memory relational ID mapper."""
+        self._seed_existing_cassettes()
         scrubbed = self._scrubber.scrub_value(
             payload or {},
             scope=ScrubScope.REQUEST,
@@ -436,6 +590,7 @@ class CassetteStore:
         payload: dict[str, Any] | None = None,
     ) -> str:
         """Compute a read-only cache lookup key without mutating scrubber ID maps."""
+        self._seed_existing_cassettes()
         peeked = self._scrubber.scrub_value(
             payload or {},
             scope=ScrubScope.REQUEST,
@@ -507,6 +662,7 @@ class CassetteStore:
         headers = {k: str(v) for k, v in headers_raw.items()} if is_str_dict(headers_raw) else {}
         req_raw = decoded.get("request_payload")
         req_payload: dict[str, Any] = dict(req_raw) if is_str_dict(req_raw) else {}
+        self._seeded_files.add(target)
         self._scrubber.register_loaded_synthetic_ids(req_payload, scope=ScrubScope.REQUEST)
         if response_json is not None:
             self._scrubber.register_loaded_synthetic_ids(response_json, scope=ScrubScope.RESPONSE)
@@ -532,8 +688,22 @@ class CassetteStore:
         response_body: str,
         mode: CassetteMode = CassetteMode.RECORD_OVERWRITE,
     ) -> CassetteEntry:
+        if mode not in (CassetteMode.RECORD_ONCE, CassetteMode.RECORD_OVERWRITE):
+            raise EmpowerConfigurationError(
+                "CassetteStore.save requires RECORD_ONCE or RECORD_OVERWRITE mode; "
+                f"got {mode.value!r}."
+            )
         self._directory.mkdir(parents=True, exist_ok=True)
+        self._seed_existing_cassettes()
+        if mode == CassetteMode.RECORD_ONCE and key is not None:
+            explicit_target = self.path_for_key(key)
+            if explicit_target.exists():
+                existing = self.load(key)
+                if existing is not None:
+                    return existing
+
         clean_url = redact_text(url)
+        prior_scrubber_state = self._scrubber.snapshot_state()
         scrubbed_payload_dict = self.scrub_request_payload(request_payload)
         resolved_key = (
             key
@@ -546,9 +716,11 @@ class CassetteStore:
         )
         target = self.path_for_key(resolved_key)
         if mode == CassetteMode.RECORD_ONCE and target.exists():
+            self._scrubber.restore_state(prior_scrubber_state)
             existing = self.load(resolved_key)
             if existing is not None:
                 return existing
+            scrubbed_payload_dict = self.scrub_request_payload(request_payload)
         scrubbed_headers: dict[str, str] = {}
         for h_key, h_val in response_headers.items():
             if normalize_field_key(h_key) in ("setcookie", "cfray"):
@@ -580,6 +752,7 @@ class CassetteStore:
             record["response_body"] = scrubbed_body
 
         target.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        self._seeded_files.add(target)
         return CassetteEntry(
             key=resolved_key,
             method=method.upper(),

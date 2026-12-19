@@ -168,3 +168,7 @@ def test_unexpected_html_on_200_rpc_trips_breaker() -> None:
         resp_202,
         url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
     )
+    breaker_202 = CircuitBreaker(wall_clock=lambda: 2000.0)
+    with pytest.raises(EmpowerRpcError, match="unexpected HTML"):
+        breaker_202.inspect_rpc_response("/newaccount/getAccounts2", resp_202)
+    assert breaker_202.snapshot().reason == CircuitTripReason.UNEXPECTED_HTML_CHALLENGE

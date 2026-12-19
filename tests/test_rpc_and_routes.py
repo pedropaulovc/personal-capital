@@ -26,6 +26,8 @@ from personal_capital.transport.protocol import HttpRequest, HttpResponse
 from personal_capital.transport.replay_transport import ReplayTransport
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from _pytest.capture import CaptureFixture
 
 
@@ -147,13 +149,27 @@ def test_rpc_maps_session_expired_and_migration_errors() -> None:
     assert "MYERIRA" in mig_exc.value.destination_url
 
 
-def test_unknown_route_policy_blocking() -> None:
+def test_unknown_route_policy_blocking(tmp_path: Path) -> None:
+    from personal_capital.enums import CassetteMode
+    from personal_capital.exceptions import CassetteMissError
+    from personal_capital.scrubber import CassetteStore
+
     rpc = RpcClient(
         ReplayTransport(),
         unknown_route_policy=UnknownRoutePolicy.BLOCK_UNCATALOGED,
     )
     with pytest.raises(MutationBlockedError):
         rpc.call("/experimental/brandNewEndpoint")
+
+    # CassetteMissError flows cleanly through RpcClient telemetry error recording
+    miss_rpc = RpcClient(
+        ReplayTransport(
+            mode=CassetteMode.REPLAY_ONLY,
+            store=CassetteStore(tmp_path / "empty_cassettes"),
+        )
+    )
+    with pytest.raises(CassetteMissError):
+        miss_rpc.call("/newaccount/getAccounts2")
 
 
 def test_cli_routes_and_mcp_routes_tool(capsys: CaptureFixture[str]) -> None:

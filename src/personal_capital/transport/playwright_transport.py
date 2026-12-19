@@ -84,6 +84,38 @@ def _extract_empower_cookie_domains(ctx: Any) -> set[str]:
     return empower_domains
 
 
+def _resolve_fetch_credentials_mode(ctx: Any, request: HttpRequest) -> str:
+    if (
+        request.method != HttpMethod.GET
+        or request.cookie_isolation != CookieIsolation.ISOLATED_IF_AUTHENTICATED
+    ):
+        return "include"
+
+    target_host = (urlparse(request.url).hostname or "").strip().lower().lstrip(".")
+    target_is_empower = target_host in (
+        "empower-retirement.com",
+        "personalcapital.com",
+    ) or target_host.endswith((".empower-retirement.com", ".personalcapital.com"))
+
+    raw_cookies: list[dict[str, Any]] = list(ctx.cookies())
+    for item in raw_cookies:
+        name = str(item.get("name") or "").strip().upper()
+        if name != "JSESSIONID":
+            continue
+        value = str(item.get("value") or "").strip()
+        if not value:
+            continue
+        dom = str(item.get("domain") or "").strip().lstrip(".").lower()
+        if dom and (target_host == dom or target_host.endswith(f".{dom}")):
+            return "omit"
+        if target_is_empower and (
+            dom in ("empower-retirement.com", "personalcapital.com")
+            or dom.endswith((".empower-retirement.com", ".personalcapital.com"))
+        ):
+            return "omit"
+    return "include"
+
+
 class PlaywrightFetchTransport:
     """Executes HTTP calls via window.fetch inside a headed Playwright browser context.
 
@@ -194,14 +226,8 @@ class PlaywrightFetchTransport:
         page: Any = self._ensure_page()
         headers = dict(request.headers)
         body_str = _serialize_fetch_body(request, headers)
-        credentials_mode = (
-            "omit"
-            if request.method == HttpMethod.GET
-            and request.cookie_isolation == CookieIsolation.ISOLATED_IF_AUTHENTICATED
-            and bool(_extract_empower_cookie_domains(page.context))
-            else "include"
-        )
         try:
+            credentials_mode = _resolve_fetch_credentials_mode(page.context, request)
             result: Any = page.evaluate(
                 _IN_PAGE_FETCH_JS,
                 {
