@@ -92,10 +92,16 @@ class FixtureScrubber:
             return _TEXT_PII_FIELDS[norm_field]
 
         if norm_field in _ID_FIELDS_ACCOUNT and isinstance(value, (int, str)):
+            clean_val = str(value).strip()
             if id_mode == IdMappingMode.PRESERVE_IDS:
-                return value
+                return clean_val if isinstance(value, str) else value
+            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
+                peeked = self._account_id_map.get(clean_val)
+                if peeked is not None:
+                    return str(peeked) if isinstance(value, str) else peeked
+                return clean_val if isinstance(value, str) else value
             mapped = self._map_int_id(
-                str(value).strip(),
+                clean_val,
                 self._account_id_map,
                 self._assigned_account_ids,
                 base=100000,
@@ -106,10 +112,16 @@ class FixtureScrubber:
             return self._scrub_account_ids_field(value, scope=scope, id_mode=id_mode)
 
         if norm_field in _ID_FIELDS_TRANSACTION and isinstance(value, (int, str)):
+            clean_val = str(value).strip()
             if id_mode == IdMappingMode.PRESERVE_IDS:
-                return value
+                return clean_val if isinstance(value, str) else value
+            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
+                peeked = self._txn_id_map.get(clean_val)
+                if peeked is not None:
+                    return str(peeked) if isinstance(value, str) else peeked
+                return clean_val if isinstance(value, str) else value
             mapped = self._map_int_id(
-                str(value).strip(),
+                clean_val,
                 self._txn_id_map,
                 self._assigned_txn_ids,
                 base=900000,
@@ -117,9 +129,12 @@ class FixtureScrubber:
             return str(mapped) if isinstance(value, str) else mapped
 
         if norm_field in _ID_FIELDS_PERSON and isinstance(value, (int, str)):
+            clean_val = str(value).strip()
             if id_mode == IdMappingMode.PRESERVE_IDS:
-                return value
-            return self._map_person_id(str(value).strip())
+                return clean_val
+            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
+                return self._person_id_map.get(clean_val, clean_val)
+            return self._map_person_id(clean_val)
 
         if is_str_dict(value):
             return self._scrub_dict(
@@ -166,6 +181,8 @@ class FixtureScrubber:
         if isinstance(value, int):
             if id_mode == IdMappingMode.PRESERVE_IDS:
                 return value
+            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
+                return self._account_id_map.get(str(value), value)
             return self._map_int_id(
                 str(value),
                 self._account_id_map,
@@ -199,6 +216,8 @@ class FixtureScrubber:
             if parts and all(part.isdigit() for part in parts):
                 if id_mode == IdMappingMode.PRESERVE_IDS:
                     return ",".join(parts)
+                if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
+                    return ",".join(str(self._account_id_map.get(p, p)) for p in parts)
                 mapped_parts = [
                     str(
                         self._map_int_id(
@@ -214,6 +233,8 @@ class FixtureScrubber:
         if stripped.isdigit():
             if id_mode == IdMappingMode.PRESERVE_IDS:
                 return stripped
+            if id_mode == IdMappingMode.PEEK_EXISTING_IDS:
+                return str(self._account_id_map.get(stripped, stripped))
             return str(
                 self._map_int_id(
                     stripped,
@@ -296,6 +317,8 @@ class FixtureScrubber:
         if existing is not None:
             return existing
         assigned = base + len(table) + 1
+        while str(assigned) in assigned_set:
+            assigned += 1
         table[raw_id] = assigned
         assigned_set.add(str(assigned))
         return assigned
@@ -306,32 +329,67 @@ class FixtureScrubber:
         existing = self._person_id_map.get(raw_id)
         if existing is not None:
             return existing
-        assigned = f"person-{len(self._person_id_map) + 1:03d}"
+        seq = len(self._person_id_map) + 1
+        assigned = f"person-{seq:03d}"
+        while assigned in self._assigned_person_ids:
+            seq += 1
+            assigned = f"person-{seq:03d}"
         self._person_id_map[raw_id] = assigned
         self._assigned_person_ids.add(assigned)
         return assigned
+
+    def register_loaded_synthetic_ids(self, value: Any, *, field_name: str = "") -> None:
+        """Reserve already-scrubbed synthetic IDs loaded from cached cassettes."""
+        norm = normalize_field_key(field_name)
+        if (
+            norm in _ID_FIELDS_ACCOUNT
+            and isinstance(value, (int, str))
+            and not isinstance(value, bool)
+        ):
+            clean = str(value).strip()
+            if clean.isdigit():
+                self._assigned_account_ids.add(clean)
+            return
+        if (
+            norm in _ID_FIELDS_TRANSACTION
+            and isinstance(value, (int, str))
+            and not isinstance(value, bool)
+        ):
+            clean = str(value).strip()
+            if clean.isdigit():
+                self._assigned_txn_ids.add(clean)
+            return
+        if (
+            norm in _ID_FIELDS_PERSON
+            and isinstance(value, (int, str))
+            and not isinstance(value, bool)
+        ):
+            clean = str(value).strip()
+            if clean:
+                self._assigned_person_ids.add(clean)
+            return
+        if is_str_dict(value):
+            for k, v in value.items():
+                self.register_loaded_synthetic_ids(v, field_name=str(k))
+            return
+        if is_obj_list(value) or is_obj_tuple(value):
+            for item in value:
+                self.register_loaded_synthetic_ids(item, field_name=field_name)
 
 
 _STATELESS_KEY_SCRUBBER = FixtureScrubber()
 
 
-def compute_cassette_key(
+def _hash_normalized_payload(
     *,
     method: str,
     url: str,
-    payload: dict[str, Any] | None = None,
+    normalized_payload: dict[str, Any] | None,
 ) -> str:
-    """Compute a bounded deterministic lookup key ignoring volatile auth/credential fields."""
     clean_url = redact_text(url)
     stable_payload: dict[str, Any] = {}
-    if payload is not None:
-        normalized = _STATELESS_KEY_SCRUBBER.scrub_value(
-            payload,
-            scope=ScrubScope.REQUEST,
-            id_mode=IdMappingMode.PRESERVE_IDS,
-        )
-        source_map = normalized if is_str_dict(normalized) else payload
-        for k, v in sorted(source_map.items()):
+    if normalized_payload is not None:
+        for k, v in sorted(normalized_payload.items()):
             if normalize_field_key(k) in ("csrf", "lastserverchangeid", "apiclient"):
                 continue
             stable_payload[k] = v
@@ -345,6 +403,30 @@ def compute_cassette_key(
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", clean_url.split("://")[-1]).strip("_")
     bounded_slug = slug[:_MAX_SLUG_LENGTH].rstrip("_")
     return f"{method.upper()}_{bounded_slug}_{short_hash}"
+
+
+def compute_cassette_key(
+    *,
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    scrubber: FixtureScrubber | None = None,
+) -> str:
+    """Compute a bounded deterministic lookup key ignoring volatile auth/credential fields."""
+    active_scrubber = scrubber if scrubber is not None else _STATELESS_KEY_SCRUBBER
+    normalized_dict: dict[str, Any] | None = None
+    if payload is not None:
+        normalized = active_scrubber.scrub_value(
+            payload,
+            scope=ScrubScope.REQUEST,
+            id_mode=IdMappingMode.PRESERVE_IDS,
+        )
+        normalized_dict = dict(normalized) if is_str_dict(normalized) else dict(payload)
+    return _hash_normalized_payload(
+        method=method,
+        url=url,
+        normalized_payload=normalized_dict,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +469,26 @@ class CassetteStore:
         )
         return dict(scrubbed) if is_str_dict(scrubbed) else {}
 
+    def peek_record_key(
+        self,
+        *,
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None = None,
+    ) -> str:
+        """Compute a read-only cache lookup key without mutating scrubber ID maps."""
+        peeked = self._scrubber.scrub_value(
+            payload or {},
+            scope=ScrubScope.REQUEST,
+            id_mode=IdMappingMode.PEEK_EXISTING_IDS,
+        )
+        peeked_dict = dict(peeked) if is_str_dict(peeked) else {}
+        return _hash_normalized_payload(
+            method=method,
+            url=url,
+            normalized_payload=peeked_dict,
+        )
+
     def record_key(
         self,
         *,
@@ -396,7 +498,11 @@ class CassetteStore:
     ) -> str:
         """Compute cassette key for live recording by scrubbing real IDs to synthetic IDs."""
         scrubbed_payload = self.scrub_request_payload(payload)
-        return compute_cassette_key(method=method, url=url, payload=scrubbed_payload)
+        return _hash_normalized_payload(
+            method=method,
+            url=url,
+            normalized_payload=scrubbed_payload,
+        )
 
     def replay_key(
         self,
@@ -406,7 +512,12 @@ class CassetteStore:
         payload: dict[str, Any] | None = None,
     ) -> str:
         """Compute cassette key for offline REPLAY_ONLY where payloads carry synthetic IDs."""
-        return compute_cassette_key(method=method, url=url, payload=payload)
+        return compute_cassette_key(
+            method=method,
+            url=url,
+            payload=payload,
+            scrubber=self._scrubber,
+        )
 
     def load(self, key: str) -> CassetteEntry | None:
         target = self.path_for_key(key)
@@ -437,6 +548,9 @@ class CassetteStore:
         headers = {k: str(v) for k, v in headers_raw.items()} if is_str_dict(headers_raw) else {}
         req_raw = decoded.get("request_payload")
         req_payload: dict[str, Any] = dict(req_raw) if is_str_dict(req_raw) else {}
+        self._scrubber.register_loaded_synthetic_ids(req_payload)
+        if response_json is not None:
+            self._scrubber.register_loaded_synthetic_ids(response_json)
         return CassetteEntry(
             key=str(decoded.get("key", key)),
             method=str(decoded.get("method", "POST")),
@@ -450,7 +564,7 @@ class CassetteStore:
     def save(
         self,
         *,
-        key: str,
+        key: str | None = None,
         method: str,
         url: str,
         request_payload: dict[str, Any] | None,
@@ -461,6 +575,15 @@ class CassetteStore:
         self._directory.mkdir(parents=True, exist_ok=True)
         clean_url = redact_text(url)
         scrubbed_payload_dict = self.scrub_request_payload(request_payload)
+        resolved_key = (
+            key
+            if key is not None
+            else _hash_normalized_payload(
+                method=method,
+                url=url,
+                normalized_payload=scrubbed_payload_dict,
+            )
+        )
         scrubbed_headers: dict[str, str] = {}
         for h_key, h_val in response_headers.items():
             if normalize_field_key(h_key) in ("setcookie", "cfray"):
@@ -479,7 +602,7 @@ class CassetteStore:
             scrubbed_body = json.dumps(response_json)
 
         record: dict[str, Any] = {
-            "key": key,
+            "key": resolved_key,
             "method": method.upper(),
             "url": clean_url,
             "request_payload": scrubbed_payload_dict,
@@ -491,10 +614,10 @@ class CassetteStore:
         if response_json is None:
             record["response_body"] = scrubbed_body
 
-        target = self.path_for_key(key)
+        target = self.path_for_key(resolved_key)
         target.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return CassetteEntry(
-            key=key,
+            key=resolved_key,
             method=method.upper(),
             url=clean_url,
             request_payload=scrubbed_payload_dict,

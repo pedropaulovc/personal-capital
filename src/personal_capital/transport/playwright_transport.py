@@ -12,7 +12,9 @@ from urllib.parse import urlparse
 from personal_capital._typing import is_str_dict
 from personal_capital.enums import (
     ContextOwnership,
+    CookieIsolation,
     CookieSecurity,
+    HttpMethod,
     PayloadEncoding,
     TransportKind,
 )
@@ -35,7 +37,7 @@ async (args) => {
         const init = {
             method: args.method,
             headers: args.headers,
-            credentials: 'include',
+            credentials: args.credentialsMode,
             cache: 'no-store',
             signal: controller.signal,
         };
@@ -179,6 +181,12 @@ class PlaywrightFetchTransport:
         page: Any = self._ensure_page()
         headers = dict(request.headers)
         body_str = _serialize_fetch_body(request, headers)
+        credentials_mode = (
+            "omit"
+            if request.method == HttpMethod.GET
+            and request.cookie_isolation == CookieIsolation.ISOLATED_IF_AUTHENTICATED
+            else "include"
+        )
         try:
             result: Any = page.evaluate(
                 _IN_PAGE_FETCH_JS,
@@ -187,6 +195,7 @@ class PlaywrightFetchTransport:
                     "method": request.method.value,
                     "headers": headers,
                     "body": body_str,
+                    "credentialsMode": credentials_mode,
                     "timeoutMs": int(request.timeout_seconds * 1000),
                 },
             )
@@ -247,11 +256,7 @@ class PlaywrightFetchTransport:
         ctx: Any = page.context
         target_domains = {record.domain for record in cookies if record.domain}
         for dom in target_domains:
-            try:
-                ctx.clear_cookies(domain=dom)
-            except TypeError:
-                ctx.clear_cookies()
-                break
+            ctx.clear_cookies(domain=dom)
 
         formatted: list[dict[str, Any]] = []
         for record in cookies:
@@ -287,16 +292,7 @@ class PlaywrightFetchTransport:
         if not empower_domains:
             return
         for dom in empower_domains:
-            try:
-                ctx.clear_cookies(domain=dom)
-            except TypeError:
-                non_empower = [
-                    c for c in raw_cookies if str(c.get("domain") or "") not in empower_domains
-                ]
-                ctx.clear_cookies()
-                if non_empower:
-                    ctx.add_cookies(non_empower)
-                break
+            ctx.clear_cookies(domain=dom)
 
     def close(self) -> None:
         page, self._page = self._page, None

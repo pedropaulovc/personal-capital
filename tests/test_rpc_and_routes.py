@@ -234,6 +234,20 @@ def test_call_raw_json_dry_run_sp_header_edge_cases_and_non_str_redaction() -> N
     assert dry_res["redactedRequestPayload"]["csrf"] == "***REDACTED***"
     assert len(transport.recorded_requests) == 0
 
+    # List-shaped spData (e.g. /transactioncategory/getCategories) is preserved on envelope.items
+    list_rpc = RpcClient(
+        ReplayTransport(
+            stub_handler=lambda req: HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"spHeader": {"success": true}, "spData": [{"transactionCategoryId": 14}]}',
+                url=req.url,
+            )
+        )
+    )
+    list_env = list_rpc.call("/transactioncategory/getCategories")
+    assert list_env.items == ({"transactionCategoryId": 14},)
+
     # EmpowerRpcError redacts sp_header secrets and non-JSON PII previews
     err_rpc = RpcClient(
         ReplayTransport(

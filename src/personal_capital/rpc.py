@@ -26,6 +26,7 @@ from personal_capital.enums import (
 )
 from personal_capital.exceptions import (
     AccountMigratedError,
+    CassetteMissError,
     CircuitOpenError,
     EmpowerRpcError,
     MutationBlockedError,
@@ -93,6 +94,7 @@ class RpcEnvelope:
     execution_status: ExecutionStatus
     header: SpHeader
     data: dict[str, Any]
+    items: tuple[Any, ...] = ()
     redacted_request_payload: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
@@ -171,7 +173,8 @@ class RpcClient:
     ) -> None:
         self._transport = transport
         self._base_url = base_url.rstrip("/")
-        self._sync_transport_origin()
+        if self._base_url != DEFAULT_API_BASE_URL:
+            self._sync_transport_origin()
         self._mutation_policy = mutation_policy
         self._unknown_route_policy = unknown_route_policy
         self._telemetry = telemetry if telemetry is not None else build_telemetry()
@@ -447,15 +450,15 @@ class RpcClient:
         span: Any,
         span_attrs: dict[str, str],
     ) -> HttpResponse:
-        gate_timestamps: dict[str, float] = {}
+        started = time.perf_counter()
 
         def _live_gate() -> None:
+            nonlocal started
             self._circuit.before_request(endpoint_label)
             self._pacing.wait_turn(endpoint_label)
             self._circuit.before_request(endpoint_label)
-            gate_timestamps["post_gate"] = time.perf_counter()
+            started = time.perf_counter()
 
-        pre_send = time.perf_counter()
         try:
             if isinstance(self._transport, ReplayTransport):
                 response = self._transport.send_with_live_gate(
@@ -472,6 +475,13 @@ class RpcClient:
                 attributes={**span_attrs, "pc.outcome": "circuit_open"},
             )
             raise
+        except CassetteMissError as exc:
+            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            self._telemetry.rpc_requests.add(
+                1,
+                attributes={**span_attrs, "pc.outcome": "cassette_miss"},
+            )
+            raise
         except Exception as exc:
             span.set_status(Status(StatusCode.ERROR, str(exc)))
             self._telemetry.rpc_requests.add(
@@ -480,7 +490,6 @@ class RpcClient:
             )
             raise
 
-        started = gate_timestamps.get("post_gate", pre_send)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self._telemetry.rpc_duration_ms.record(elapsed_ms, attributes=span_attrs)
         span.set_attribute("http.status_code", response.status_code)
@@ -632,11 +641,13 @@ class RpcClient:
 
         raw_data = decoded.get("spData")
         data_dict: dict[str, Any] = dict(raw_data) if is_str_dict(raw_data) else {}
+        items_tuple: tuple[Any, ...] = tuple(raw_data) if is_obj_list(raw_data) else ()
         return RpcEnvelope(
             endpoint=route.path,
             execution_status=ExecutionStatus.EXECUTED,
             header=header,
             data=data_dict,
+            items=items_tuple,
             redacted_request_payload=redacted_payload,
         )
 

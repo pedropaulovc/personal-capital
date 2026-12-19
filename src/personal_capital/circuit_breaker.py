@@ -98,14 +98,19 @@ def _is_cloudflare_challenge(response: HttpResponse) -> bool:
     return any(marker in body_lower for marker in _CF_HTML_MARKERS)
 
 
-def is_unexpected_html_response(response: HttpResponse) -> bool:
-    """Return True when an HTTP 200 RPC response contains HTML rather than JSON."""
-    if response.status_code != 200:
-        return False
+def is_html_payload_without_json_header(response: HttpResponse) -> bool:
+    """Return True when a response body starts with HTML markup without a JSON Content-Type."""
     if _is_json_content_type(response.header("content-type")):
         return False
     head_prefix = response.text[:2048].lstrip("\ufeff \t\r\n")
     return head_prefix.startswith("<")
+
+
+def is_unexpected_html_response(response: HttpResponse) -> bool:
+    """Return True when an HTTP 2xx RPC response contains HTML rather than JSON."""
+    if response.status_code < 200 or response.status_code >= 300:
+        return False
+    return is_html_payload_without_json_header(response)
 
 
 def is_recordable_response(response: HttpResponse, *, url: str) -> bool:
@@ -114,7 +119,7 @@ def is_recordable_response(response: HttpResponse, *, url: str) -> bool:
         return False
     if _is_cloudflare_challenge(response):
         return False
-    return not ("/api/" in url.lower() and is_unexpected_html_response(response))
+    return not ("/api/" in url.lower() and is_html_payload_without_json_header(response))
 
 
 def write_private_atomic(path: Path, content: str) -> None:

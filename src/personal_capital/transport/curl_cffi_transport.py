@@ -113,6 +113,7 @@ class CurlCffiTransport:
         ):
             return self.fetch_isolated_get(
                 request.url,
+                headers=request.headers,
                 timeout_seconds=request.timeout_seconds,
             )
         merged_headers = dict(request.headers)
@@ -150,18 +151,26 @@ class CurlCffiTransport:
             url=str(raw_resp.url),
         )
 
-    def fetch_isolated_get(self, url: str, *, timeout_seconds: float = 30.0) -> HttpResponse:
+    def fetch_isolated_get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> HttpResponse:
         """Fetch a landing page in a throwaway session if cookies are present.
 
         Prevents unauthenticated landing-page Set-Cookie headers from clobbering an
         already-authenticated JSESSIONID cookie in the active jar.
         """
+        req_headers = dict(headers) if headers else {}
         existing_cookies = self.export_cookies()
         if not existing_cookies:
             return self.send(
                 HttpRequest(
                     method=HttpMethod.GET,
                     url=url,
+                    headers=req_headers,
                     encoding=PayloadEncoding.EMPTY,
                     timeout_seconds=timeout_seconds,
                 )
@@ -171,7 +180,11 @@ class CurlCffiTransport:
         try:
             temp_session.headers.update(self._default_headers())
             try:
-                raw_resp: Any = temp_session.get(url, timeout=timeout_seconds)
+                raw_resp: Any = temp_session.get(
+                    url,
+                    headers=req_headers or None,
+                    timeout=timeout_seconds,
+                )
             except Exception as exc:
                 raise EmpowerNetworkError(
                     f"Isolated GET to {url} failed: {exc}",
