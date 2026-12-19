@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
+import math
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from urllib.parse import urlparse
 
 from personal_capital._typing import is_str_dict
 from personal_capital.enums import (
@@ -15,7 +17,12 @@ from personal_capital.enums import (
     TransportKind,
 )
 from personal_capital.exceptions import EmpowerConfigurationError, EmpowerNetworkError
-from personal_capital.transport.protocol import CookieRecord, HttpRequest, HttpResponse
+from personal_capital.transport.protocol import (
+    CookieRecord,
+    HttpRequest,
+    HttpResponse,
+    encode_form_urlencoded,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -54,6 +61,14 @@ async (args) => {
 """
 
 
+def _same_origin(page_url: str, target_url: str) -> bool:
+    p1 = urlparse(page_url)
+    p2 = urlparse(target_url)
+    if not p1.scheme or not p1.netloc:
+        return False
+    return p1.scheme.lower() == p2.scheme.lower() and p1.netloc.lower() == p2.netloc.lower()
+
+
 class PlaywrightFetchTransport:
     """Executes HTTP calls via window.fetch inside a headed Playwright browser context.
 
@@ -74,6 +89,7 @@ class PlaywrightFetchTransport:
         self._context: Any = None
         self._browser_ownership = ContextOwnership.BORROWED
         self._context_ownership = ContextOwnership.BORROWED
+        self._page_ownership = ContextOwnership.BORROWED
         self._page: Any = page
         self._cdp_url = cdp_url
         self._user_data_dir = user_data_dir
@@ -112,13 +128,22 @@ class PlaywrightFetchTransport:
                     ctx = browser.new_context()
                     self._context_ownership = ContextOwnership.OWNED
                 self._context = ctx
-                pages: list[Any] = list(ctx.pages)
-                page: Any = pages[0] if pages else ctx.new_page()
-                current_url = str(getattr(page, "url", "") or "")
-                if not current_url or current_url == "about:blank":
-                    page.goto(self._bootstrap_url, wait_until="domcontentloaded")
-                self._page = page
-                return page
+
+                matched_page: Any = None
+                for candidate in list(ctx.pages):
+                    cand_url = str(getattr(candidate, "url", "") or "")
+                    if _same_origin(cand_url, self._bootstrap_url):
+                        matched_page = candidate
+                        self._page_ownership = ContextOwnership.BORROWED
+                        break
+
+                if matched_page is None:
+                    matched_page = ctx.new_page()
+                    self._page_ownership = ContextOwnership.OWNED
+                    matched_page.goto(self._bootstrap_url, wait_until="domcontentloaded")
+
+                self._page = matched_page
+                return matched_page
 
             if self._user_data_dir is not None:
                 self._user_data_dir.mkdir(parents=True, exist_ok=True)
@@ -191,13 +216,14 @@ class PlaywrightFetchTransport:
                 int(expires_raw)
                 if isinstance(expires_raw, (int, float))
                 and not isinstance(expires_raw, bool)
+                and math.isfinite(expires_raw)
                 and expires_raw > 0
                 else None
             )
             security = (
-                CookieSecurity.SECURE_ONLY
-                if item.get("secure", True)
-                else CookieSecurity.ANY_SCHEME
+                CookieSecurity.ANY_SCHEME
+                if item.get("secure") is False
+                else CookieSecurity.SECURE_ONLY
             )
             records.append(
                 CookieRecord(
@@ -212,6 +238,9 @@ class PlaywrightFetchTransport:
         return tuple(records)
 
     def import_cookies(self, cookies: tuple[CookieRecord, ...]) -> None:
+        if not cookies:
+            self.clear_cookies()
+            return
         page: Any = self._ensure_page()
         ctx: Any = page.context
         target_domains = {record.domain for record in cookies if record.domain}
@@ -239,23 +268,56 @@ class PlaywrightFetchTransport:
         if formatted:
             ctx.add_cookies(formatted)
 
+    def clear_cookies(self) -> None:
+        """Clear Empower cookies from an active browser context without launching one."""
+        ctx: Any = self._page.context if self._page is not None else self._context
+        if ctx is None:
+            return
+        empower_domains: set[str] = set()
+        raw_cookies: list[dict[str, Any]] = list(ctx.cookies())
+        for item in raw_cookies:
+            dom = str(item.get("domain") or "")
+            clean = dom.lstrip(".").lower()
+            if clean in ("empower-retirement.com", "personalcapital.com") or clean.endswith(
+                (".empower-retirement.com", ".personalcapital.com")
+            ):
+                empower_domains.add(dom)
+        if not empower_domains:
+            empower_domains = {".empower-retirement.com", ".personalcapital.com"}
+        for dom in empower_domains:
+            try:
+                ctx.clear_cookies(domain=dom)
+            except TypeError:
+                ctx.clear_cookies()
+                break
+
     def close(self) -> None:
+        page, self._page = self._page, None
         ctx, self._context = self._context, None
         browser, self._browser = self._browser, None
         pw, self._playwright = self._playwright, None
-        self._page = None
+        pg_own, self._page_ownership = self._page_ownership, ContextOwnership.BORROWED
         ctx_own, self._context_ownership = self._context_ownership, ContextOwnership.BORROWED
         br_own, self._browser_ownership = self._browser_ownership, ContextOwnership.BORROWED
         try:
-            if ctx_own == ContextOwnership.OWNED and ctx is not None:
-                ctx.close()
+            if (
+                pg_own == ContextOwnership.OWNED
+                and ctx_own == ContextOwnership.BORROWED
+                and page is not None
+            ):
+                with contextlib.suppress(Exception):
+                    page.close()
         finally:
             try:
-                if br_own == ContextOwnership.OWNED and browser is not None:
-                    browser.close()
+                if ctx_own == ContextOwnership.OWNED and ctx is not None:
+                    ctx.close()
             finally:
-                if pw is not None:
-                    pw.stop()
+                try:
+                    if br_own == ContextOwnership.OWNED and browser is not None:
+                        browser.close()
+                finally:
+                    if pw is not None:
+                        pw.stop()
 
 
 def _serialize_fetch_body(request: HttpRequest, headers: dict[str, str]) -> str | None:
@@ -265,5 +327,4 @@ def _serialize_fetch_body(request: HttpRequest, headers: dict[str, str]) -> str 
         headers.setdefault("Content-Type", "application/json; charset=UTF-8")
         return json.dumps(request.payload)
     headers.setdefault("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-    pairs = [(str(k), str(v)) for k, v in request.payload.items() if v is not None]
-    return urlencode(pairs)
+    return encode_form_urlencoded(request.payload)

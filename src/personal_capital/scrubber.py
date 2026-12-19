@@ -3,7 +3,8 @@
 Preserves relational foreign-key consistency across endpoints (e.g. userAccountId in
 getAccounts2 matches userAccountId in getHoldings and getUserTransactions) while
 replacing real identifiers, emails, phone numbers, tokens, cookies, and account
-digits with synthetic test values.
+digits with synthetic test values. Never persists real-to-synthetic de-anonymization
+tables into the cassette directory.
 """
 
 from __future__ import annotations
@@ -47,40 +48,18 @@ _TEXT_PII_FIELDS: dict[str, str] = {
 
 _TRAILING_DIGITS_PATTERN = re.compile(r"\d{4,}")
 _MAX_SLUG_LENGTH = 80
-_SCRUBBER_STATE_FILENAME = "_id_maps.json"
 
 
 class FixtureScrubber:
-    """Stateful pseudonymous scrubber mapping real upstream IDs to stable synthetic IDs."""
+    """In-memory pseudonymous scrubber mapping real upstream IDs to stable synthetic IDs."""
 
     def __init__(self) -> None:
         self._account_id_map: dict[str, int] = {}
+        self._assigned_account_ids: set[str] = set()
         self._txn_id_map: dict[str, int] = {}
+        self._assigned_txn_ids: set[str] = set()
         self._person_id_map: dict[str, str] = {}
-
-    def export_maps(self) -> dict[str, Any]:
-        """Export current ID mapping tables so separate replay sessions resolve identically."""
-        return {
-            "account_id_map": dict(self._account_id_map),
-            "txn_id_map": dict(self._txn_id_map),
-            "person_id_map": dict(self._person_id_map),
-        }
-
-    def load_maps(self, state: dict[str, Any]) -> None:
-        """Restore persisted ID mapping tables."""
-        acct = state.get("account_id_map")
-        if is_str_dict(acct):
-            self._account_id_map = {
-                k: int(v) for k, v in acct.items() if isinstance(v, int) and not isinstance(v, bool)
-            }
-        txn = state.get("txn_id_map")
-        if is_str_dict(txn):
-            self._txn_id_map = {
-                k: int(v) for k, v in txn.items() if isinstance(v, int) and not isinstance(v, bool)
-            }
-        person = state.get("person_id_map")
-        if is_str_dict(person):
-            self._person_id_map = {k: str(v) for k, v in person.items()}
+        self._assigned_person_ids: set[str] = set()
 
     def scrub_value(
         self,
@@ -88,6 +67,7 @@ class FixtureScrubber:
         *,
         field_name: str = "",
         parent_field: str = "",
+        _in_request: bool = False,
     ) -> Any:
         """Recursively scrub a decoded JSON value or header map."""
         norm_field = normalize_field_key(field_name)
@@ -98,43 +78,52 @@ class FixtureScrubber:
         if norm_field in _SECRET_TOKEN_FIELDS:
             return "synthetic-redacted-token"
 
-        if norm_field == "code" and parent_field != "errors" and isinstance(value, str):
+        if (
+            norm_field == "code"
+            and _in_request
+            and parent_field != "errors"
+            and isinstance(value, (int, str))
+        ):
             return "synthetic-redacted-token"
 
         if norm_field in _TEXT_PII_FIELDS and isinstance(value, str):
             return _TEXT_PII_FIELDS[norm_field]
 
         if norm_field in _ID_FIELDS_ACCOUNT and isinstance(value, (int, str)):
-            mapped = self._map_int_id(str(value), self._account_id_map, base=100000)
+            mapped = self._map_int_id(
+                str(value).strip(),
+                self._account_id_map,
+                self._assigned_account_ids,
+                base=100000,
+            )
             return str(mapped) if isinstance(value, str) else mapped
 
-        if norm_field == "useraccountids" and is_obj_list(value):
-            return [self.scrub_value(item, field_name="userAccountId") for item in value]
-
-        if norm_field == "useraccountids" and isinstance(value, str) and value.startswith("["):
-            try:
-                parsed: object = json.loads(value)
-            except json.JSONDecodeError:
-                return value
-            if is_obj_list(parsed):
-                scrubbed_items = [
-                    self.scrub_value(item, field_name="userAccountId") for item in parsed
-                ]
-                return json.dumps(scrubbed_items)
+        if norm_field == "useraccountids":
+            return self._scrub_account_ids_field(value, _in_request=_in_request)
 
         if norm_field in _ID_FIELDS_TRANSACTION and isinstance(value, (int, str)):
-            mapped = self._map_int_id(str(value), self._txn_id_map, base=900000)
+            mapped = self._map_int_id(
+                str(value).strip(),
+                self._txn_id_map,
+                self._assigned_txn_ids,
+                base=900000,
+            )
             return str(mapped) if isinstance(value, str) else mapped
 
         if norm_field in _ID_FIELDS_PERSON and isinstance(value, (int, str)):
-            return self._map_person_id(str(value))
+            return self._map_person_id(str(value).strip())
 
         if is_str_dict(value):
-            return self._scrub_dict(value, parent_field=norm_field)
+            return self._scrub_dict(value, parent_field=norm_field, _in_request=_in_request)
 
         if is_obj_list(value):
             return [
-                self.scrub_value(item, field_name=field_name, parent_field=norm_field)
+                self.scrub_value(
+                    item,
+                    field_name=field_name,
+                    parent_field=norm_field,
+                    _in_request=_in_request,
+                )
                 for item in value
             ]
 
@@ -143,7 +132,69 @@ class FixtureScrubber:
 
         return value
 
-    def _scrub_dict(self, mapping: dict[str, Any], *, parent_field: str) -> dict[str, Any]:
+    def _scrub_account_ids_field(self, value: Any, *, _in_request: bool) -> Any:
+        if is_obj_list(value):
+            return [
+                self.scrub_value(item, field_name="userAccountId", _in_request=_in_request)
+                for item in value
+            ]
+        if isinstance(value, int):
+            return self._map_int_id(
+                str(value),
+                self._account_id_map,
+                self._assigned_account_ids,
+                base=100000,
+            )
+        if not isinstance(value, str):
+            return value
+
+        stripped = value.strip()
+        if not stripped:
+            return value
+        if stripped.startswith("["):
+            try:
+                parsed: object = json.loads(stripped)
+            except json.JSONDecodeError:
+                return redact_text(value)
+            if is_obj_list(parsed):
+                scrubbed_items = [
+                    self.scrub_value(item, field_name="userAccountId", _in_request=_in_request)
+                    for item in parsed
+                ]
+                return json.dumps(scrubbed_items, separators=(",", ":"))
+        if "," in stripped:
+            parts = [part.strip() for part in stripped.split(",") if part.strip()]
+            if parts and all(part.isdigit() for part in parts):
+                mapped_parts = [
+                    str(
+                        self._map_int_id(
+                            part,
+                            self._account_id_map,
+                            self._assigned_account_ids,
+                            base=100000,
+                        )
+                    )
+                    for part in parts
+                ]
+                return ",".join(mapped_parts)
+        if stripped.isdigit():
+            return str(
+                self._map_int_id(
+                    stripped,
+                    self._account_id_map,
+                    self._assigned_account_ids,
+                    base=100000,
+                )
+            )
+        return redact_text(value)
+
+    def _scrub_dict(
+        self,
+        mapping: dict[str, Any],
+        *,
+        parent_field: str,
+        _in_request: bool,
+    ) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for raw_key, raw_val in mapping.items():
             key_str = str(raw_key)
@@ -153,12 +204,14 @@ class FixtureScrubber:
                     raw_val,
                     field_name=mapped_key,
                     parent_field=parent_field,
+                    _in_request=_in_request,
                 )
                 continue
             result[key_str] = self.scrub_value(
                 raw_val,
                 field_name=key_str,
                 parent_field=parent_field,
+                _in_request=_in_request,
             )
         return result
 
@@ -166,11 +219,21 @@ class FixtureScrubber:
         if key.endswith("Annotation"):
             raw_id = key[: -len("Annotation")]
             if raw_id.isdigit():
-                mapped = self._map_int_id(raw_id, self._account_id_map, base=100000)
+                mapped = self._map_int_id(
+                    raw_id,
+                    self._account_id_map,
+                    self._assigned_account_ids,
+                    base=100000,
+                )
                 return f"{mapped}Annotation"
             return key
         if key.isdigit():
-            mapped = self._map_int_id(key, self._account_id_map, base=100000)
+            mapped = self._map_int_id(
+                key,
+                self._account_id_map,
+                self._assigned_account_ids,
+                base=100000,
+            )
             return str(mapped)
         return key
 
@@ -181,24 +244,32 @@ class FixtureScrubber:
         return cleaned
 
     @staticmethod
-    def _map_int_id(raw_id: str, table: dict[str, int], *, base: int) -> int:
-        if raw_id in {str(v) for v in table.values()}:
+    def _map_int_id(
+        raw_id: str,
+        table: dict[str, int],
+        assigned_set: set[str],
+        *,
+        base: int,
+    ) -> int:
+        if raw_id in assigned_set:
             return int(raw_id)
         existing = table.get(raw_id)
         if existing is not None:
             return existing
         assigned = base + len(table) + 1
         table[raw_id] = assigned
+        assigned_set.add(str(assigned))
         return assigned
 
     def _map_person_id(self, raw_id: str) -> str:
-        if raw_id in set(self._person_id_map.values()):
+        if raw_id in self._assigned_person_ids:
             return raw_id
         existing = self._person_id_map.get(raw_id)
         if existing is not None:
             return existing
         assigned = f"person-{len(self._person_id_map) + 1:03d}"
         self._person_id_map[raw_id] = assigned
+        self._assigned_person_ids.add(assigned)
         return assigned
 
 
@@ -247,7 +318,6 @@ class CassetteStore:
     def __init__(self, directory: Path, *, scrubber: FixtureScrubber | None = None) -> None:
         self._directory = directory
         self._scrubber = scrubber if scrubber is not None else FixtureScrubber()
-        self._load_persisted_maps()
 
     @property
     def directory(self) -> Path:
@@ -261,20 +331,30 @@ class CassetteStore:
         return self._directory / f"{key}.json"
 
     def scrub_request_payload(self, payload: dict[str, Any] | None) -> dict[str, Any]:
-        """Scrub a request payload using the store's relational ID mapper."""
-        scrubbed = self._scrubber.scrub_value(payload or {})
+        """Scrub a request payload using the store's in-memory relational ID mapper."""
+        scrubbed = self._scrubber.scrub_value(payload or {}, _in_request=True)
         return dict(scrubbed) if is_str_dict(scrubbed) else {}
 
-    def key_for_request(
+    def record_key(
         self,
         *,
         method: str,
         url: str,
         payload: dict[str, Any] | None = None,
     ) -> str:
-        """Compute cassette key over the scrubbed request payload so record and replay match."""
+        """Compute cassette key for live recording by scrubbing real IDs to synthetic IDs."""
         scrubbed_payload = self.scrub_request_payload(payload)
         return compute_cassette_key(method=method, url=url, payload=scrubbed_payload)
+
+    def replay_key(
+        self,
+        *,
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None = None,
+    ) -> str:
+        """Compute cassette key for offline REPLAY_ONLY where payloads carry synthetic IDs."""
+        return compute_cassette_key(method=method, url=url, payload=payload)
 
     def load(self, key: str) -> CassetteEntry | None:
         target = self.path_for_key(key)
@@ -282,9 +362,17 @@ class CassetteStore:
             return None
         try:
             decoded: object = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
         if not is_str_dict(decoded):
+            return None
+
+        raw_status = decoded.get("status_code", 200)
+        if isinstance(raw_status, bool):
+            return None
+        try:
+            status_code = int(raw_status)
+        except (ValueError, TypeError):
             return None
 
         response_json = decoded.get("response_json")
@@ -302,7 +390,7 @@ class CassetteStore:
             method=str(decoded.get("method", "POST")),
             url=str(decoded.get("url", "")),
             request_payload=req_payload,
-            status_code=int(decoded.get("status_code", 200)),
+            status_code=status_code,
             response_headers=headers,
             response_body=body_text,
         )
@@ -353,7 +441,6 @@ class CassetteStore:
 
         target = self.path_for_key(key)
         target.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        self._persist_maps()
         return CassetteEntry(
             key=key,
             method=method.upper(),
@@ -363,21 +450,3 @@ class CassetteStore:
             response_headers=scrubbed_headers,
             response_body=scrubbed_body,
         )
-
-    def _persist_maps(self) -> None:
-        maps_path = self._directory / _SCRUBBER_STATE_FILENAME
-        maps_path.write_text(
-            json.dumps(self._scrubber.export_maps(), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-
-    def _load_persisted_maps(self) -> None:
-        maps_path = self._directory / _SCRUBBER_STATE_FILENAME
-        if not maps_path.exists():
-            return
-        try:
-            decoded: object = json.loads(maps_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        if is_str_dict(decoded):
-            self._scrubber.load_maps(decoded)

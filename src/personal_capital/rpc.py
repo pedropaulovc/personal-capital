@@ -36,7 +36,11 @@ from personal_capital.telemetry import (
     redact_sensitive,
     redact_text,
 )
-from personal_capital.transport.curl_cffi_transport import DEFAULT_API_BASE_URL
+from personal_capital.transport.curl_cffi_transport import (
+    DEFAULT_API_BASE_URL,
+    DEFAULT_FRONTEND_ORIGIN,
+    CurlCffiTransport,
+)
 from personal_capital.transport.protocol import HttpRequest, HttpResponse, HttpTransport
 from personal_capital.transport.replay_transport import ReplayTransport
 
@@ -196,6 +200,22 @@ class RpcClient:
     def base_url(self) -> str:
         return self._base_url
 
+    def set_base_url(self, base_url: str) -> None:
+        """Update the RPC origin and synchronize CurlCffiTransport Origin/Referer headers."""
+        self._base_url = base_url.rstrip("/")
+        underlying = (
+            self._transport.inner
+            if isinstance(self._transport, ReplayTransport)
+            else self._transport
+        )
+        if isinstance(underlying, CurlCffiTransport):
+            frontend = (
+                "https://home.personalcapital.com"
+                if self._base_url == "https://home.personalcapital.com"
+                else DEFAULT_FRONTEND_ORIGIN
+            )
+            underlying.set_frontend_origin(frontend)
+
     @property
     def csrf(self) -> str:
         return self._csrf
@@ -344,6 +364,73 @@ class RpcClient:
             self._telemetry.rpc_requests.add(1, attributes={**span_attrs, "pc.outcome": "ok"})
             return decoded
 
+    def fetch_landing_page(self, path: str = "/page/login/goHome") -> HttpResponse:
+        """Fetch an HTML landing page with full telemetry, circuit-breaker, and replay gating."""
+        clean_path = "/" + path.lstrip("/")
+        url = f"{self._base_url}{clean_path}"
+        span_attrs = {
+            "pc.endpoint": clean_path,
+            "pc.domain": "auth",
+            "pc.safety": EndpointSafety.AUTH_FLOW.value,
+            "pc.transport": self._transport.kind.value,
+        }
+        request = HttpRequest(
+            method=HttpMethod.GET,
+            url=url,
+            encoding=PayloadEncoding.EMPTY,
+            timeout_seconds=self._timeout_seconds,
+        )
+
+        def _live_gate() -> None:
+            self._circuit.before_request(clean_path)
+            self._pacing.wait_turn(clean_path)
+            self._circuit.before_request(clean_path)
+
+        with self._telemetry.tracer.start_as_current_span(
+            "pc.rpc.fetch_landing_page",
+            attributes=span_attrs,
+        ) as span:
+            started = time.perf_counter()
+            try:
+                if isinstance(self._transport, ReplayTransport):
+                    response = self._transport.send_with_live_gate(
+                        request,
+                        before_live_send=_live_gate,
+                    )
+                elif isinstance(self._transport, CurlCffiTransport):
+                    _live_gate()
+                    response = self._transport.fetch_isolated_get(
+                        url,
+                        timeout_seconds=self._timeout_seconds,
+                    )
+                else:
+                    _live_gate()
+                    response = self._transport.send(request)
+            except Exception as exc:
+                span.set_status(Status(StatusCode.ERROR, str(exc)))
+                self._telemetry.rpc_requests.add(
+                    1,
+                    attributes={**span_attrs, "pc.outcome": "network_error"},
+                )
+                raise
+
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            self._telemetry.rpc_duration_ms.record(elapsed_ms, attributes=span_attrs)
+            span.set_attribute("http.status_code", response.status_code)
+
+            try:
+                self._circuit.inspect_html_response(clean_path, response)
+            except Exception as exc:
+                span.set_status(Status(StatusCode.ERROR, str(exc)))
+                self._telemetry.rpc_requests.add(
+                    1,
+                    attributes={**span_attrs, "pc.outcome": "circuit_tripped"},
+                )
+                raise
+
+            self._telemetry.rpc_requests.add(1, attributes={**span_attrs, "pc.outcome": "ok"})
+            return response
+
     def _span_attrs(self, route: RouteSpec) -> dict[str, str]:
         return {
             "pc.endpoint": route.path,
@@ -371,17 +458,22 @@ class RpcClient:
             encoding=encoding,
             timeout_seconds=self._timeout_seconds,
         )
-        is_offline_hit = isinstance(
-            self._transport, ReplayTransport
-        ) and self._transport.has_cached_response(request)
-        if not is_offline_hit:
+
+        def _live_gate() -> None:
             self._circuit.before_request(route.path)
             self._pacing.wait_turn(route.path)
             self._circuit.before_request(route.path)
 
         started = time.perf_counter()
         try:
-            response = self._transport.send(request)
+            if isinstance(self._transport, ReplayTransport):
+                response = self._transport.send_with_live_gate(
+                    request,
+                    before_live_send=_live_gate,
+                )
+            else:
+                _live_gate()
+                response = self._transport.send(request)
         except Exception as exc:
             span.set_status(Status(StatusCode.ERROR, str(exc)))
             self._telemetry.rpc_requests.add(
@@ -427,7 +519,7 @@ class RpcClient:
         try:
             decoded: object = json.loads(response.text)
         except json.JSONDecodeError as exc:
-            preview = redact_text(" ".join(response.text.split())[:160])
+            preview = " ".join(redact_text(response.text[:1024]).split())[:160]
             raise EmpowerRpcError(
                 f"Expected JSON object from {route.path}, got: {preview!r}",
                 endpoint=route.path,
@@ -512,7 +604,7 @@ class RpcClient:
         try:
             decoded: object = json.loads(body_text)
         except json.JSONDecodeError as exc:
-            preview = redact_text(" ".join(body_text.split())[:160])
+            preview = " ".join(redact_text(body_text[:1024]).split())[:160]
             raise EmpowerRpcError(
                 f"Empower RPC {route.path} returned invalid JSON: {preview!r}",
                 endpoint=route.path,

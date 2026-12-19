@@ -8,30 +8,31 @@ from dataclasses import dataclass
 from personal_capital.enums import EndpointSafety, UnknownRoutePolicy
 from personal_capital.exceptions import EmpowerConfigurationError
 
-_FORBIDDEN_PATH_CHARS = re.compile(r"[?#\\%\x00-\x1f]")
+_VALID_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def normalize_rpc_path(path: str) -> str:
-    """Canonicalize an Empower RPC path to '/<service>/<action>' and reject path tricks."""
+    """Canonicalize an Empower RPC path to '/<service>/<action>' via strict segment allowlist."""
     stripped = path.strip()
-    if not stripped or _FORBIDDEN_PATH_CHARS.search(stripped):
+    if not stripped or any(ch.isspace() for ch in stripped):
         raise EmpowerConfigurationError(
-            f"Invalid RPC path {path!r}: query strings, fragments, backslashes, "
-            "percent-encoding, and control characters are forbidden."
+            f"Invalid RPC path {path!r}: empty paths and internal whitespace are forbidden."
         )
 
     raw_segments = [seg for seg in stripped.split("/") if seg]
     for seg in raw_segments:
-        if seg in (".", ".."):
+        if seg in (".", "..") or not _VALID_SEGMENT_RE.match(seg):
             raise EmpowerConfigurationError(
-                f"Invalid RPC path {path!r}: relative dot segments are forbidden."
+                f"Invalid RPC path {path!r}: segment {seg!r} contains forbidden characters."
             )
 
     if raw_segments and raw_segments[0].lower() == "api":
         raw_segments = raw_segments[1:]
 
     if not raw_segments:
-        return "/"
+        raise EmpowerConfigurationError(
+            f"Invalid RPC path {path!r}: at least one service/action segment is required."
+        )
     return "/" + "/".join(raw_segments)
 
 
@@ -1063,3 +1064,18 @@ def lookup_route(
     domain = parts[0] if parts else "custom"
     action = parts[-1] if parts else "unknown"
     return RouteSpec(path=normalized, domain=domain, action=action, safety=fallback_safety)
+
+
+def serialize_routes(domain: str | None = None) -> list[dict[str, str]]:
+    """Project cataloged routes (optionally filtered by domain) as JSON-ready dictionaries."""
+    clean_domain = (domain or "").strip()
+    return [
+        {
+            "path": spec.path,
+            "domain": spec.domain,
+            "action": spec.action,
+            "safety": spec.safety.value,
+        }
+        for spec in ROUTE_CATALOG.values()
+        if not clean_domain or spec.domain == clean_domain
+    ]

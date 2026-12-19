@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from personal_capital.exceptions import EmpowerConfigurationError
-from personal_capital.routes import ROUTE_CATALOG
+from personal_capital.routes import serialize_routes
 
 if TYPE_CHECKING:
     from mcp.server import MCPServer
@@ -29,16 +29,7 @@ def create_mcp_server() -> MCPServer:
     @server.tool()
     def list_cataloged_routes(domain: str = "") -> list[dict[str, str]]:
         """List cataloged Empower Personal Dashboard RPC routes and their safety classifications."""
-        return [
-            {
-                "path": spec.path,
-                "domain": spec.domain,
-                "action": spec.action,
-                "safety": spec.safety.value,
-            }
-            for spec in ROUTE_CATALOG.values()
-            if not domain or spec.domain == domain
-        ]
+        return serialize_routes(domain)
 
     return server
 

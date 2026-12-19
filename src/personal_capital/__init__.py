@@ -51,7 +51,13 @@ from personal_capital.exceptions import (
     TwoFactorRequiredError,
 )
 from personal_capital.pacing import PACING_SPECS, PacingController, PacingSpec
-from personal_capital.routes import ROUTE_CATALOG, RouteSpec, lookup_route, normalize_rpc_path
+from personal_capital.routes import (
+    ROUTE_CATALOG,
+    RouteSpec,
+    lookup_route,
+    normalize_rpc_path,
+    serialize_routes,
+)
 from personal_capital.rpc import RpcClient, RpcEnvelope, SpError, SpHeader, parse_sp_header
 from personal_capital.scrubber import (
     CassetteEntry,
@@ -156,4 +162,5 @@ __all__ = [
     "parse_sp_header",
     "redact_sensitive",
     "redact_text",
+    "serialize_routes",
 ]

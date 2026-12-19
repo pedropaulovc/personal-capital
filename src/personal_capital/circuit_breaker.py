@@ -70,12 +70,12 @@ def _parse_retry_after(raw_header: str | None, *, now_epoch: float) -> float | N
 
     try:
         parsed_dt = email.utils.parsedate_to_datetime(stripped)
-    except (TypeError, ValueError):
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=UTC)
+        delta = parsed_dt.timestamp() - now_epoch
+    except (TypeError, ValueError, OSError, OverflowError, IndexError):
         return None
 
-    if parsed_dt.tzinfo is None:
-        parsed_dt = parsed_dt.replace(tzinfo=UTC)
-    delta = parsed_dt.timestamp() - now_epoch
     if math.isfinite(delta) and delta > 0.0:
         return delta
     return None
@@ -96,6 +96,20 @@ def _is_cloudflare_challenge(response: HttpResponse) -> bool:
         return False
     body_lower = response.text[:2048].lower()
     return any(marker in body_lower for marker in _CF_HTML_MARKERS)
+
+
+def is_recordable_response(response: HttpResponse, *, url: str) -> bool:
+    """Return True when a live HTTP response is safe to persist as a cassette fixture."""
+    if response.status_code < 200 or response.status_code >= 300:
+        return False
+    if _is_cloudflare_challenge(response):
+        return False
+    if "/api/" in url:
+        content_type = response.header("content-type")
+        head_prefix = response.text[:2048].lstrip("\ufeff \t\r\n")
+        if not _is_json_content_type(content_type) and head_prefix.startswith("<"):
+            return False
+    return True
 
 
 def write_private_atomic(path: Path, content: str) -> None:
@@ -184,7 +198,7 @@ class CircuitBreaker:
         self._inspect_edge_signals(endpoint, response)
         ray_id = response.header("cf-ray")
         content_type = response.header("content-type")
-        head_prefix = response.text[:64].lstrip("\ufeff \t\r\n")
+        head_prefix = response.text[:2048].lstrip("\ufeff \t\r\n")
         if (
             response.status_code == 200
             and not _is_json_content_type(content_type)

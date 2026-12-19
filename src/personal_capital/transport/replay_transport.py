@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from personal_capital.circuit_breaker import is_recordable_response
 from personal_capital.enums import CassetteMode, TransportKind
 from personal_capital.exceptions import CassetteMissError, EmpowerConfigurationError
 from personal_capital.scrubber import CassetteStore, compute_cassette_key
@@ -53,32 +54,23 @@ class ReplayTransport:
         return TransportKind.REPLAY
 
     @property
+    def inner(self) -> HttpTransport | None:
+        return self._inner
+
+    @property
     def recorded_requests(self) -> tuple[HttpRequest, ...]:
         return tuple(self._recorded_requests)
 
-    def _resolve_key(self, request: HttpRequest) -> str:
-        if self._store is not None:
-            return self._store.key_for_request(
-                method=request.method.value,
-                url=request.url,
-                payload=request.payload,
-            )
-        return compute_cassette_key(
-            method=request.method.value,
-            url=request.url,
-            payload=request.payload,
-        )
-
-    def has_cached_response(self, request: HttpRequest) -> bool:
-        """Return True if `request` will be satisfied offline from a stub or existing cassette."""
-        if self._stub_handler is not None or self._mode == CassetteMode.REPLAY_ONLY:
-            return True
-        if self._mode == CassetteMode.RECORD_ONCE and self._store is not None:
-            key = self._resolve_key(request)
-            return self._store.load(key) is not None
-        return False
-
     def send(self, request: HttpRequest) -> HttpResponse:
+        return self.send_with_live_gate(request)
+
+    def send_with_live_gate(
+        self,
+        request: HttpRequest,
+        *,
+        before_live_send: Callable[[], None] | None = None,
+    ) -> HttpResponse:
+        """Send request, running `before_live_send` only on live network misses."""
         self._recorded_requests.append(request)
 
         if self._stub_handler is not None:
@@ -86,17 +78,49 @@ class ReplayTransport:
             if stubbed is not None:
                 return stubbed
 
-        key = self._resolve_key(request)
+        if self._mode == CassetteMode.REPLAY_ONLY:
+            key = (
+                self._store.replay_key(
+                    method=request.method.value,
+                    url=request.url,
+                    payload=request.payload,
+                )
+                if self._store is not None
+                else compute_cassette_key(
+                    method=request.method.value,
+                    url=request.url,
+                    payload=request.payload,
+                )
+            )
+            if self._store is not None:
+                cached = self._store.load(key)
+                if cached is not None:
+                    return HttpResponse(
+                        status_code=cached.status_code,
+                        headers=dict(cached.response_headers),
+                        text=cached.response_body,
+                        url=cached.url,
+                    )
+            raise CassetteMissError(
+                f"No offline cassette or stub matched {request.method.value} "
+                f"{request.url} (key={key}).",
+                key=key,
+            )
 
+        assert self._inner is not None
         if self._mode == CassetteMode.PASSTHROUGH:
-            assert self._inner is not None
+            if before_live_send is not None:
+                before_live_send()
             return self._inner.send(request)
 
-        if (
-            self._mode in (CassetteMode.REPLAY_ONLY, CassetteMode.RECORD_ONCE)
-            and self._store is not None
-        ):
-            cached = self._store.load(key)
+        assert self._store is not None
+        record_key = self._store.record_key(
+            method=request.method.value,
+            url=request.url,
+            payload=request.payload,
+        )
+        if self._mode == CassetteMode.RECORD_ONCE:
+            cached = self._store.load(record_key)
             if cached is not None:
                 return HttpResponse(
                     status_code=cached.status_code,
@@ -105,30 +129,18 @@ class ReplayTransport:
                     url=cached.url,
                 )
 
-        if self._mode == CassetteMode.REPLAY_ONLY:
-            raise CassetteMissError(
-                f"No offline cassette or stub matched {request.method.value} "
-                f"{request.url} (key={key}).",
-                key=key,
-            )
-
-        assert self._inner is not None
+        if before_live_send is not None:
+            before_live_send()
         live_resp = self._inner.send(request)
-        if self._store is not None and 200 <= live_resp.status_code < 300:
-            saved_entry = self._store.save(
-                key=key,
+        if is_recordable_response(live_resp, url=request.url):
+            self._store.save(
+                key=record_key,
                 method=request.method.value,
                 url=request.url,
                 request_payload=request.payload,
                 status_code=live_resp.status_code,
                 response_headers=live_resp.headers,
                 response_body=live_resp.text,
-            )
-            return HttpResponse(
-                status_code=saved_entry.status_code,
-                headers=dict(saved_entry.response_headers),
-                text=saved_entry.response_body,
-                url=saved_entry.url,
             )
         return live_resp
 
@@ -141,6 +153,11 @@ class ReplayTransport:
         self._cookies = tuple(cookies)
         if self._inner is not None:
             self._inner.import_cookies(cookies)
+
+    def clear_cookies(self) -> None:
+        self._cookies = ()
+        if self._inner is not None:
+            self._inner.clear_cookies()
 
     def close(self) -> None:
         if self._inner is not None:

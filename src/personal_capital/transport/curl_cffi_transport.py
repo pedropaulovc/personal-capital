@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import http.cookiejar
 from typing import Any, cast
-from urllib.parse import urlencode
 
 from curl_cffi import requests as curl_requests
 
@@ -15,7 +14,12 @@ from personal_capital.enums import (
     TransportKind,
 )
 from personal_capital.exceptions import EmpowerNetworkError
-from personal_capital.transport.protocol import CookieRecord, HttpRequest, HttpResponse
+from personal_capital.transport.protocol import (
+    CookieRecord,
+    HttpRequest,
+    HttpResponse,
+    encode_form_urlencoded,
+)
 
 DEFAULT_FRONTEND_ORIGIN = "https://ira.empower-retirement.com"
 DEFAULT_API_BASE_URL = "https://pc-api.empower-retirement.com"
@@ -78,8 +82,20 @@ class CurlCffiTransport:
         return TransportKind.CURL_CFFI
 
     @property
+    def frontend_origin(self) -> str:
+        return self._frontend_origin
+
+    def set_frontend_origin(self, frontend_origin: str) -> None:
+        self._frontend_origin = frontend_origin.rstrip("/")
+        self._session.headers.update(self._default_headers())
+
+    @property
     def user_agent(self) -> str:
         return self._user_agent
+
+    def set_user_agent(self, user_agent: str) -> None:
+        self._user_agent = user_agent
+        self._session.headers.update(self._default_headers())
 
     def _default_headers(self) -> dict[str, str]:
         return {
@@ -191,6 +207,10 @@ class CurlCffiTransport:
         for record in cookies:
             jar.set_cookie(_build_stdlib_cookie(record))
 
+    def clear_cookies(self) -> None:
+        """Clear all cookies from the active cookie jar."""
+        self._session.cookies.clear()
+
     def close(self) -> None:
         self._session.close()
 
@@ -200,9 +220,4 @@ def _encode_body(request: HttpRequest) -> dict[str, Any]:
         return {}
     if request.encoding == PayloadEncoding.JSON:
         return {"json": request.payload}
-    encoded_pairs: list[tuple[str, str]] = []
-    for key, val in request.payload.items():
-        if val is None:
-            continue
-        encoded_pairs.append((str(key), str(val)))
-    return {"data": urlencode(encoded_pairs)}
+    return {"data": encode_form_urlencoded(request.payload)}

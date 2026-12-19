@@ -98,8 +98,11 @@ class _FakePlaywrightContext:
     def cookies(self) -> list[dict[str, Any]]:
         return list(self._cookies)
 
-    def clear_cookies(self) -> None:
-        self._cookies.clear()
+    def clear_cookies(self, *, domain: str | None = None) -> None:
+        if domain is None:
+            self._cookies.clear()
+            return
+        self._cookies = [c for c in self._cookies if c.get("domain") != domain]
 
     def add_cookies(self, items: list[dict[str, Any]]) -> None:
         self._cookies.extend(items)
@@ -150,21 +153,56 @@ def test_playwright_fetch_transport_and_raw_json_rpc() -> None:
     )
     assert resp.status_code == 200
     assert fake_page.last_eval_args["body"] == "csrf=abc"
+
+    # Empty import_cookies / clear_cookies clears Empower cookies without touching third-party ones
+    fake_page.context.add_cookies(
+        [{"name": "other", "value": "keep", "domain": ".other.example", "path": "/"}]
+    )
+    pw_transport.import_cookies(())
+    remaining = pw_transport.export_cookies()
+    assert [c.name for c in remaining] == ["other"]
     pw_transport.close()
 
-    # Also test RpcClient.call_raw_json (used by MYERIRA multiauth)
+    # Unopened PlaywrightFetchTransport.clear_cookies() must be a safe no-op (no browser launch)
+    unopened = PlaywrightFetchTransport()
+    unopened.clear_cookies()
+
+    # Also test RpcClient.call_raw_json, fetch_landing_page, and set_base_url
     rpc = RpcClient(
         ReplayTransport(
-            stub_handler=lambda req: HttpResponse(
-                status_code=200,
-                headers={"Content-Type": "application/json"},
-                text='{"success": true, "idToken": "jwt-123"}',
-                url=req.url,
+            stub_handler=lambda req: (
+                HttpResponse(
+                    status_code=200,
+                    headers={"Content-Type": "text/html"},
+                    text="<html><script>window.csrf = 'csrf-landing';</script></html>",
+                    url=req.url,
+                )
+                if req.method == HttpMethod.GET
+                else HttpResponse(
+                    status_code=200,
+                    headers={"Content-Type": "application/json"},
+                    text='{"success": true, "idToken": "jwt-123"}',
+                    url=req.url,
+                )
             )
         )
     )
+    landing_resp = rpc.fetch_landing_page()
+    assert "csrf-landing" in landing_resp.text
     auth_json = rpc.call_raw_json(
         "/auth/multiauth/noauth/authenticate",
         {"userName": "u@example.com", "accu": "MYERIRA"},
     )
     assert auth_json["idToken"] == "jwt-123"
+
+    curl_tr = CurlCffiTransport()
+    try:
+        live_rpc = RpcClient(curl_tr)
+        live_rpc.set_base_url("https://home.personalcapital.com")
+        assert live_rpc.base_url == "https://home.personalcapital.com"
+        assert curl_tr.frontend_origin == "https://home.personalcapital.com"
+        curl_tr.set_user_agent("CustomUA/1.0")
+        assert curl_tr.user_agent == "CustomUA/1.0"
+        curl_tr.clear_cookies()
+    finally:
+        curl_tr.close()

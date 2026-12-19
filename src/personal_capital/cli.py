@@ -7,7 +7,7 @@ import json
 import sys
 from typing import TYPE_CHECKING
 
-from personal_capital.routes import ROUTE_CATALOG
+from personal_capital.routes import serialize_routes
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -32,16 +32,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "routes":
-        items = [
-            {
-                "path": spec.path,
-                "domain": spec.domain,
-                "action": spec.action,
-                "safety": spec.safety.value,
-            }
-            for spec in ROUTE_CATALOG.values()
-            if not args.domain or spec.domain == args.domain
-        ]
+        items = serialize_routes(args.domain)
         sys.stdout.write(json.dumps({"count": len(items), "routes": items}, indent=2) + "\n")
         return 0
 

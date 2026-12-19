@@ -67,7 +67,7 @@ def redact_text(value: str) -> str:
     return _BEARER_PATTERN.sub(r"\1[REDACTED_TOKEN]", scrubbed)
 
 
-def redact_sensitive(payload: Any) -> Any:
+def redact_sensitive(payload: Any, *, _parent_key: str = "") -> Any:
     """Recursively redact secret keys and inline PII patterns for safe telemetry and logs."""
     if isinstance(payload, dict):
         raw_mapping = cast("dict[object, Any]", payload)
@@ -76,18 +76,18 @@ def redact_sensitive(payload: Any) -> Any:
             key_str = str(raw_key)
             norm = normalize_field_key(key_str)
             if norm in NORMALIZED_SENSITIVE_KEYS and not (
-                norm == "code" and isinstance(raw_val, int) and not isinstance(raw_val, bool)
+                norm == "code" and _parent_key == "errors"
             ):
                 result[raw_key] = REDACTED_PLACEHOLDER
                 continue
-            result[raw_key] = redact_sensitive(raw_val)
+            result[raw_key] = redact_sensitive(raw_val, _parent_key=norm)
         return result
 
     if is_obj_list(payload):
-        return [redact_sensitive(item) for item in payload]
+        return [redact_sensitive(item, _parent_key=_parent_key) for item in payload]
 
     if is_obj_tuple(payload):
-        return tuple(redact_sensitive(item) for item in payload)
+        return tuple(redact_sensitive(item, _parent_key=_parent_key) for item in payload)
 
     if isinstance(payload, str):
         return redact_text(payload)

@@ -38,6 +38,9 @@ class CountingLiveTransport:
     def import_cookies(self, cookies: tuple[CookieRecord, ...]) -> None:
         return None
 
+    def clear_cookies(self) -> None:
+        return None
+
     def close(self) -> None:
         return None
 
@@ -149,30 +152,44 @@ def test_replay_transport_chained_record_once_and_offline_replay(tmp_path: Path)
     first_resp = recorder.send(req_accounts)
     assert inner.calls == 1
     first_decoded = json.loads(first_resp.text)
-    # RECORD_ONCE returns the scrubbed response immediately on miss for ID consistency
-    scrubbed_acct_id = first_decoded["spData"]["accounts"][0]["userAccountId"]
-    assert scrubbed_acct_id == 100001
-    assert first_decoded["spHeader"]["errors"][0]["code"] == 201
-    assert first_resp.header("X-CSRF") == "synthetic-redacted-token"
+    # Live RECORD_ONCE returns live response to preserve rotated CSRF & live IDs during recording
+    live_acct_id = first_decoded["spData"]["accounts"][0]["userAccountId"]
+    assert live_acct_id == 5551234
+    assert not (cassette_dir / "_id_maps.json").exists()
 
-    # Follow-up live call passing real ID 5551234 records under scrubbed key [100001]
+    # Follow-up live call passing real ID 5551234 (with whitespace) records under scrubbed key
     req_holdings_live = HttpRequest(
         method=HttpMethod.POST,
         url="https://pc-api.empower-retirement.com/api/invest/getHoldings",
-        payload={"userAccountIds": "[5551234]", "csrf": "live-secret-csrf"},
+        payload={
+            "userAccountIds": f" [{live_acct_id}] ",
+            "code": 482913,
+            "csrf": "live-secret-csrf",
+        },
         encoding=PayloadEncoding.FORM_URLENCODED,
     )
     recorder.send(req_holdings_live)
     assert inner.calls == 2
 
-    # Separate offline session passes synthetic ID [100001] read from getAccounts2 cassette
+    # Separate offline session reads scrubbed getAccounts2 cassette -> gets synthetic ID 100001
     offline_store = CassetteStore(cassette_dir)
     offline = ReplayTransport(mode=CassetteMode.REPLAY_ONLY, store=offline_store)
+    replayed_accounts = offline.send(req_accounts)
+    replayed_accounts_json = json.loads(replayed_accounts.text)
+    scrubbed_acct_id = replayed_accounts_json["spData"]["accounts"][0]["userAccountId"]
+    assert scrubbed_acct_id == 100001
+    assert replayed_accounts_json["spHeader"]["errors"][0]["code"] == 201
+    assert replayed_accounts.header("X-CSRF") == "synthetic-redacted-token"
+
     replayed_holdings = offline.send(
         HttpRequest(
             method=HttpMethod.POST,
             url="https://pc-api.empower-retirement.com/api/invest/getHoldings",
-            payload={"userAccountIds": f"[{scrubbed_acct_id}]", "csrf": "offline-csrf"},
+            payload={
+                "userAccountIds": f"[{scrubbed_acct_id}]",
+                "code": "synthetic-redacted-token",
+                "csrf": "offline-csrf",
+            },
             encoding=PayloadEncoding.FORM_URLENCODED,
         )
     )

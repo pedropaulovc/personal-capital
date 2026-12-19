@@ -189,6 +189,8 @@ def test_non_canonical_forbidden_path_variants_still_blocked(variant_path: str) 
         "/transfer/submitTransfer?x=1",
         "/transfer/submitTransfer#frag",
         "/transfer/%73ubmitTransfer",
+        "/transfer/submitTransfer;jsessionid=1",
+        "/api",
         r"\transfer\submitTransfer",
     ],
 )

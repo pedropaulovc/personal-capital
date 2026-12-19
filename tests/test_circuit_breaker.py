@@ -105,6 +105,18 @@ def test_rate_limit_429_honors_retry_after_header_and_rejects_inf() -> None:
         breaker_date.inspect_rpc_response("/newaccount/getAccounts2", resp_date)
     assert date_exc.value.retry_after_seconds == pytest.approx(80.0)
 
+    # Pre-1970 Retry-After HTTP-date must not raise OSError on Windows before tripping
+    breaker_pre1970 = CircuitBreaker(wall_clock=lambda: now, rate_limit_cooldown_seconds=900.0)
+    resp_pre1970 = HttpResponse(
+        status_code=429,
+        headers={"Retry-After": "Thu, 01 Jan 1960 00:00:00 GMT"},
+        text="{}",
+        url="https://pc-api.empower-retirement.com/api/newaccount/getAccounts2",
+    )
+    with pytest.raises(RateLimitError):
+        breaker_pre1970.inspect_rpc_response("/newaccount/getAccounts2", resp_pre1970)
+    assert breaker_pre1970.snapshot().state == CircuitState.OPEN
+
 
 def test_200_json_with_challenge_phrase_does_not_false_trip_and_unlink_resets(
     tmp_path: Path,
