@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+import sys
+import types
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -11,11 +13,14 @@ from personal_capital.auth import (
     AuthService,
     AuthStateMachine,
     Credentials,
+    bootstrap_session_via_headed_playwright,
     import_session_from_curl,
     import_session_from_har,
     import_session_from_playwright_storage,
+    is_trusted_empower_domain,
     resolve_credentials,
 )
+from personal_capital.auth.importers import is_dashboard_url
 from personal_capital.cli import main as cli_main
 from personal_capital.enums import (
     AuthFlowKind,
@@ -26,13 +31,17 @@ from personal_capital.enums import (
 )
 from personal_capital.exceptions import (
     CloudflareChallengeError,
+    EmpowerAuthError,
     EmpowerConfigurationError,
     InteractivePromptRequiredError,
     InvalidAuthTransitionError,
     LoginRejectedError,
+    SessionExpiredError,
+    TwoFactorRequiredError,
 )
 from personal_capital.rpc import RpcClient
 from personal_capital.session import SessionState, SessionStore
+from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
 from personal_capital.transport.protocol import CookieRecord, HttpRequest, HttpResponse
 from personal_capital.transport.replay_transport import ReplayTransport
 
@@ -40,6 +49,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from _pytest.capture import CaptureFixture
+    from _pytest.monkeypatch import MonkeyPatch
 
 
 def test_session_store_roundtrip_null_guards_and_untrusted_host_rejection(tmp_path: Path) -> None:
@@ -532,3 +542,369 @@ def test_query_session_auth_level_user_agent_preservation_and_code_920_fallback(
     restored_after_reject = svc_rej.restore_cached_session()
     assert restored_after_reject is not None
     assert svc_rej.phase == AuthPhase.SESSION_AUTHENTICATED
+
+
+def test_session_store_edge_cases_and_recovery_over_bad_file(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    sess_path = tmp_path / "session.json"
+    store = SessionStore(sess_path)
+
+    # Boolean version (`true == 1` in Python) must be rejected
+    sess_path.write_text(
+        json.dumps({"version": True, "csrf": "tok", "cookies": []}),
+        encoding="utf-8",
+    )
+    assert store.load() is None
+
+    # Huge integer saved_at_epoch (> 1e308) must not raise OverflowError
+    sess_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "csrf": "tok",
+                "cookies": [],
+                "saved_at_epoch": 10**400,
+            }
+        ),
+        encoding="utf-8",
+    )
+    huge_loaded = store.load()
+    assert huge_loaded is not None
+    assert huge_loaded.saved_at_epoch == 0.0
+
+    # Untrusted base_url on disk raises on explicit load(), YET save() can overwrite & repair it
+    sess_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "csrf": "tok",
+                "cookies": [],
+                "base_url": "https://evil.example.com",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(EmpowerConfigurationError):
+        store.load()
+
+    repaired = store.save(SessionState(csrf="repaired-csrf", cookies=()))
+    assert repaired.csrf == "repaired-csrf"
+    assert store.load() is not None
+
+    # Simulate POSIX world-readable file permissions (0644) -> load() raises, save() recovers
+    def _always_insecure(_path: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        "personal_capital.session._has_insecure_posix_permissions", _always_insecure
+    )
+    with pytest.raises(EmpowerConfigurationError, match="world/group-readable"):
+        store.load()
+    recovered = store.save(SessionState(csrf="recovered-csrf", cookies=()))
+    assert recovered.csrf == "recovered-csrf"
+
+
+def test_domain_validation_origin_derivation_and_dashboard_urls(tmp_path: Path) -> None:
+    assert is_trusted_empower_domain("ira.empower-retirement.com")
+    assert is_trusted_empower_domain(".empower-retirement.com")
+    assert is_trusted_empower_domain("home.personalcapital.com")
+    assert not is_trusted_empower_domain("evil.com/.empower-retirement.com")
+    assert not is_trusted_empower_domain("attacker@foo.empower-retirement.com")
+    assert not is_trusted_empower_domain("bad..empower-retirement.com")
+    assert not is_trusted_empower_domain("-bad.empower-retirement.com")
+
+    assert is_dashboard_url("https://ira.empower-retirement.com/dashboard/#/user/home")
+    assert is_dashboard_url("https://ira.empower-retirement.com/participant/#/dashboard")
+    assert is_dashboard_url("https://home.personalcapital.com/page/login/app#/dashboard/home")
+    assert not is_dashboard_url("https://ira.empower-retirement.com/dashboard-login")
+    assert not is_dashboard_url(
+        "https://ira.empower-retirement.com/participant/?redirect=/dashboard"
+    )
+
+    # Foreign cURL URL must be rejected rather than importing third-party cookies onto Empower
+    with pytest.raises(EmpowerAuthError, match="trusted Empower"):
+        import_session_from_curl(
+            "curl 'https://other-site.example.com/api/x' -H 'Cookie: sid=1' -d 'csrf=abc'"
+        )
+
+    # Any trusted personalcapital.com host maps consistently to home.personalcapital.com
+    pc_state = import_session_from_curl(
+        "curl 'https://app.personalcapital.com/api/newaccount/getAccounts2' "
+        "-H 'Cookie: JSESSIONID=pc1' -d 'csrf=pc-csrf'"
+    )
+    assert pc_state.base_url == "https://home.personalcapital.com"
+    assert pc_state.cookies[0].domain == ".personalcapital.com"
+
+    # Playwright storage with .personalcapital.com cookies, Infinity expires, and secure=null
+    pw_path = tmp_path / "pc_state.json"
+    pw_path.write_text(
+        '{"cookies": [{"name": "JSESSIONID", "value": "pc-pw", '
+        '"domain": ".personalcapital.com", "path": "/", "expires": Infinity, "secure": null}]}',
+        encoding="utf-8",
+    )
+    pw_imported = import_session_from_playwright_storage(pw_path, csrf="csrf-pc-pw")
+    assert pw_imported.base_url == "https://home.personalcapital.com"
+    assert pw_imported.cookies[0].expires_epoch is None
+    assert pw_imported.cookies[0].security == CookieSecurity.SECURE_ONLY
+
+
+def test_myerira_auth_level_guards_keepalive_and_legacy_sms_2fa(tmp_path: Path) -> None:
+    def mfa_on_success_responder(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/api/auth/multiauth/noauth/authenticate"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"success": true, "idToken": "tok-1"}',
+                url=req.url,
+            )
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=json.dumps(
+                {
+                    "spHeader": {
+                        "success": True,
+                        "authLevel": "MFA_REQUIRED",
+                        "csrf": "csrf-mfa-1",
+                    }
+                }
+            ),
+            url=req.url,
+        )
+
+    svc_mfa = AuthService(
+        RpcClient(ReplayTransport(stub_handler=mfa_on_success_responder)),
+        session_store=SessionStore(tmp_path / "mfa.json"),
+    )
+    with pytest.raises(TwoFactorRequiredError):
+        svc_mfa.start_login(Credentials(username="u@example.test", password="pw"))
+    assert svc_mfa.phase == AuthPhase.TOKEN_ISSUED
+
+    # Legacy SMS 2FA full lifecycle + keepalive authLevel validation
+    def legacy_sms_responder(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/page/login/goHome"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "text/html"},
+                text="<script>window.csrf = 'land-csrf';</script>",
+                url=req.url,
+            )
+        if req.url.endswith("/api/login/identifyUser"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=json.dumps(
+                    {
+                        "spHeader": {
+                            "success": True,
+                            "authLevel": "USER_IDENTIFIED",
+                            "csrf": "id-csrf",
+                        }
+                    }
+                ),
+                url=req.url,
+            )
+        if req.url.endswith("/api/credential/challengeSms"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"spHeader": {"success": true, "csrf": "id-csrf"}}',
+                url=req.url,
+            )
+        if req.url.endswith("/api/credential/authenticateSms"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"spHeader": {"success": true, "csrf": "sms-csrf"}}',
+                url=req.url,
+            )
+        if req.url.endswith("/api/credential/authenticatePassword"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=json.dumps(
+                    {
+                        "spHeader": {
+                            "success": True,
+                            "authLevel": "SESSION_AUTHENTICATED",
+                            "csrf": "legacy-authed-csrf",
+                        }
+                    }
+                ),
+                url=req.url,
+            )
+        if req.url.endswith("/api/login/keepalive"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"spHeader": {"success": true, "authLevel": "NONE"}}',
+                url=req.url,
+            )
+        raise AssertionError(f"Unexpected URL: {req.url}")
+
+    svc_leg = AuthService(
+        RpcClient(ReplayTransport(stub_handler=legacy_sms_responder)),
+        session_store=SessionStore(tmp_path / "leg_sms.json"),
+    )
+    creds = Credentials(username="u@example.test", password="pw")
+    leg_saved = svc_leg.authenticate(
+        creds,
+        flow=AuthFlowKind.LEGACY_IDENTIFY,
+        sms_code_provider=lambda: "112233",
+    )
+    assert leg_saved.csrf == "legacy-authed-csrf"
+
+    with pytest.raises(SessionExpiredError):
+        svc_leg.keepalive()
+    assert svc_leg.phase == AuthPhase.SESSION_EXPIRED
+
+
+def test_apply_session_state_synchronizes_base_url_and_user_agent(tmp_path: Path) -> None:
+    curl_tr = CurlCffiTransport()
+    try:
+        rpc = RpcClient(curl_tr)
+        svc = AuthService(rpc, session_store=SessionStore(tmp_path / "sync.json"))
+        svc.apply_session_state(
+            SessionState(
+                csrf="pc-tok",
+                cookies=(
+                    CookieRecord(
+                        name="JSESSIONID",
+                        value="pc-cookie",
+                        domain=".personalcapital.com",
+                    ),
+                ),
+                base_url="https://home.personalcapital.com",
+                user_agent="SyncedChrome/132",
+            )
+        )
+        assert rpc.base_url == "https://home.personalcapital.com"
+        assert curl_tr.frontend_origin == "https://home.personalcapital.com"
+        assert curl_tr.user_agent == "SyncedChrome/132"
+    finally:
+        curl_tr.close()
+
+
+def test_headed_playwright_bootstrap_and_cli_subcommands(
+    tmp_path: Path,
+    capsys: CaptureFixture[str],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "https://ira.empower-retirement.com/participant/#/dashboard"
+
+        def goto(self, url: str, *, wait_until: str) -> None:
+            assert wait_until == "domcontentloaded"
+
+        def evaluate(self, expr: str) -> str:
+            if "navigator.userAgent" in expr:
+                return "HeadedChrome/131"
+            return "headed-csrf-789"
+
+        def content(self) -> str:
+            return ""
+
+        def wait_for_timeout(self, ms: int) -> None:
+            return None
+
+    class _FakeContext:
+        def __init__(self) -> None:
+            self.pages = [_FakePage()]
+            self.closed = False
+
+        def new_page(self) -> _FakePage:
+            return _FakePage()
+
+        def cookies(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "name": "JSESSIONID",
+                    "value": "headed-jsess",
+                    "domain": ".empower-retirement.com",
+                    "path": "/",
+                    "expires": 1950000000,
+                    "secure": True,
+                }
+            ]
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeChromium:
+        def launch_persistent_context(
+            self,
+            *,
+            user_data_dir: str,
+            headless: bool,
+        ) -> _FakeContext:
+            assert headless is False
+            assert user_data_dir
+            return _FakeContext()
+
+    class _FakePlaywrightRuntime:
+        def __init__(self) -> None:
+            self.chromium = _FakeChromium()
+
+        def start(self) -> _FakePlaywrightRuntime:
+            return self
+
+        def stop(self) -> None:
+            return None
+
+    fake_sync_api = types.ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: _FakePlaywrightRuntime()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    bootstrapped = bootstrap_session_via_headed_playwright(
+        profile_dir=tmp_path / "pw-profile",
+        timeout_seconds=5.0,
+    )
+    assert bootstrapped.csrf == "headed-csrf-789"
+    assert bootstrapped.user_agent == "HeadedChrome/131"
+    assert bootstrapped.base_url == "https://pc-api.empower-retirement.com"
+
+    sess_file = tmp_path / "cli_sess.json"
+    circuit_file = tmp_path / "cli_circuit.json"
+
+    rc_browser = cli_main(
+        [
+            "--session",
+            str(sess_file),
+            "--circuit-file",
+            str(circuit_file),
+            "auth",
+            "browser",
+            "--profile-dir",
+            str(tmp_path / "pw-profile-cli"),
+        ]
+    )
+    assert rc_browser == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "bootstrapped"
+
+    rc_status = cli_main(
+        ["--session", str(sess_file), "--circuit-file", str(circuit_file), "auth", "status"]
+    )
+    assert rc_status == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["has_cached_session"] is True
+
+    assert (
+        cli_main(
+            [
+                "--session",
+                str(sess_file),
+                "--circuit-file",
+                str(circuit_file),
+                "auth",
+                "reset-circuit",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert cli_main(["--session", str(sess_file), "auth", "logout"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "cleared"
+    assert not sess_file.exists()

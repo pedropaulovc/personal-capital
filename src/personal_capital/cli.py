@@ -24,11 +24,13 @@ from personal_capital.rpc import RpcClient
 from personal_capital.session import (
     DEFAULT_BROWSER_PROFILE_DIR,
     DEFAULT_CIRCUIT_PATH,
+    SessionState,
     SessionStore,
     resolve_default_session_path,
 )
 from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_API_BASE_URL,
+    DEFAULT_FRONTEND_ORIGIN,
     DEFAULT_USER_AGENT,
     CurlCffiTransport,
 )
@@ -144,33 +146,48 @@ def build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     return parser, auth_cmd
 
 
-def _build_live_auth_service(args: argparse.Namespace, store: SessionStore) -> AuthService:
-    cached = store.load()
+def _build_live_auth_service(
+    args: argparse.Namespace,
+    store: SessionStore,
+    *,
+    cached: SessionState | None = None,
+    breaker: CircuitBreaker | None = None,
+) -> AuthService:
     ua = cached.user_agent if cached is not None else DEFAULT_USER_AGENT
     base_url = cached.base_url if cached is not None else DEFAULT_API_BASE_URL
-    transport = CurlCffiTransport(user_agent=ua)
+    frontend_origin = (
+        "https://home.personalcapital.com"
+        if base_url == "https://home.personalcapital.com"
+        else DEFAULT_FRONTEND_ORIGIN
+    )
+    transport = CurlCffiTransport(
+        frontend_origin=frontend_origin,
+        user_agent=ua,
+    )
     pacing_profile = PacingProfile(str(args.pacing))
     pacer = PacingController(pacing_profile, transport_kind=transport.kind)
-    breaker = CircuitBreaker(state_path=args.circuit_file)
+    circuit_path: Path = args.circuit_file.expanduser()
+    resolved_breaker = breaker if breaker is not None else CircuitBreaker(state_path=circuit_path)
     rpc = RpcClient(
         transport,
         base_url=base_url,
         pacing=pacer,
-        circuit_breaker=breaker,
+        circuit_breaker=resolved_breaker,
     )
     return AuthService(rpc, session_store=store)
 
 
 def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser) -> int:
     session_path: Path = (
-        args.session if args.session is not None else resolve_default_session_path()
+        args.session.expanduser() if args.session is not None else resolve_default_session_path()
     )
+    circuit_path: Path = args.circuit_file.expanduser()
     store = SessionStore(session_path)
-    breaker = CircuitBreaker(state_path=args.circuit_file)
 
     subcmd = args.auth_command
     if subcmd == "status":
         cached = store.load()
+        breaker = CircuitBreaker(state_path=circuit_path)
         circuit_snap = breaker.snapshot()
         result: dict[str, Any] = {
             "session_path": str(store.path),
@@ -183,9 +200,9 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
             "circuit_cooldown_until_epoch": circuit_snap.cooldown_until_epoch,
         }
         if args.verify and cached is not None:
-            svc = _build_live_auth_service(args, store)
+            svc = _build_live_auth_service(args, store, cached=cached, breaker=breaker)
             try:
-                svc.restore_cached_session()
+                svc.apply_session_state(cached)
                 health = svc.query_session()
                 result["verified_phase"] = health.phase.value
                 result["verified_auth_level"] = health.auth_level
@@ -196,7 +213,7 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
         return 0
 
     if subcmd == "import-curl":
-        source_file: Path | None = args.file
+        source_file: Path | None = args.file.expanduser() if args.file is not None else None
         raw_text = (
             source_file.read_text(encoding="utf-8") if source_file is not None else sys.stdin.read()
         )
@@ -215,7 +232,7 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
         return 0
 
     if subcmd == "import-har":
-        imported = import_session_from_har(args.har_path)
+        imported = import_session_from_har(args.har_path.expanduser())
         saved = store.save(imported)
         _emit_json(
             {
@@ -228,7 +245,10 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
         return 0
 
     if subcmd == "import-playwright":
-        imported = import_session_from_playwright_storage(args.storage_path, csrf=str(args.csrf))
+        imported = import_session_from_playwright_storage(
+            args.storage_path.expanduser(),
+            csrf=str(args.csrf),
+        )
         saved = store.save(imported)
         _emit_json(
             {
@@ -242,7 +262,7 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
 
     if subcmd == "browser":
         captured = bootstrap_session_via_headed_playwright(
-            profile_dir=args.profile_dir,
+            profile_dir=args.profile_dir.expanduser(),
             timeout_seconds=float(args.timeout),
         )
         saved = store.save(captured)
@@ -257,7 +277,7 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
         return 0
 
     if subcmd == "login":
-        creds = resolve_credentials(dotenv_path=args.dotenv)
+        creds = resolve_credentials(dotenv_path=args.dotenv.expanduser())
         if creds is None:
             sys.stderr.write(
                 "Missing EMPOWER_USERNAME/EMPOWER_EMAIL or EMPOWER_PASSWORD in env or .env.\n"
@@ -268,7 +288,8 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
             if sys.stdin and sys.stdin.isatty()
             else PromptPolicy.NON_INTERACTIVE
         )
-        svc = _build_live_auth_service(args, store)
+        cached_for_login = store.load_or_none_on_invalid()
+        svc = _build_live_auth_service(args, store, cached=cached_for_login)
         try:
             saved = svc.authenticate(
                 creds,
@@ -288,6 +309,7 @@ def _handle_auth(args: argparse.Namespace, auth_parser: argparse.ArgumentParser)
         return 0
 
     if subcmd == "reset-circuit":
+        breaker = CircuitBreaker(state_path=circuit_path)
         breaker.reset()
         _emit_json({"status": "reset", "circuit_state": breaker.snapshot().state.value})
         return 0

@@ -19,31 +19,36 @@ from personal_capital.enums import (
     EndpointSafety,
     EnvelopeCheckMode,
     HeaderStatus,
-    HttpMethod,
-    PayloadEncoding,
     PromptPolicy,
     UnknownRoutePolicy,
 )
 from personal_capital.exceptions import (
     EmpowerAuthError,
+    EmpowerConfigurationError,
     InteractivePromptRequiredError,
     LoginRejectedError,
     SessionExpiredError,
     TwoFactorRequiredError,
 )
 from personal_capital.routes import lookup_route
-from personal_capital.session import SessionState, SessionStore, generate_device_fingerprint
+from personal_capital.session import (
+    ALLOWED_BASE_URLS,
+    SessionState,
+    SessionStore,
+    generate_device_fingerprint,
+)
 from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_USER_AGENT,
     CurlCffiTransport,
 )
-from personal_capital.transport.protocol import HttpRequest
+from personal_capital.transport.replay_transport import ReplayTransport
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
     from personal_capital.rpc import RpcClient, RpcEnvelope, SpHeader
+    from personal_capital.transport.protocol import HttpTransport
 
 _AUTHENTICATED_LEVELS: frozenset[str] = frozenset({"SESSION_AUTHENTICATED"})
 _REMEMBERED_LEVELS: frozenset[str] = frozenset({"USER_REMEMBERED", "DEVICE_AUTHORIZED"})
@@ -137,6 +142,11 @@ class SessionHealth:
     username: str | None = None
 
 
+def _unwrap_curl_transport(transport: HttpTransport) -> CurlCffiTransport | None:
+    underlying = transport.inner if isinstance(transport, ReplayTransport) else transport
+    return underlying if isinstance(underlying, CurlCffiTransport) else None
+
+
 class AuthService:
     """Coordinates session restoration, validation, keepalive, and two-phase MFA login flows."""
 
@@ -152,11 +162,9 @@ class AuthService:
         self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
         self._device_fingerprint = ""
         self._username_hint = ""
-        self._user_agent = (
-            rpc.transport.user_agent
-            if isinstance(rpc.transport, CurlCffiTransport)
-            else DEFAULT_USER_AGENT
-        )
+        self._last_persisted_session: SessionState | None = None
+        curl_tr = _unwrap_curl_transport(rpc.transport)
+        self._user_agent = curl_tr.user_agent if curl_tr is not None else DEFAULT_USER_AGENT
 
     @property
     def phase(self) -> AuthPhase:
@@ -170,34 +178,46 @@ class AuthService:
         """Close the underlying RPC transport."""
         self._rpc.transport.close()
 
-    def _apply_session_to_runtime(self, state: SessionState) -> None:
+    def apply_session_state(self, state: SessionState) -> None:
+        """Synchronize an in-memory SessionState onto the active RPC client and transport."""
+        clean_base = state.base_url.rstrip("/")
+        if clean_base not in ALLOWED_BASE_URLS:
+            raise EmpowerConfigurationError(
+                f"SessionState specifies untrusted base_url {state.base_url!r}."
+            )
+        self._rpc.set_base_url(clean_base)
+        self._user_agent = state.user_agent or DEFAULT_USER_AGENT
+        curl_tr = _unwrap_curl_transport(self._rpc.transport)
+        if curl_tr is not None:
+            curl_tr.set_user_agent(self._user_agent)
         self._rpc.transport.import_cookies(state.cookies)
         self._rpc.set_csrf(state.csrf)
         self._rpc.set_last_server_change_id(state.last_server_change_id)
         self._device_fingerprint = state.device_fingerprint
         self._username_hint = state.username_hint
-        self._user_agent = state.user_agent or DEFAULT_USER_AGENT
+        self._last_persisted_session = state
         if self._state.phase == AuthPhase.REJECTED:
             self._state.reset()
-        self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+        if self._state.phase != AuthPhase.SESSION_AUTHENTICATED:
+            self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
 
     def restore_cached_session(self) -> SessionState | None:
         """Load cookies, CSRF, and lastServerChangeId from disk into the RPC transport."""
         loaded = self._store.load()
         if loaded is None:
             return None
-        self._apply_session_to_runtime(loaded)
+        self.apply_session_state(loaded)
         return loaded
 
     def apply_imported_session(self, session: SessionState) -> SessionState:
         """Apply an imported SessionState (from cURL, HAR, or Playwright) and persist it."""
         saved = self._store.save(session)
-        self._apply_session_to_runtime(saved)
+        self.apply_session_state(saved)
         return saved
 
     def persist_current_session(self) -> SessionState:
         """Snapshot current transport cookies + RPC CSRF/change-id to disk."""
-        return self._store.snapshot_from_runtime(
+        saved = self._store.snapshot_from_runtime(
             transport=self._rpc.transport,
             csrf=self._rpc.csrf,
             last_server_change_id=self._rpc.last_server_change_id,
@@ -206,6 +226,8 @@ class AuthService:
             device_fingerprint=self._device_fingerprint,
             username_hint=self._username_hint,
         )
+        self._last_persisted_session = saved
+        return saved
 
     def query_session(self) -> SessionHealth:
         """Validate the current session via `/login/querySession` and persist rotated CSRF."""
@@ -250,6 +272,14 @@ class AuthService:
             if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
                 self._state.transition(AuthPhase.SESSION_EXPIRED)
             raise
+        if env.header.auth_level not in _AUTHENTICATED_LEVELS:
+            self._rpc.set_csrf("")
+            if self._state.phase == AuthPhase.SESSION_AUTHENTICATED:
+                self._state.transition(AuthPhase.SESSION_EXPIRED)
+            raise SessionExpiredError(
+                f"/login/keepalive returned non-authenticated authLevel={env.header.auth_level!r}.",
+                endpoint="/login/keepalive",
+            )
         self.persist_current_session()
         return env
 
@@ -266,12 +296,18 @@ class AuthService:
 
         Never automatically retries rejected credentials or bot challenges.
         """
-        restored = self.restore_cached_session()
+        try:
+            restored = self.restore_cached_session()
+        except EmpowerConfigurationError:
+            restored = None
         if restored is not None:
             health = self.query_session()
             if health.phase == AuthPhase.SESSION_AUTHENTICATED:
-                reloaded = self._store.load()
-                return reloaded if reloaded is not None else restored
+                return (
+                    self._last_persisted_session
+                    if self._last_persisted_session is not None
+                    else restored
+                )
 
         try:
             self.start_login(credentials, flow=flow, device_binding=device_binding)
@@ -305,7 +341,7 @@ class AuthService:
         return self.persist_current_session()
 
     def _clear_runtime_auth_artifacts(self) -> None:
-        self._rpc.transport.import_cookies(())
+        self._rpc.transport.clear_cookies()
         self._rpc.set_csrf("")
         self._rpc.set_last_server_change_id(-1)
 
@@ -322,7 +358,7 @@ class AuthService:
 
         self._username_hint = credentials.username
         if not self._device_fingerprint:
-            existing = self._store.load()
+            existing = self._store.load_or_none_on_invalid()
             self._device_fingerprint = (
                 existing.device_fingerprint
                 if existing is not None and existing.device_fingerprint
@@ -389,7 +425,7 @@ class AuthService:
         bind_str = "true" if device_binding == DeviceBinding.BIND else "false"
 
         if self._active_flow == AuthFlowKind.UNIFIED_MYERIRA:
-            self._rpc.call(
+            sms_env = self._rpc.call(
                 "/credential/authenticateSmsFreemium",
                 {
                     "code": code.strip(),
@@ -398,6 +434,13 @@ class AuthService:
                     "bindDevice": bind_str,
                 },
             )
+            if sms_env.header.auth_level not in _AUTHENTICATED_LEVELS:
+                self._state.transition(AuthPhase.REJECTED)
+                raise LoginRejectedError(
+                    "Empower SMS verification did not establish an authenticated session "
+                    f"(authLevel={sms_env.header.auth_level!r}).",
+                    errors=tuple(e.raw for e in sms_env.header.errors),
+                )
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
             return self.persist_current_session()
 
@@ -448,8 +491,18 @@ class AuthService:
             check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
         )
         if token_env.header.status == HeaderStatus.SUCCESS:
-            self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
-            return
+            if token_env.header.auth_level in _AUTHENTICATED_LEVELS:
+                self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
+                return
+            if token_env.header.auth_level not in (None, "NONE") and self._rpc.csrf:
+                self._state.transition(AuthPhase.TOKEN_ISSUED)
+                raise TwoFactorRequiredError("SMS 2FA required to complete MYERIRA device binding.")
+            self._state.transition(AuthPhase.REJECTED)
+            raise LoginRejectedError(
+                "Empower token exchange succeeded without an authenticated authLevel "
+                f"(authLevel={token_env.header.auth_level!r}).",
+                errors=tuple(e.raw for e in token_env.header.errors),
+            )
 
         auth_required = any(
             str(err.code) == "200" or "authorization required" in err.message.lower()
@@ -548,26 +601,12 @@ class AuthService:
         self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
 
     def _fetch_landing_csrf(self) -> str:
-        landing_url = f"{self._rpc.base_url}/page/login/goHome"
-        self._rpc.circuit_breaker.before_request("/page/login/goHome")
-        self._rpc.pacing.wait_turn("/page/login/goHome")
-        self._rpc.circuit_breaker.before_request("/page/login/goHome")
-
-        if isinstance(self._rpc.transport, CurlCffiTransport):
-            resp = self._rpc.transport.fetch_isolated_get(landing_url)
-        else:
-            resp = self._rpc.transport.send(
-                HttpRequest(
-                    method=HttpMethod.GET,
-                    url=landing_url,
-                    encoding=PayloadEncoding.EMPTY,
-                )
-            )
-        self._rpc.circuit_breaker.inspect_html_response("/page/login/goHome", resp)
-
+        resp = self._rpc.fetch_landing_page("/page/login/goHome")
         extracted = extract_csrf_from_html(resp.text)
         if not extracted:
-            raise EmpowerAuthError(f"Could not extract window.csrf from {landing_url}")
+            raise EmpowerAuthError(
+                f"Could not extract window.csrf from {self._rpc.base_url}/page/login/goHome"
+            )
         return extracted
 
     @staticmethod
