@@ -1,0 +1,220 @@
+"""Enumerations representing state, policy, and domain classifications across personal_capital."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+
+class PacingProfile(StrEnum):
+    """Human-like request pacing profile applied before outbound network calls."""
+
+    STEALTH = "stealth"
+    INTERACTIVE = "interactive"
+    OFF = "off"
+
+
+class PacingSafetyGate(StrEnum):
+    """Safety enforcement controlling whether PacingProfile.OFF is permitted."""
+
+    ENFORCE_REPLAY_ONLY = "enforce_replay_only"
+    ALLOW_UNPACED_LIVE_OVERRIDE = "allow_unpaced_live_override"
+
+
+class TransportKind(StrEnum):
+    """Underlying HTTP execution mechanism."""
+
+    CURL_CFFI = "curl_cffi"
+    PLAYWRIGHT_FETCH = "playwright_fetch"
+    REPLAY = "replay"
+
+
+class HttpMethod(StrEnum):
+    """HTTP verb supported by the transport and RPC layers."""
+
+    GET = "GET"
+    POST = "POST"
+
+
+class PayloadEncoding(StrEnum):
+    """Serialization format for HTTP request bodies."""
+
+    FORM_URLENCODED = "form_urlencoded"
+    JSON = "json"
+    EMPTY = "empty"
+
+
+class CircuitState(StrEnum):
+    """Lifecycle state of the anti-bot circuit breaker."""
+
+    CLOSED = "closed"
+    OPEN = "open"
+
+
+class CircuitTripReason(StrEnum):
+    """Cause recorded when the anti-bot circuit breaker trips open."""
+
+    NONE = "none"
+    CLOUDFLARE_CHALLENGE = "cloudflare_challenge"
+    HTTP_FORBIDDEN = "http_forbidden"
+    HTTP_RATE_LIMITED = "http_rate_limited"
+    UNEXPECTED_HTML_CHALLENGE = "unexpected_html_challenge"
+    AUTH_LOCKOUT = "auth_lockout"
+
+
+class EndpointSafety(StrEnum):
+    """Structural safety tier assigned to each Empower RPC endpoint."""
+
+    READ = "read"
+    AUTH_FLOW = "auth_flow"
+    DASHBOARD_MUTATION = "dashboard_mutation"
+    FORBIDDEN_MONEY_MOVEMENT = "forbidden_money_movement"
+
+
+class UnknownRoutePolicy(StrEnum):
+    """Policy governing calls to RPC paths absent from the static route catalog."""
+
+    TREAT_AS_DASHBOARD_MUTATION = "treat_as_dashboard_mutation"
+    TREAT_AS_READ = "treat_as_read"
+    BLOCK_UNCATALOGED = "block_uncataloged"
+
+
+class MutationPolicy(StrEnum):
+    """Caller-configured write policy enforced by RpcClient."""
+
+    READ_ONLY = "read_only"
+    DRY_RUN = "dry_run"
+    LIVE_WRITE = "live_write"
+
+
+class ExecutionStatus(StrEnum):
+    """Outcome indicating whether an RPC call hit the transport or was skipped by dry-run."""
+
+    EXECUTED = "executed"
+    DRY_RUN_SKIPPED = "dry_run_skipped"
+
+
+class EnvelopeCheckMode(StrEnum):
+    """Controls how RpcClient treats spHeader.success == False responses."""
+
+    RAISE_ON_FAILURE = "raise_on_failure"
+    RETURN_ENVELOPE = "return_envelope"
+
+
+class CassetteMode(StrEnum):
+    """VCR cassette recording and replay mode."""
+
+    PASSTHROUGH = "passthrough"
+    REPLAY_ONLY = "replay_only"
+    RECORD_ONCE = "record_once"
+    RECORD_OVERWRITE = "record_overwrite"
+
+
+class AuthPhase(StrEnum):
+    """Explicit state in the multi-step Empower authentication state machine."""
+
+    UNAUTHENTICATED = "unauthenticated"
+    CSRF_ACQUIRED = "csrf_acquired"
+    USER_IDENTIFIED = "user_identified"
+    TOKEN_ISSUED = "token_issued"
+    CHALLENGE_SENT = "challenge_sent"
+    MFA_VERIFIED = "mfa_verified"
+    SESSION_AUTHENTICATED = "session_authenticated"
+    SESSION_EXPIRED = "session_expired"
+    REJECTED = "rejected"
+
+
+class AuthFlowKind(StrEnum):
+    """Authentication protocol variant against Empower Personal Dashboard."""
+
+    AUTO = "auto"
+    UNIFIED_MYERIRA = "unified_myerira"
+    LEGACY_IDENTIFY = "legacy_identify"
+
+
+class ChallengeChannel(StrEnum):
+    """Out-of-band verification channel supported by Empower."""
+
+    SMS = "sms"
+
+
+class DeviceBinding(StrEnum):
+    """Controls whether authentication binds the client device to bypass future MFA prompts."""
+
+    BIND = "bind"
+    EPHEMERAL = "ephemeral"
+
+
+class PromptPolicy(StrEnum):
+    """Controls whether interactive terminal prompts are permitted."""
+
+    INTERACTIVE = "interactive"
+    NON_INTERACTIVE = "non_interactive"
+
+
+class CookieSecurity(StrEnum):
+    """TLS transport scope of a persisted RFC6265 cookie."""
+
+    SECURE_ONLY = "secure_only"
+    ANY_SCHEME = "any_scheme"
+
+
+class BalanceNature(StrEnum):
+    """Financial sign classification of an account."""
+
+    ASSET = "asset"
+    LIABILITY = "liability"
+
+
+class AccountOrigin(StrEnum):
+    """How an account was created in Empower Personal Dashboard."""
+
+    AGGREGATED = "aggregated"
+    MANUAL = "manual"
+
+
+class AccountLifecycle(StrEnum):
+    """Active or closed lifecycle status of an account."""
+
+    OPEN = "open"
+    CLOSED = "closed"
+
+
+class AccountCategoryGroup(StrEnum):
+    """Normalized high-level dashboard grouping for an account."""
+
+    CASH = "cash"
+    INVESTMENT = "investment"
+    CREDIT = "credit"
+    LOAN = "loan"
+    MORTGAGE = "mortgage"
+    OTHER = "other"
+
+
+class BalancePrecision(StrEnum):
+    """Indicates whether a historical daily balance reading is exact or interpolated by Empower."""
+
+    EXACT = "exact"
+    APPROXIMATE = "approximate"
+
+
+class CashflowDirection(StrEnum):
+    """Cashflow direction of a transaction."""
+
+    INFLOW = "inflow"
+    OUTFLOW = "outflow"
+    NEUTRAL = "neutral"
+
+
+class SpendingInterval(StrEnum):
+    """Aggregation interval accepted by /account/getUserSpending."""
+
+    WEEK = "WEEK"
+    MONTH = "MONTH"
+    YEAR = "YEAR"
+
+
+class OutputFormat(StrEnum):
+    """CLI serialization format."""
+
+    JSON = "json"
+    TABLE = "table"
