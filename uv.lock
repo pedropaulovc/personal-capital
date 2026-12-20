@@ -1091,7 +1091,7 @@ wheels = [
 ]
 
 [[package]]
-name = "personal-capital"
+name = "personal-capital-py"
 version = "1.0.0"
 source = { editable = "." }
 dependencies = [

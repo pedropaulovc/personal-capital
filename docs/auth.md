@@ -6,7 +6,7 @@ Sessions are stored at `~/.personal-capital/session.json` with `0600` file permi
 
 Pick whichever flow fits your setup:
 
-1. Headed Chromium login (recommended): opens a visible browser so you complete login and MFA yourself, then persists the resulting session.
+1. Headed Chromium login (recommended): opens a visible browser so you complete login and MFA yourself, then persists the resulting session. Requires the `[browser]` extra (`uv pip install "personal-capital-py[browser]"`) and Playwright's Chromium binary (`playwright install chromium`).
 
    ```powershell
    pc auth browser

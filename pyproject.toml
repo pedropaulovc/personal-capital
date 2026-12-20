@@ -1,9 +1,9 @@
 [build-system]
-requires = ["hatchling>=1.26.0"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "personal-capital"
+name = "personal-capital-py"
 version = "1.0.0"
 description = "Anti-bot-aware read/write Python client, CLI, and MCP server for Empower Personal Dashboard (ira.empower-retirement.com)"
 readme = "README.md"
