@@ -33,9 +33,13 @@ _SECRET_TOKEN_FIELDS: frozenset[str] = NORMALIZED_SENSITIVE_KEYS - frozenset(
     }
 )
 
-_ID_FIELDS_ACCOUNT: frozenset[str] = frozenset({"useraccountid", "accountid", "usersiteid"})
-_ID_FIELDS_TRANSACTION: frozenset[str] = frozenset({"usertransactionid"})
-_ID_FIELDS_PERSON: frozenset[str] = frozenset({"personid", "userguid", "guid", "deviceid"})
+_ID_FIELDS_ACCOUNT: frozenset[str] = frozenset(
+    {"useraccountid", "accountid", "usersiteid", "cashuseraccountid"}
+)
+_ID_FIELDS_TRANSACTION: frozenset[str] = frozenset({"usertransactionid", "recurringtransactionid"})
+_ID_FIELDS_PERSON: frozenset[str] = frozenset(
+    {"personid", "userguid", "guid", "deviceid", "userbudgetguid", "goalguid"}
+)
 
 _TEXT_PII_FIELDS: dict[str, str] = {
     "username": "user@example.test",
@@ -119,7 +123,7 @@ class FixtureScrubber:
         if norm_field in _ID_FIELDS_ACCOUNT and isinstance(value, (int, str)):
             return self._resolve_account_id(value, id_mode=id_mode)
 
-        if norm_field == "useraccountids":
+        if norm_field in ("useraccountids", "linkeduseraccountidlist"):
             return self._scrub_int_ids_field(
                 value,
                 singular_field="userAccountId",
@@ -484,7 +488,7 @@ class FixtureScrubber:
             self._resolve_account_id(value, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
             return
 
-        if norm_field == "useraccountids":
+        if norm_field in ("useraccountids", "linkeduseraccountidlist"):
             self._register_int_ids_field(
                 value,
                 singular_field="userAccountId",

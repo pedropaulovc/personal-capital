@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -57,7 +58,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from personal_capital.rpc import RpcClient, RpcEnvelope, SpHeader
-    from personal_capital.transport.protocol import HttpTransport
+    from personal_capital.transport.protocol import CookieRecord, HttpTransport
 
 _AUTHENTICATED_LEVELS: frozenset[str] = frozenset({"SESSION_AUTHENTICATED"})
 _REMEMBERED_LEVELS: frozenset[str] = frozenset({"USER_REMEMBERED", "DEVICE_AUTHORIZED"})
@@ -398,6 +399,7 @@ class AuthService:
         target_user = credentials.username.strip().lower()
         cached = self._store.load_or_none_on_invalid()
 
+        persistent_cookies: tuple[CookieRecord, ...] = ()
         if cached is not None and (
             not cached.username_hint.strip() or cached.username_hint.strip().lower() == target_user
         ):
@@ -411,9 +413,22 @@ class AuthService:
                     if self._last_persisted_session is not None
                     else cached
                 )
+            if not health.username or health.username.strip().lower() == target_user:
+                now_epoch = time.time()
+                persistent_cookies = tuple(
+                    c
+                    for c in cached.cookies
+                    if c.name.upper() != "JSESSIONID"
+                    and (c.expires_epoch is None or c.expires_epoch > now_epoch)
+                )
 
         try:
-            self.start_login(credentials, flow=flow, device_binding=device_binding)
+            self.start_login(
+                credentials,
+                flow=flow,
+                device_binding=device_binding,
+                persistent_cookies=persistent_cookies,
+            )
         except TwoFactorRequiredError:
             if sms_code_provider is None:
                 if prompt_policy == PromptPolicy.NON_INTERACTIVE:
@@ -454,10 +469,18 @@ class AuthService:
         *,
         flow: AuthFlowKind = AuthFlowKind.AUTO,
         device_binding: DeviceBinding = DeviceBinding.BIND,
+        persistent_cookies: tuple[CookieRecord, ...] = (),
     ) -> None:
         """Execute Phase 1 of authentication; raises TwoFactorRequiredError if SMS MFA is needed."""
         self._state.reset()
         self._clear_runtime_auth_artifacts()
+        if persistent_cookies:
+            sanitized_persistent = sanitize_session_cookies(
+                persistent_cookies,
+                default_domain=default_cookie_domain_for_base_url(self._rpc.base_url),
+            )
+            if sanitized_persistent:
+                self._rpc.transport.import_cookies(sanitized_persistent)
 
         self._username_hint = credentials.username
         if not self._device_fingerprint:

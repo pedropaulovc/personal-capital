@@ -10,7 +10,7 @@ from personal_capital._typing import empty_any_dict
 if TYPE_CHECKING:
     from decimal import Decimal
 
-    from personal_capital.enums import ExecutionStatus
+    from personal_capital.enums import CashManagerInclusion, ExecutionStatus
     from personal_capital.rpc import RpcEnvelope
 
 
@@ -32,6 +32,8 @@ class TransactionSplitSpec:
     amount: Decimal
     category_id: int
     description: str = ""
+    tags: tuple[int | str, ...] = ()
+    cash_manager_inclusion: CashManagerInclusion | None = None
 
 
 def build_mutation_receipt(envelope: RpcEnvelope) -> MutationReceipt:

@@ -359,3 +359,83 @@ class ResponseOrigin(StrEnum):
     LIVE_NETWORK = "live_network"
     OFFLINE_REPLAY = "offline_replay"
     RECORD_CACHE_HIT = "record_cache_hit"
+
+
+class TransactionSplitState(StrEnum):
+    """Indicates whether a transaction carries categorized child split allocations."""
+
+    UNSPLIT = "unsplit"
+    SPLIT = "split"
+
+
+class DuplicateState(StrEnum):
+    """Upstream duplicate-detection classification on a transaction."""
+
+    NORMAL = "normal"
+    DUPLICATE = "duplicate"
+
+
+class TransactionEditState(StrEnum):
+    """Indicates whether a transaction has been modified by the user."""
+
+    UNEDITED = "unedited"
+    USER_EDITED = "user_edited"
+
+
+class CreditDebitKind(StrEnum):
+    """Explicit upstream credit/debit sign indicator on a transaction."""
+
+    UNSPECIFIED = "unspecified"
+    CREDIT = "credit"
+    DEBIT = "debit"
+
+
+class TransactionAccountingFlag(StrEnum):
+    """Lossless upstream boolean accounting flags reported on a transaction."""
+
+    CASH_IN = "cash_in"
+    CASH_OUT = "cash_out"
+    INCOME = "income"
+    SPENDING = "spending"
+    CREDIT = "credit"
+    DEBIT = "debit"
+    INTEREST = "interest"
+    COST = "cost"
+
+
+class AccountCapabilityFlag(StrEnum):
+    """Lossless upstream account capability and attribute flags from `/newaccount/getAccounts2`."""
+
+    ON_US = "on_us"
+    ON_US_BANK = "on_us_bank"
+    ACCOUNT_NUMBER_VALIDATED = "account_number_validated"
+    USED_IN_FUNDING = "used_in_funding"
+    TAX_DEFERRED_OR_NON_TAXABLE = "tax_deferred_or_non_taxable"
+    ESOG = "esog"
+    PLAID_ACCOUNT = "plaid_account"
+    HOME = "home"
+    IAV_ELIGIBLE = "iav_eligible"
+    TRANSFER_ELIGIBLE_FOR_FUNDING = "transfer_eligible_for_funding"
+    EXCLUDE_FROM_HOUSEHOLD = "exclude_from_household"
+    PAYMENT_FROM_CAPABLE = "payment_from_capable"
+
+
+class HoldingPositionFlag(StrEnum):
+    """Lossless upstream position flags on an investment holding."""
+
+    CASH = "cash"
+    SHORT = "short"
+
+
+class ContactPriority(StrEnum):
+    """Primary vs secondary priority of a user profile contact channel."""
+
+    PRIMARY = "primary"
+    SECONDARY = "secondary"
+
+
+class BudgetMigrationState(StrEnum):
+    """Indicates whether an existing user budget was migrated into the unified budget format."""
+
+    UNMIGRATED = "unmigrated"
+    MIGRATED = "migrated"

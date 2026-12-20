@@ -6,10 +6,17 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from personal_capital._typing import empty_any_dict, is_obj_list, is_str_dict
+from personal_capital._typing import (
+    empty_any_dict,
+    empty_decimal_dict,
+    is_obj_list,
+    is_str_dict,
+)
+from personal_capital.enums import HoldingPositionFlag
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    extract_unmapped_fields,
     first_dict_list,
     first_present,
     to_decimal,
@@ -22,6 +29,133 @@ from personal_capital.models.common import (
 
 if TYPE_CHECKING:
     from datetime import date
+
+_HOLDING_POSITION_FLAG_MAP: tuple[tuple[str, HoldingPositionFlag], ...] = (
+    ("isCash", HoldingPositionFlag.CASH),
+    ("isShort", HoldingPositionFlag.SHORT),
+)
+
+_HOLDING_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "userAccountId",
+        "holdingId",
+        "userHoldingId",
+        "sourceAssetId",
+        "ticker",
+        "originalTicker",
+        "cusip",
+        "originalCusip",
+        "description",
+        "originalDescription",
+        "accountName",
+        "firmName",
+        "quantity",
+        "price",
+        "value",
+        "costBasis",
+        "holdingPercentage",
+        "oneDayValueChange",
+        "oneDayPercentChange",
+        "feesPerYear",
+        "fundFees",
+        "source",
+        "priceSource",
+        "holdingType",
+        "type",
+        "isCash",
+        "isShort",
+    }
+)
+
+_CLASSIFICATION_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "ticker",
+        "assetClass",
+        "classificationTypeName",
+        "assetSubclass",
+        "subType",
+        "percent",
+        "weight",
+        "value",
+    }
+)
+
+_HOLDINGS_SNAPSHOT_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "holdings",
+        "classifications",
+        "holdingsTotalValue",
+    }
+)
+
+_SECURITY_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "ticker",
+        "symbol",
+        "cusip",
+        "description",
+        "name",
+        "type",
+        "securityType",
+        "exchange",
+    }
+)
+
+_PERF_ACCOUNT_SUMMARY_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "userAccountId",
+        "accountName",
+        "siteName",
+        "currentBalance",
+        "endingBalance",
+        "balanceAsOfEndDate",
+        "percentOfTotal",
+        "dateRangePerformance",
+        "percentChange",
+        "dateRangePerformanceValueChange",
+        "oneDayPerformanceValueChange",
+        "oneDayBalanceValueChange",
+        "oneDayBalancePercentageChange",
+        "dateRangeBalanceValueChange",
+        "dateRangeBalancePercentageChange",
+        "cashFlow",
+        "income",
+        "expense",
+        "closedDate",
+    }
+)
+
+_QUOTE_ROW_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "ticker",
+        "longName",
+        "description",
+        "last",
+        "price",
+        "change",
+        "percentChange",
+        "date",
+        "bid",
+        "ask",
+        "volume",
+    }
+)
+
+_GRANT_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "grantId",
+        "userAccountId",
+        "companyName",
+        "ticker",
+        "grantType",
+        "type",
+        "totalShares",
+        "sharesGranted",
+        "vestedShares",
+        "exercisePrice",
+        "grantPrice",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +179,14 @@ class Holding:
     source: str = ""
     holding_type: str = ""
     source_asset_id: str = ""
+    firm_name: str = ""
+    security_type: str = ""
+    original_ticker: str = ""
+    original_cusip: str = ""
+    original_description: str = ""
+    holding_percentage: Decimal | None = None
+    position_flags: tuple[HoldingPositionFlag, ...] = ()
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
     raw: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
@@ -56,6 +198,8 @@ class AssetClassificationSlice:
     asset_class: str
     asset_subclass: str
     weight: Decimal
+    value: Decimal | None = None
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +209,7 @@ class HoldingsSnapshot:
     holdings: tuple[Holding, ...]
     classifications: tuple[AssetClassificationSlice, ...]
     total_value: Decimal
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +221,7 @@ class SecurityMatch:
     description: str
     security_type: str
     exchange: str
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
     raw: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
@@ -86,6 +232,8 @@ class PerformancePoint:
     entry_date: date
     user_account_id: int | None
     cumulative_percent: Decimal
+    annotation: str = ""
+    composite_inception_return: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +257,16 @@ class AccountPerformanceSummary:
     cash_flow: Decimal | None
     income: Decimal | None
     expense: Decimal | None
+    site_name: str = ""
+    percent_of_total: Decimal | None = None
+    balance_as_of_end_date: Decimal | None = None
+    one_day_performance_value_change: Decimal | None = None
+    one_day_balance_value_change: Decimal | None = None
+    one_day_balance_percent_change: Decimal | None = None
+    date_range_balance_value_change: Decimal | None = None
+    date_range_balance_percent_change: Decimal | None = None
+    closed_date: date | None = None
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,15 +288,22 @@ class MarketQuote:
     change: Decimal
     percent_change: Decimal
     as_of_date: date | None = None
+    bid: Decimal | None = None
+    ask: Decimal | None = None
+    volume: Decimal | None = None
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
 @dataclass(frozen=True, slots=True)
 class PortfolioVsBenchmarkPoint:
-    """Daily You-Index vs S&P 500 comparison point from `/invest/getQuotes`."""
+    """Daily You-Index vs market indices (`^INX`, `^DJI`, `^IXIC`) from `/invest/getQuotes`."""
 
     entry_date: date
     portfolio_percent: Decimal
     benchmark_percent: Decimal
+    dow_jones_percent: Decimal | None = None
+    nasdaq_percent: Decimal | None = None
+    extra_series: dict[str, Decimal] = field(default_factory=empty_decimal_dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,12 +329,15 @@ class EquityGrant:
     total_shares: Decimal
     vested_shares: Decimal
     exercise_price: Decimal | None
+    grant_price: Decimal | None = None
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
     raw: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
 def parse_holding(raw: dict[str, Any]) -> Holding:
     """Parse one position dictionary from `/invest/getHoldings`."""
     holding_id = to_id_str(raw, "holdingId", "userHoldingId", "sourceAssetId")
+    flags = tuple(flag for key, flag in _HOLDING_POSITION_FLAG_MAP if raw.get(key) is True)
     return Holding(
         user_account_id=to_int(raw.get("userAccountId")),
         holding_id=holding_id,
@@ -188,6 +356,14 @@ def parse_holding(raw: dict[str, Any]) -> Holding:
         source=clean_text(first_present(raw, "source", "priceSource")),
         holding_type=clean_text(first_present(raw, "holdingType", "type")),
         source_asset_id=to_id_str(raw, "sourceAssetId"),
+        firm_name=clean_text(raw.get("firmName")),
+        security_type=clean_text(raw.get("type")),
+        original_ticker=clean_text(raw.get("originalTicker")),
+        original_cusip=clean_text(raw.get("originalCusip")),
+        original_description=clean_text(raw.get("originalDescription")),
+        holding_percentage=to_optional_decimal(raw.get("holdingPercentage")),
+        position_flags=flags,
+        extra_fields=extract_unmapped_fields(raw, _HOLDING_CONSUMED_KEYS),
         raw=dict(raw),
     )
 
@@ -205,6 +381,8 @@ def parse_holdings_snapshot(sp_data: dict[str, Any]) -> HoldingsSnapshot:
                 ),
                 asset_subclass=clean_text(first_present(cls_row, "assetSubclass", "subType")),
                 weight=to_decimal(first_present(cls_row, "percent", "weight")),
+                value=to_optional_decimal(cls_row.get("value")),
+                extra_fields=extract_unmapped_fields(cls_row, _CLASSIFICATION_CONSUMED_KEYS),
             )
         )
     reported_total = to_optional_decimal(sp_data.get("holdingsTotalValue"))
@@ -217,6 +395,7 @@ def parse_holdings_snapshot(sp_data: dict[str, Any]) -> HoldingsSnapshot:
         holdings=holdings,
         classifications=tuple(slices),
         total_value=total_val,
+        extra_fields=extract_unmapped_fields(sp_data, _HOLDINGS_SNAPSHOT_CONSUMED_KEYS),
     )
 
 
@@ -230,6 +409,7 @@ def parse_security_matches(sp_data: dict[str, Any]) -> tuple[SecurityMatch, ...]
             description=clean_text(first_present(item, "description", "name")),
             security_type=clean_text(first_present(item, "type", "securityType")),
             exchange=clean_text(item.get("exchange")),
+            extra_fields=extract_unmapped_fields(item, _SECURITY_CONSUMED_KEYS),
             raw=dict(item),
         )
         for item in rows
@@ -244,12 +424,16 @@ def parse_performance_snapshot(sp_data: dict[str, Any]) -> PerformanceSnapshot:
         if dt is None:
             continue
         aggregate = to_optional_decimal(first_present(row, "aggregatePerformance", "performance"))
+        agg_ann = clean_text(row.get("aggregateAnnotation"))
+        comp_inc = to_optional_decimal(row.get("compositeInceptionReturn"))
         if aggregate is not None:
             inv_points.append(
                 PerformancePoint(
                     entry_date=dt,
                     user_account_id=None,
                     cumulative_percent=aggregate,
+                    annotation=agg_ann,
+                    composite_inception_return=comp_inc,
                 )
             )
         for k, v in row.items():
@@ -258,11 +442,13 @@ def parse_performance_snapshot(sp_data: dict[str, Any]) -> PerformanceSnapshot:
                 continue
             pct = to_optional_decimal(v)
             if pct is not None:
+                acct_ann = clean_text(row.get(f"{k}Annotation"))
                 inv_points.append(
                     PerformancePoint(
                         entry_date=dt,
                         user_account_id=acct_id,
                         cumulative_percent=pct,
+                        annotation=acct_ann,
                     )
                 )
 
@@ -294,6 +480,26 @@ def parse_performance_snapshot(sp_data: dict[str, Any]) -> PerformanceSnapshot:
                 cash_flow=to_optional_decimal(item.get("cashFlow")),
                 income=to_optional_decimal(item.get("income")),
                 expense=to_optional_decimal(item.get("expense")),
+                site_name=clean_text(item.get("siteName")),
+                percent_of_total=to_optional_decimal(item.get("percentOfTotal")),
+                balance_as_of_end_date=to_optional_decimal(item.get("balanceAsOfEndDate")),
+                one_day_performance_value_change=to_optional_decimal(
+                    item.get("oneDayPerformanceValueChange")
+                ),
+                one_day_balance_value_change=to_optional_decimal(
+                    item.get("oneDayBalanceValueChange")
+                ),
+                one_day_balance_percent_change=to_optional_decimal(
+                    item.get("oneDayBalancePercentageChange")
+                ),
+                date_range_balance_value_change=to_optional_decimal(
+                    item.get("dateRangeBalanceValueChange")
+                ),
+                date_range_balance_percent_change=to_optional_decimal(
+                    item.get("dateRangeBalancePercentageChange")
+                ),
+                closed_date=to_optional_date(item.get("closedDate")),
+                extra_fields=extract_unmapped_fields(item, _PERF_ACCOUNT_SUMMARY_CONSUMED_KEYS),
             )
         )
 
@@ -306,55 +512,101 @@ def parse_performance_snapshot(sp_data: dict[str, Any]) -> PerformanceSnapshot:
     )
 
 
+def _extract_index_by_date(
+    histories_dict: dict[str, Any],
+    *keys: str,
+) -> dict[date, Decimal]:
+    out: dict[date, Decimal] = {}
+    for row in first_dict_list(histories_dict, *keys):
+        dt = to_optional_date(row.get("date"))
+        val = to_optional_decimal(first_present(row, "percentChange", "close"))
+        if dt is not None and val is not None:
+            out[dt] = val
+    return out
+
+
 def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
-    """Parse spData from `/invest/getQuotes`."""
+    """Parse spData from `/invest/getQuotes` (supporting both dict and list `histories`)."""
     pvb: list[PortfolioVsBenchmarkPoint] = []
     histories_raw = sp_data.get("histories")
     if is_str_dict(histories_raw):
         you_rows = first_dict_list(histories_raw, "YOU", "you")
-        inx_by_date: dict[date, Decimal] = {}
-        for inx_row in first_dict_list(histories_raw, "^INX", "INX"):
-            dt = to_optional_date(inx_row.get("date"))
-            val = to_optional_decimal(first_present(inx_row, "percentChange", "close"))
-            if dt is not None and val is not None:
-                inx_by_date[dt] = val
+        inx_by_date = _extract_index_by_date(histories_raw, "^INX", "INX")
+        dji_by_date = _extract_index_by_date(histories_raw, "^DJI", "DJI")
+        ixic_by_date = _extract_index_by_date(histories_raw, "^IXIC", "IXIC")
+        known_series_keys = {"YOU", "you", "^INX", "INX", "^DJI", "DJI", "^IXIC", "IXIC"}
+        other_series_by_key: dict[str, dict[date, Decimal]] = {
+            str(sk): _extract_index_by_date(histories_raw, str(sk))
+            for sk in histories_raw
+            if str(sk) not in known_series_keys
+        }
         for you_row in you_rows:
             dt = to_optional_date(you_row.get("date"))
             you_val = to_optional_decimal(first_present(you_row, "percentChange", "close"))
             if dt is not None and you_val is not None:
+                extra_pt = {
+                    sk: series_map[dt]
+                    for sk, series_map in other_series_by_key.items()
+                    if dt in series_map
+                }
                 pvb.append(
                     PortfolioVsBenchmarkPoint(
                         entry_date=dt,
                         portfolio_percent=you_val,
                         benchmark_percent=inx_by_date.get(dt, Decimal(0)),
+                        dow_jones_percent=dji_by_date.get(dt),
+                        nasdaq_percent=ixic_by_date.get(dt),
+                        extra_series=extra_pt,
                     )
                 )
     elif is_obj_list(histories_raw):
+        known_row_keys = {"date", "YOU", "you", "^INX", "benchmark", "^DJI", "^IXIC"}
         for row in as_dict_list(histories_raw):
             dt = to_optional_date(row.get("date"))
             if dt is None:
                 continue
+            you_opt = to_optional_decimal(first_present(row, "YOU", "you"))
+            inx_opt = to_optional_decimal(first_present(row, "^INX", "benchmark"))
+            if you_opt is None and inx_opt is None:
+                continue
+            extra_pt: dict[str, Decimal] = {}
+            for rk, rv in row.items():
+                if rk in known_row_keys:
+                    continue
+                dec = to_optional_decimal(rv)
+                if dec is not None:
+                    extra_pt[str(rk)] = dec
             pvb.append(
                 PortfolioVsBenchmarkPoint(
                     entry_date=dt,
-                    portfolio_percent=to_decimal(first_present(row, "YOU", "you")),
-                    benchmark_percent=to_decimal(first_present(row, "^INX", "benchmark")),
+                    portfolio_percent=you_opt if you_opt is not None else Decimal(0),
+                    benchmark_percent=inx_opt if inx_opt is not None else Decimal(0),
+                    dow_jones_percent=to_optional_decimal(row.get("^DJI")),
+                    nasdaq_percent=to_optional_decimal(row.get("^IXIC")),
+                    extra_series=extra_pt,
                 )
             )
     pvb.sort(key=lambda p: p.entry_date)
 
-    quotes: list[MarketQuote] = []
     you_last = Decimal(0)
     you_change = Decimal(0)
     you_pct = Decimal(0)
+    latest_portfolio_raw = sp_data.get("latestPortfolio")
+    if is_str_dict(latest_portfolio_raw):
+        you_last = to_decimal(first_present(latest_portfolio_raw, "last", "price"))
+        you_change = to_decimal(latest_portfolio_raw.get("change"))
+        you_pct = to_decimal(latest_portfolio_raw.get("percentChange"))
 
-    for q_row in first_dict_list(sp_data, "quotes", "latestPortfolioQuotes"):
+    quotes: list[MarketQuote] = []
+    for q_row in first_dict_list(sp_data, "latestQuotes", "quotes", "latestPortfolioQuotes"):
         ticker = clean_text(q_row.get("ticker"))
-        last_val = to_decimal(first_present(q_row, "last", "price"))
+        last_opt = to_optional_decimal(first_present(q_row, "last", "price"))
+        if last_opt is None:
+            continue
         chg_val = to_decimal(q_row.get("change"))
         pct_val = to_decimal(q_row.get("percentChange"))
         if ticker.upper() == "YOU":
-            you_last = last_val
+            you_last = last_opt
             you_change = chg_val
             you_pct = pct_val
             continue
@@ -362,10 +614,14 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
             MarketQuote(
                 ticker=ticker,
                 description=clean_text(first_present(q_row, "longName", "description")),
-                last_price=last_val,
+                last_price=last_opt,
                 change=chg_val,
                 percent_change=pct_val,
                 as_of_date=to_optional_date(q_row.get("date")),
+                bid=to_optional_decimal(q_row.get("bid")),
+                ask=to_optional_decimal(q_row.get("ask")),
+                volume=to_optional_decimal(q_row.get("volume")),
+                extra_fields=extract_unmapped_fields(q_row, _QUOTE_ROW_CONSUMED_KEYS),
             )
         )
 
@@ -391,6 +647,8 @@ def parse_equity_grants(sp_data: dict[str, Any]) -> tuple[EquityGrant, ...]:
             total_shares=to_decimal(first_present(item, "totalShares", "sharesGranted")),
             vested_shares=to_decimal(item.get("vestedShares")),
             exercise_price=to_optional_decimal(first_present(item, "exercisePrice", "grantPrice")),
+            grant_price=to_optional_decimal(item.get("grantPrice")),
+            extra_fields=extract_unmapped_fields(item, _GRANT_CONSUMED_KEYS),
             raw=dict(item),
         )
         for item in rows

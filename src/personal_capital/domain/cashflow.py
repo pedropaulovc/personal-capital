@@ -1,4 +1,4 @@
-"""Spending, budgets, savings targets, annual cashflow, and read-only transfer queries."""
+"""Spending, user/category budgets, savings targets, annual cashflow, and transfer queries."""
 
 from __future__ import annotations
 
@@ -7,20 +7,28 @@ from typing import TYPE_CHECKING, Any
 
 from personal_capital.domain._validation import (
     call_mapping_mutation,
+    encode_account_ids,
     format_finite_decimal,
     require_calendar_year,
     require_enum_member,
+    require_non_empty_text,
+    require_positive_int,
     validate_date_range,
+    validate_mutation_mapping,
 )
-from personal_capital.enums import SpendingInterval
+from personal_capital.enums import EmptyMappingPolicy, SpendingInterval
 from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.models.cashflow import (
+    CategoryBudget,
     SavingsTargetSummary,
     SpendingPeriodSummary,
     TransferSummary,
+    UserBudgetSummary,
+    parse_category_budgets,
     parse_savings_target,
     parse_spending_summaries,
     parse_transfers,
+    parse_user_budget,
 )
 from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
 
@@ -33,7 +41,7 @@ if TYPE_CHECKING:
 
 
 class CashflowService:
-    """High-level interface to Empower spending, cashflow, savings, and read-only transfer views."""
+    """High-level interface to Empower spending, budgets, cashflow, savings, and transfer views."""
 
     def __init__(self, rpc: RpcClient) -> None:
         self._rpc = rpc
@@ -82,6 +90,153 @@ class CashflowService:
         env = self._rpc.call(
             "/account/setTargetSpending",
             {"amount": amt_str, "target": amt_str, "intervalType": valid_iv.value},
+        )
+        return build_mutation_receipt(env)
+
+    def get_user_budget(self) -> UserBudgetSummary:
+        """Fetch monthly user budget configuration (`/userBudget/getUserBudget`)."""
+        env = self._rpc.call("/userBudget/getUserBudget")
+        return parse_user_budget(env.data)
+
+    def add_user_budget(
+        self,
+        amount: Decimal,
+        *,
+        account_ids: Sequence[int] | None = None,
+        extra_fields: Mapping[str, Any] | None = None,
+    ) -> MutationReceipt:
+        """Create a monthly user budget (`/userBudget/addUserBudget`)."""
+        amt_str = format_finite_decimal(amount, field_name="amount")
+        reserved = frozenset(
+            {"amount", "userAccountIds"} if account_ids is not None else {"amount"}
+        )
+        payload: dict[str, Any] = (
+            validate_mutation_mapping(
+                extra_fields,
+                field_name="extra_fields",
+                reserved_keys=reserved,
+                empty_policy=EmptyMappingPolicy.ALLOW_EMPTY,
+            )
+            if extra_fields is not None
+            else {}
+        )
+        payload["amount"] = amt_str
+        if account_ids is not None:
+            payload["userAccountIds"] = encode_account_ids(account_ids)
+        env = self._rpc.call("/userBudget/addUserBudget", payload)
+        return build_mutation_receipt(env)
+
+    def update_user_budget(
+        self,
+        amount: Decimal,
+        *,
+        user_budget_guid: str = "",
+        account_ids: Sequence[int] | None = None,
+        extra_fields: Mapping[str, Any] | None = None,
+    ) -> MutationReceipt:
+        """Update monthly user budget amount or accounts (`/userBudget/updateUserBudget`)."""
+        amt_str = format_finite_decimal(amount, field_name="amount")
+        reserved_set = {"amount"}
+        if user_budget_guid.strip():
+            reserved_set.add("userBudgetGuid")
+        if account_ids is not None:
+            reserved_set.add("userAccountIds")
+        payload: dict[str, Any] = (
+            validate_mutation_mapping(
+                extra_fields,
+                field_name="extra_fields",
+                reserved_keys=frozenset(reserved_set),
+                empty_policy=EmptyMappingPolicy.ALLOW_EMPTY,
+            )
+            if extra_fields is not None
+            else {}
+        )
+        payload["amount"] = amt_str
+        if user_budget_guid.strip():
+            payload["userBudgetGuid"] = user_budget_guid.strip()
+        if account_ids is not None:
+            payload["userAccountIds"] = encode_account_ids(account_ids)
+        env = self._rpc.call("/userBudget/updateUserBudget", payload)
+        return build_mutation_receipt(env)
+
+    def list_category_budgets(self) -> tuple[CategoryBudget, ...]:
+        """Fetch per-category spending budgets (`/categoryBudget/getCategoryBudgets`)."""
+        env = self._rpc.call("/categoryBudget/getCategoryBudgets")
+        source: dict[str, Any] | list[Any] = list(env.items) if env.items else env.data
+        return parse_category_budgets(source)
+
+    def get_category_budget(self, budget_id: str) -> dict[str, Any]:
+        """Fetch a single per-category budget (`/categoryBudget/getCategoryBudget`)."""
+        clean_id = require_non_empty_text(budget_id, field_name="budget_id")
+        return self._rpc.call(
+            "/categoryBudget/getCategoryBudget",
+            {"categoryBudgetId": clean_id},
+        ).data
+
+    def add_category_budget(
+        self,
+        *,
+        category_id: int,
+        amount: Decimal,
+        extra_fields: Mapping[str, Any] | None = None,
+    ) -> MutationReceipt:
+        """Create a per-category spending budget (`/categoryBudget/addCategoryBudget`)."""
+        valid_cat = require_positive_int(category_id, field_name="category_id")
+        amt_str = format_finite_decimal(amount, field_name="amount")
+        payload: dict[str, Any] = (
+            validate_mutation_mapping(
+                extra_fields,
+                field_name="extra_fields",
+                reserved_keys=frozenset({"categoryId", "amount"}),
+                empty_policy=EmptyMappingPolicy.ALLOW_EMPTY,
+            )
+            if extra_fields is not None
+            else {}
+        )
+        payload["categoryId"] = str(valid_cat)
+        payload["amount"] = amt_str
+        env = self._rpc.call("/categoryBudget/addCategoryBudget", payload)
+        return build_mutation_receipt(env)
+
+    def update_category_budget(
+        self,
+        budget_id: str,
+        *,
+        amount: Decimal,
+        category_id: int | None = None,
+        extra_fields: Mapping[str, Any] | None = None,
+    ) -> MutationReceipt:
+        """Update a per-category spending budget (`/categoryBudget/updateCategoryBudget`)."""
+        clean_id = require_non_empty_text(budget_id, field_name="budget_id")
+        amt_str = format_finite_decimal(amount, field_name="amount")
+        reserved = (
+            frozenset({"categoryBudgetId", "amount", "categoryId"})
+            if category_id is not None
+            else frozenset({"categoryBudgetId", "amount"})
+        )
+        payload: dict[str, Any] = (
+            validate_mutation_mapping(
+                extra_fields,
+                field_name="extra_fields",
+                reserved_keys=reserved,
+                empty_policy=EmptyMappingPolicy.ALLOW_EMPTY,
+            )
+            if extra_fields is not None
+            else {}
+        )
+        payload["categoryBudgetId"] = clean_id
+        payload["amount"] = amt_str
+        if category_id is not None:
+            payload["categoryId"] = str(require_positive_int(category_id, field_name="category_id"))
+        env = self._rpc.call("/categoryBudget/updateCategoryBudget", payload)
+        return build_mutation_receipt(env)
+
+    def delete_category_budget(self, budget_id: str) -> MutationReceipt:
+        """Delete a per-category spending budget (`/categoryBudget/deleteCategoryBudget`)."""
+        clean_id = require_non_empty_text(budget_id, field_name="budget_id")
+        env = self._rpc.call(
+            "/categoryBudget/deleteCategoryBudget",
+            {"categoryBudgetId": clean_id},
         )
         return build_mutation_receipt(env)
 

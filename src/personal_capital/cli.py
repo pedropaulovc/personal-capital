@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from personal_capital._typing import is_str_dict
+from personal_capital._typing import is_obj_list, is_str_dict
 from personal_capital.auth import (
     AuthService,
     bootstrap_session_via_headed_playwright,
@@ -22,13 +22,16 @@ from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.client import EmpowerClient
 from personal_capital.discovery import scan_bundle_paths
 from personal_capital.domain._validation import (
+    parse_enum_string,
     parse_finite_decimal_string,
     parse_iso_date_string,
+    require_positive_int,
 )
 from personal_capital.enums import (
     AuthFlowKind,
     BalanceNature,
     CashflowDirection,
+    CashManagerInclusion,
     CassetteMode,
     CategoryKind,
     ConsolidationMode,
@@ -43,6 +46,7 @@ from personal_capital.enums import (
     SpendingInterval,
 )
 from personal_capital.exceptions import EmpowerConfigurationError, EmpowerError
+from personal_capital.models.mutations import TransactionSplitSpec
 from personal_capital.pacing import PacingController
 from personal_capital.routes import serialize_routes
 from personal_capital.rpc import RpcClient
@@ -107,6 +111,87 @@ def _parse_raw_payload(args: argparse.Namespace) -> dict[str, Any] | None:
             raise EmpowerConfigurationError(f"Invalid --field {pair!r}; empty key.")
         merged[clean_k] = v
     return merged or None
+
+
+def _parse_cli_split_specs(args: argparse.Namespace) -> list[TransactionSplitSpec]:
+    specs: list[TransactionSplitSpec] = []
+    raw_json: str | None = getattr(args, "splits_json", None)
+    if raw_json is not None:
+        try:
+            decoded: object = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise EmpowerConfigurationError(f"Invalid --splits-json: {exc}") from exc
+        if not is_obj_list(decoded):
+            raise EmpowerConfigurationError("--splits-json must decode to a JSON array.")
+        for entry in decoded:
+            if not is_str_dict(entry):
+                raise EmpowerConfigurationError(
+                    "Each split entry in --splits-json must be an object."
+                )
+            amt = parse_finite_decimal_string(
+                str(entry.get("amount", "")), field_name="split.amount"
+            )
+            raw_cid = entry.get("category_id", entry.get("categoryId"))
+            if isinstance(raw_cid, bool) or not isinstance(raw_cid, int):
+                raise EmpowerConfigurationError(
+                    f"split.category_id must be a positive integer, got {raw_cid!r}."
+                )
+            cid = require_positive_int(raw_cid, field_name="split.category_id")
+            desc = str(entry.get("description", ""))
+            raw_tags = entry.get("tags")
+            tags: tuple[int | str, ...] = ()
+            if is_obj_list(raw_tags):
+                tags = tuple(
+                    t
+                    for t in raw_tags
+                    if (isinstance(t, int) and not isinstance(t, bool)) or isinstance(t, str)
+                )
+                if len(tags) != len(raw_tags):
+                    raise EmpowerConfigurationError(
+                        "split.tags items must be integer tag IDs or string tag names."
+                    )
+            cm_raw = entry.get("cash_manager_inclusion")
+            cm = (
+                parse_enum_string(
+                    str(cm_raw),
+                    CashManagerInclusion,
+                    field_name="split.cash_manager_inclusion",
+                )
+                if cm_raw is not None
+                else None
+            )
+            specs.append(
+                TransactionSplitSpec(
+                    amount=amt,
+                    category_id=cid,
+                    description=desc,
+                    tags=tags,
+                    cash_manager_inclusion=cm,
+                )
+            )
+
+    for token in list(getattr(args, "item", None) or []):
+        parts = token.split(":", 2)
+        if len(parts) < 2:
+            raise EmpowerConfigurationError(
+                f"Invalid --item {token!r}; expected AMOUNT:CATEGORY_ID[:DESCRIPTION]."
+            )
+        amt = parse_finite_decimal_string(parts[0], field_name="split.amount")
+        cat_token = parts[1].strip()
+        if not cat_token.isascii() or not cat_token.isdigit():
+            raise EmpowerConfigurationError(
+                f"Invalid split category_id {parts[1]!r} in --item {token!r}; "
+                "expected positive int."
+            )
+        cid = require_positive_int(int(cat_token), field_name="split.category_id")
+        desc = parts[2] if len(parts) == 3 else ""
+        specs.append(TransactionSplitSpec(amount=amt, category_id=cid, description=desc))
+
+    if not specs:
+        raise EmpowerConfigurationError(
+            "transactions split requires at least one --item or --splits-json entry."
+        )
+    return specs
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -398,8 +483,45 @@ def build_parser() -> argparse.ArgumentParser:
     tx_up.add_argument("--merchant", default=None)
     tx_up.add_argument("--tag", action="append", default=None)
 
-    tx_rm = tx_sub.add_parser("cancel", help="Cancel or delete a manual transaction")
+    tx_bulk = tx_sub.add_parser(
+        "bulk-update",
+        help="Bulk-update category, description, merchant, or tags across transactions",
+    )
+    tx_bulk.add_argument("user_transaction_ids", nargs="+", type=int)
+    tx_bulk.add_argument("--category-id", type=int, default=None)
+    tx_bulk.add_argument("--description", default=None)
+    tx_bulk.add_argument("--merchant", default=None)
+    tx_bulk.add_argument("--tag", action="append", default=None)
+
+    tx_split = tx_sub.add_parser(
+        "split",
+        help="Split a transaction into categorized child allocations",
+    )
+    tx_split.add_argument("user_transaction_id", type=int)
+    tx_split.add_argument(
+        "--item",
+        action="append",
+        default=None,
+        help="Child split in AMOUNT:CATEGORY_ID[:DESCRIPTION] format (repeatable)",
+    )
+    tx_split.add_argument(
+        "--splits-json",
+        default=None,
+        help="JSON array of split objects [{amount, category_id, description, ...}]",
+    )
+
+    tx_unsplit = tx_sub.add_parser("unsplit", help="Clear all child splits from a transaction")
+    tx_unsplit.add_argument("user_transaction_id", type=int)
+
+    tx_rm = tx_sub.add_parser("cancel", help="Cancel a transaction")
     tx_rm.add_argument("user_transaction_id", type=int)
+
+    tx_del_man = tx_sub.add_parser("delete-manual", help="Delete a manual user transaction")
+    tx_del_man.add_argument("user_transaction_id", type=int)
+
+    tx_sub.add_parser("recurring", help="List detected or scheduled recurring transactions")
+    tx_del_rec = tx_sub.add_parser("delete-recurring", help="Delete a recurring transaction entry")
+    tx_del_rec.add_argument("recurring_transaction_id")
 
     # --- categories ---
     cat_cmd = sub.add_parser("categories", help="List and manage custom transaction categories")
@@ -479,6 +601,31 @@ def build_parser() -> argparse.ArgumentParser:
     cf_ann.add_argument("--year", type=int, default=None)
 
     cf_sub.add_parser("transfers", help="List read-only transfer history")
+    cf_sub.add_parser("user-budget", help="Fetch monthly user budget configuration")
+
+    cf_set_ub = cf_sub.add_parser("set-user-budget", help="Create or update monthly user budget")
+    cf_set_ub.add_argument("amount")
+    cf_set_ub.add_argument("--budget-guid", default="")
+    cf_set_ub.add_argument("--account-id", type=int, action="append", default=None)
+    cf_set_ub.add_argument(
+        "--create",
+        action="store_true",
+        help="Call addUserBudget instead of updateUserBudget",
+    )
+
+    cf_sub.add_parser("category-budgets", help="List per-category spending budgets")
+
+    cf_add_cb = cf_sub.add_parser("add-category-budget", help="Create a per-category budget")
+    cf_add_cb.add_argument("--category-id", type=int, required=True)
+    cf_add_cb.add_argument("--amount", required=True)
+
+    cf_upd_cb = cf_sub.add_parser("update-category-budget", help="Update a per-category budget")
+    cf_upd_cb.add_argument("budget_id")
+    cf_upd_cb.add_argument("--amount", required=True)
+    cf_upd_cb.add_argument("--category-id", type=int, default=None)
+
+    cf_del_cb = cf_sub.add_parser("delete-category-budget", help="Delete a per-category budget")
+    cf_del_cb.add_argument("budget_id")
 
     # --- planners ---
     pl_cmd = sub.add_parser("planners", help="Retirement and financial planners")
@@ -495,6 +642,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     pl_del = pl_sub.add_parser("delete-plan", help="Delete a retirement scenario")
     pl_del.add_argument("plan_id")
+
+    pl_sub.add_parser("emergency-fund", help="Fetch dedicated Emergency Fund goal")
+
+    pl_save_ef = pl_sub.add_parser("save-emergency-fund", help="Save Emergency Fund goal target")
+    pl_save_ef.add_argument("goal_amount")
+    pl_save_ef.add_argument("--user-guid", default="")
+    pl_save_ef.add_argument("--goal-guid", default="")
+    pl_save_ef.add_argument("--account-id", type=int, action="append", default=None)
+    pl_save_ef.add_argument("--cash-account-id", type=int, default=None)
+
+    pl_debt = pl_sub.add_parser("debt-info", help="Fetch debt management overview")
+    pl_debt.add_argument("--start", default=None, help="Optional start date (YYYY-MM-DD)")
+    pl_debt.add_argument("--end", default=None, help="Optional end date (YYYY-MM-DD)")
 
     # --- profile ---
     pr_cmd = sub.add_parser(
@@ -999,6 +1159,28 @@ def _run_transactions_cmd(client: EmpowerClient, subcmd: str, args: argparse.Nam
             merchant=args.merchant,
             tags=args.tag,
         )
+    if subcmd == "bulk-update":
+        return client.transactions.bulk_update_transactions(
+            list(args.user_transaction_ids),
+            category_id=args.category_id,
+            description=args.description,
+            merchant=args.merchant,
+            tags=args.tag,
+        )
+    if subcmd == "split":
+        specs = _parse_cli_split_specs(args)
+        return client.transactions.update_transaction_splits(
+            int(args.user_transaction_id),
+            specs,
+        )
+    if subcmd == "unsplit":
+        return client.transactions.unsplit_transaction(int(args.user_transaction_id))
+    if subcmd == "delete-manual":
+        return client.transactions.delete_manual_transaction(int(args.user_transaction_id))
+    if subcmd == "recurring":
+        return client.transactions.list_recurring_transactions()
+    if subcmd == "delete-recurring":
+        return client.transactions.delete_recurring_transaction(str(args.recurring_transaction_id))
     return client.transactions.cancel_transaction(int(args.user_transaction_id))
 
 
@@ -1049,6 +1231,32 @@ def _run_cashflow_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespa
         )
     if subcmd == "annual":
         return client.cashflow.get_annual_cashflow(year=args.year)
+    if subcmd == "user-budget":
+        return client.cashflow.get_user_budget()
+    if subcmd == "set-user-budget":
+        amt = parse_finite_decimal_string(str(args.amount), field_name="amount")
+        if args.create:
+            return client.cashflow.add_user_budget(amt, account_ids=args.account_id)
+        return client.cashflow.update_user_budget(
+            amt,
+            user_budget_guid=str(args.budget_guid),
+            account_ids=args.account_id,
+        )
+    if subcmd == "category-budgets":
+        return client.cashflow.list_category_budgets()
+    if subcmd == "add-category-budget":
+        return client.cashflow.add_category_budget(
+            category_id=int(args.category_id),
+            amount=parse_finite_decimal_string(str(args.amount), field_name="amount"),
+        )
+    if subcmd == "update-category-budget":
+        return client.cashflow.update_category_budget(
+            str(args.budget_id),
+            amount=parse_finite_decimal_string(str(args.amount), field_name="amount"),
+            category_id=args.category_id,
+        )
+    if subcmd == "delete-category-budget":
+        return client.cashflow.delete_category_budget(str(args.budget_id))
     return client.cashflow.list_transfers()
 
 
@@ -1063,6 +1271,29 @@ def _run_planners_cmd(client: EmpowerClient, subcmd: str, args: argparse.Namespa
         return client.planners.get_financial_planner()
     if subcmd == "clone-plan":
         return client.planners.clone_retirement_plan(str(args.plan_id), name=str(args.name))
+    if subcmd == "emergency-fund":
+        return client.planners.get_emergency_fund()
+    if subcmd == "save-emergency-fund":
+        return client.planners.save_emergency_fund(
+            goal_amount=parse_finite_decimal_string(
+                str(args.goal_amount),
+                field_name="goal_amount",
+            ),
+            user_guid=str(args.user_guid),
+            goal_guid=str(args.goal_guid),
+            linked_account_ids=args.account_id,
+            cash_user_account_id=args.cash_account_id,
+        )
+    if subcmd == "debt-info":
+        s_dt = (
+            parse_iso_date_string(str(args.start), field_name="start")
+            if args.start is not None
+            else None
+        )
+        e_dt = (
+            parse_iso_date_string(str(args.end), field_name="end") if args.end is not None else None
+        )
+        return client.planners.get_user_debt_info(start_date=s_dt, end_date=e_dt)
     return client.planners.delete_retirement_plan(str(args.plan_id))
 
 

@@ -1,4 +1,4 @@
-"""Transactions domain service (read + manual create, single/bulk update, splits, cancel)."""
+"""Transactions domain service (read, splits, recurring, manual create, single/bulk update)."""
 
 from __future__ import annotations
 
@@ -30,12 +30,15 @@ from personal_capital.models.mutations import (
     build_mutation_receipt,
 )
 from personal_capital.models.transactions import (
+    SYSTEM_TAG_EXCLUDE_CASH_MANAGER,
+    RecurringTransaction,
     TransactionsSnapshot,
+    parse_recurring_transactions,
     parse_transactions_snapshot,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import date
     from decimal import Decimal
 
@@ -52,13 +55,45 @@ def _encode_one_tag_obj(raw_item: object) -> int | str:
     raise EmpowerConfigurationError(f"Tag item must be an int ID or string name, got {raw_item!r}.")
 
 
-def _encode_tags(tags: Sequence[int | str]) -> str:
+def _normalize_tag_sequence(tags: Sequence[int | str]) -> list[int | str]:
     if isinstance(tags, (str, bytes, bytearray)):
         raise EmpowerConfigurationError(
             f"tags must be a sequence of tag IDs/names, not a bare {type(tags).__name__}."
         )
-    normalized = [_encode_one_tag_obj(item) for item in tags]
-    return json.dumps(normalized, separators=(",", ":"))
+    return [_encode_one_tag_obj(item) for item in tags]
+
+
+def _encode_tags(tags: Sequence[int | str]) -> str:
+    return json.dumps(_normalize_tag_sequence(tags), separators=(",", ":"))
+
+
+def _encode_split_wire_item(sp: TransactionSplitSpec) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "amount": format_finite_decimal(sp.amount, field_name="split.amount"),
+        "categoryId": require_positive_int(sp.category_id, field_name="split.category_id"),
+        "description": sp.description.strip(),
+    }
+    if sp.tags:
+        item["tags"] = _normalize_tag_sequence(sp.tags)
+    if sp.cash_manager_inclusion is not None:
+        valid_cm = require_enum_member(
+            sp.cash_manager_inclusion,
+            CashManagerInclusion,
+            field_name="split.cash_manager_inclusion",
+        )
+        is_inc = valid_cm == CashManagerInclusion.INCLUDED
+        item["includeInCashManager"] = is_inc
+        if not is_inc:
+            item["customTags"] = {"systemTags": [SYSTEM_TAG_EXCLUDE_CASH_MANAGER], "userTags": []}
+    return item
+
+
+def _require_entity_id_str(raw_id: int | str, *, field_name: str) -> str:
+    if isinstance(raw_id, bool):
+        raise EmpowerConfigurationError(f"{field_name} must be an int or str ID, not bool.")
+    if isinstance(raw_id, int):
+        return str(require_positive_int(raw_id, field_name=field_name))
+    return require_non_empty_text(raw_id, field_name=field_name)
 
 
 def _apply_common_transaction_updates(
@@ -90,7 +125,7 @@ def _apply_common_transaction_updates(
 
 
 class TransactionsService:
-    """High-level interface to Empower account and investment transactions."""
+    """High-level interface to Empower account, investment, split, and recurring transactions."""
 
     def __init__(self, rpc: RpcClient) -> None:
         self._rpc = rpc
@@ -104,6 +139,8 @@ class TransactionsService:
         sort_order: SortOrder = SortOrder.DESCENDING,
         page: int = 0,
         rows_per_page: int = -1,
+        category_names: Mapping[int, str] | None = None,
+        tag_names: Mapping[int, str] | None = None,
     ) -> TransactionsSnapshot:
         """Fetch transactions across `start_date..end_date` with deterministic client sorting."""
         start_iso, end_iso = validate_date_range(start_date, end_date)
@@ -125,7 +162,12 @@ class TransactionsService:
             payload["userAccountIds"] = encode_account_ids(account_ids)
 
         env = self._rpc.call("/transaction/getUserTransactions", payload)
-        return parse_transactions_snapshot(env.data, sort_order=valid_order)
+        return parse_transactions_snapshot(
+            env.data,
+            sort_order=valid_order,
+            category_names=category_names,
+            tag_names=tag_names,
+        )
 
     def list_top_cashflow_transactions(
         self,
@@ -142,9 +184,53 @@ class TransactionsService:
             },
         ).data
 
+    def get_recent_transactions_by_accounts(
+        self,
+        *,
+        account_ids: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch recent account transactions (`/transaction/getRecentTransactionsByAccounts`)."""
+        return self._rpc.call(
+            "/transaction/getRecentTransactionsByAccounts",
+            {"userAccountIds": encode_account_ids(account_ids)},
+        ).data
+
+    def get_aggregated_networth_transactions(
+        self,
+        start_date: date,
+        end_date: date,
+    ) -> dict[str, Any]:
+        """Fetch net-worth transactions (`/transaction/getAggregatedNetworthTransactions`)."""
+        start_iso, end_iso = validate_date_range(start_date, end_date)
+        return self._rpc.call(
+            "/transaction/getAggregatedNetworthTransactions",
+            {"startDate": start_iso, "endDate": end_iso},
+        ).data
+
     def list_transaction_types(self) -> dict[str, Any]:
         """Fetch system transaction type definitions (`/transaction/getTransactionTypes`)."""
         return self._rpc.call("/transaction/getTransactionTypes").data
+
+    def list_recurring_transactions(self) -> tuple[RecurringTransaction, ...]:
+        """Fetch recurring transactions (`/recurringTransaction/getRecurringTransactions`)."""
+        env = self._rpc.call("/recurringTransaction/getRecurringTransactions")
+        source: dict[str, Any] | list[Any] = list(env.items) if env.items else env.data
+        return parse_recurring_transactions(source)
+
+    def delete_recurring_transaction(
+        self,
+        recurring_transaction_id: int | str,
+    ) -> MutationReceipt:
+        """Delete a recurring transaction (`/recurringTransaction/deleteRecurringTransaction`)."""
+        clean_id = _require_entity_id_str(
+            recurring_transaction_id,
+            field_name="recurring_transaction_id",
+        )
+        env = self._rpc.call(
+            "/recurringTransaction/deleteRecurringTransaction",
+            {"recurringTransactionId": clean_id},
+        )
+        return build_mutation_receipt(env)
 
     def create_manual_transaction(
         self,
@@ -284,15 +370,10 @@ class TransactionsService:
             raise EmpowerConfigurationError("splits must be a sequence of TransactionSplitSpec.")
         split_list = list(splits)
         if not split_list:
-            raise EmpowerConfigurationError("splits must contain at least one split item.")
-        wire_splits = [
-            {
-                "amount": format_finite_decimal(sp.amount, field_name="split.amount"),
-                "categoryId": require_positive_int(sp.category_id, field_name="split.category_id"),
-                "description": sp.description.strip(),
-            }
-            for sp in split_list
-        ]
+            raise EmpowerConfigurationError(
+                "splits must contain at least one split item; use unsplit_transaction() to clear."
+            )
+        wire_splits = [_encode_split_wire_item(sp) for sp in split_list]
         env = self._rpc.call(
             "/transaction/updateTransactionSplits",
             {
@@ -302,11 +383,41 @@ class TransactionsService:
         )
         return build_mutation_receipt(env)
 
+    def unsplit_transaction(self, user_transaction_id: int) -> MutationReceipt:
+        """Remove all child split allocations from a split transaction."""
+        valid_txn = require_positive_int(user_transaction_id, field_name="user_transaction_id")
+        env = self._rpc.call(
+            "/transaction/updateTransactionSplits",
+            {
+                "userTransactionId": str(valid_txn),
+                "splits": "[]",
+            },
+        )
+        return build_mutation_receipt(env)
+
     def cancel_transaction(self, user_transaction_id: int) -> MutationReceipt:
-        """Delete or cancel a manual transaction (`/transaction/cancelTransaction`)."""
+        """Cancel a transaction (`/transaction/cancelTransaction`)."""
         valid_txn = require_positive_int(user_transaction_id, field_name="user_transaction_id")
         env = self._rpc.call(
             "/transaction/cancelTransaction",
+            {"userTransactionId": str(valid_txn)},
+        )
+        return build_mutation_receipt(env)
+
+    def delete_manual_transaction(self, user_transaction_id: int) -> MutationReceipt:
+        """Delete a manual user transaction (`/transaction/deleteManualTransaction`)."""
+        valid_txn = require_positive_int(user_transaction_id, field_name="user_transaction_id")
+        env = self._rpc.call(
+            "/transaction/deleteManualTransaction",
+            {"userTransactionId": str(valid_txn)},
+        )
+        return build_mutation_receipt(env)
+
+    def remove_transaction_image(self, user_transaction_id: int) -> MutationReceipt:
+        """Remove an attached receipt image (`/transaction/removeTransactionImage`)."""
+        valid_txn = require_positive_int(user_transaction_id, field_name="user_transaction_id")
+        env = self._rpc.call(
+            "/transaction/removeTransactionImage",
             {"userTransactionId": str(valid_txn)},
         )
         return build_mutation_receipt(env)

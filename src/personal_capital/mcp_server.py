@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from personal_capital._typing import is_str_dict
+from personal_capital._typing import is_obj_list, is_str_dict
 from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.client import EmpowerClient
 from personal_capital.discovery import scan_bundle_paths
@@ -19,11 +19,13 @@ from personal_capital.domain._validation import (
     parse_enum_string,
     parse_finite_decimal_string,
     parse_iso_date_string,
+    require_positive_int,
     validate_mutation_mapping,
 )
 from personal_capital.enums import (
     BalanceNature,
     CashflowDirection,
+    CashManagerInclusion,
     CategoryKind,
     ConsolidationMode,
     EmptyMappingPolicy,
@@ -43,6 +45,7 @@ from personal_capital.exceptions import (
     EmpowerError,
     MutationBlockedError,
 )
+from personal_capital.models.mutations import TransactionSplitSpec
 from personal_capital.pacing import PacingController
 from personal_capital.routes import RouteSpec, lookup_route, normalize_rpc_path, serialize_routes
 from personal_capital.serialization import serialize_model
@@ -72,6 +75,8 @@ _RESTRICTED_MCP_SERVICE_PREFIXES: tuple[str, ...] = (
     "/credential/",
     "/fastlink/",
     "/login/",
+    "/plaid/",
+    "/totp/",
 )
 
 
@@ -172,6 +177,58 @@ def _resolve_requested_write_policy(
             policy=max_policy,
         )
     return requested
+
+
+def _parse_mcp_split_specs(raw_splits: list[dict[str, Any]] | None) -> list[TransactionSplitSpec]:
+    if not raw_splits:
+        raise EmpowerConfigurationError("splits must be a non-empty list when action='split'.")
+    specs: list[TransactionSplitSpec] = []
+    for entry in raw_splits:
+        if not is_str_dict(entry):
+            raise EmpowerConfigurationError("Each split item must be a dictionary.")
+        raw_amt = entry.get("amount")
+        if raw_amt is None:
+            raise EmpowerConfigurationError("split.amount is required.")
+        amt = parse_finite_decimal_string(str(raw_amt), field_name="split.amount")
+        raw_cid = entry.get("category_id", entry.get("categoryId"))
+        if isinstance(raw_cid, bool) or not isinstance(raw_cid, int):
+            raise EmpowerConfigurationError(
+                f"split.category_id must be a positive integer, got {raw_cid!r}."
+            )
+        cid = require_positive_int(raw_cid, field_name="split.category_id")
+        desc = str(entry.get("description", ""))
+        raw_tags = entry.get("tags")
+        tags: tuple[int | str, ...] = ()
+        if is_obj_list(raw_tags):
+            tags = tuple(
+                t
+                for t in raw_tags
+                if (isinstance(t, int) and not isinstance(t, bool)) or isinstance(t, str)
+            )
+            if len(tags) != len(raw_tags):
+                raise EmpowerConfigurationError(
+                    "split.tags items must be integer tag IDs or string tag names."
+                )
+        cm_raw = entry.get("cash_manager_inclusion")
+        cm = (
+            parse_enum_string(
+                str(cm_raw),
+                CashManagerInclusion,
+                field_name="split.cash_manager_inclusion",
+            )
+            if cm_raw is not None and str(cm_raw).strip()
+            else None
+        )
+        specs.append(
+            TransactionSplitSpec(
+                amount=amt,
+                category_id=cid,
+                description=desc,
+                tags=tags,
+                cash_manager_inclusion=cm,
+            )
+        )
+    return specs
 
 
 def _serialize_dict(value: Any) -> dict[str, Any]:
@@ -388,6 +445,41 @@ def create_mcp_server(
             return _serialize_dict(client.tags.list_tags())
 
     @_register_tool
+    def list_recurring_transactions() -> dict[str, Any]:
+        """Fetch detected or scheduled recurring transactions."""
+        with _client_session(MutationPolicy.READ_ONLY) as client:
+            return _serialize_dict(client.transactions.list_recurring_transactions())
+
+    @_register_tool
+    def get_budgets_summary() -> dict[str, Any]:
+        """Fetch monthly user budget and per-category spending budgets."""
+        with _client_session(MutationPolicy.READ_ONLY) as client:
+            return {
+                "user_budget": serialize_model(client.cashflow.get_user_budget()),
+                "category_budgets": serialize_model(client.cashflow.list_category_budgets()),
+            }
+
+    @_register_tool
+    def get_emergency_fund_and_debt(
+        start_date: str = "",
+        end_date: str = "",
+    ) -> dict[str, Any]:
+        """Fetch dedicated Emergency Fund goal and debt management breakdown."""
+        s_dt = (
+            parse_iso_date_string(start_date, field_name="start_date")
+            if start_date.strip()
+            else None
+        )
+        e_dt = parse_iso_date_string(end_date, field_name="end_date") if end_date.strip() else None
+        with _client_session(MutationPolicy.READ_ONLY) as client:
+            return {
+                "emergency_fund": serialize_model(client.planners.get_emergency_fund()),
+                "debt_info": serialize_model(
+                    client.planners.get_user_debt_info(start_date=s_dt, end_date=e_dt)
+                ),
+            }
+
+    @_register_tool
     def get_spending_and_savings_summary(start_date: str, end_date: str) -> dict[str, Any]:
         """Fetch spending vs budget intervals, savings target, and read-only recent transfers."""
         s_dt = parse_iso_date_string(start_date, field_name="start_date")
@@ -504,6 +596,175 @@ def create_mcp_server(
                     description=description,
                     merchant=merchant,
                     tags=tags,
+                )
+            )
+
+    @_register_tool
+    def bulk_update_transactions(
+        user_transaction_ids: list[int],
+        category_id: int | None = None,
+        description: str | None = None,
+        merchant: str | None = None,
+        tags: list[str] | None = None,
+        execution_mode: str = "dry_run",
+    ) -> dict[str, Any]:
+        """Bulk-update category, description, merchant, or tags across multiple transactions."""
+        policy = _resolve_requested_write_policy(
+            execution_mode,
+            max_policy=max_mutation_policy,
+            endpoint_hint="/transaction/updateUserTransactions2",
+        )
+        with _client_session(policy) as client:
+            return _serialize_dict(
+                client.transactions.bulk_update_transactions(
+                    user_transaction_ids,
+                    category_id=category_id,
+                    description=description,
+                    merchant=merchant,
+                    tags=tags,
+                )
+            )
+
+    @_register_tool
+    def split_transaction(
+        user_transaction_id: int,
+        splits: list[dict[str, Any]] | None = None,
+        action: str = "split",
+        execution_mode: str = "dry_run",
+    ) -> dict[str, Any]:
+        """Split or unsplit a transaction (`action`: 'split' | 'unsplit', `dry_run` by default)."""
+        act = action.strip().lower()
+        if act not in ("split", "unsplit"):
+            raise EmpowerConfigurationError(
+                f"Unknown split action {action!r}; expected 'split' or 'unsplit'."
+            )
+        policy = _resolve_requested_write_policy(
+            execution_mode,
+            max_policy=max_mutation_policy,
+            endpoint_hint="/transaction/updateTransactionSplits",
+        )
+        if act == "unsplit":
+            with _client_session(policy) as client:
+                return _serialize_dict(client.transactions.unsplit_transaction(user_transaction_id))
+        specs = _parse_mcp_split_specs(splits)
+        with _client_session(policy) as client:
+            return _serialize_dict(
+                client.transactions.update_transaction_splits(user_transaction_id, specs)
+            )
+
+    @_register_tool
+    def delete_recurring_transaction(
+        recurring_transaction_id: str,
+        execution_mode: str = "dry_run",
+    ) -> dict[str, Any]:
+        """Delete a recurring transaction entry (`dry_run` by default)."""
+        policy = _resolve_requested_write_policy(
+            execution_mode,
+            max_policy=max_mutation_policy,
+            endpoint_hint="/recurringTransaction/deleteRecurringTransaction",
+        )
+        with _client_session(policy) as client:
+            return _serialize_dict(
+                client.transactions.delete_recurring_transaction(recurring_transaction_id)
+            )
+
+    @_register_tool
+    def manage_category_budget(
+        action: str,
+        category_id: int = 0,
+        budget_id: str = "",
+        amount: str | None = None,
+        execution_mode: str = "dry_run",
+    ) -> dict[str, Any]:
+        """Create, update, or delete a category budget (`action`: 'create'|'update'|'delete')."""
+        act = action.strip().lower()
+        if act not in ("create", "update", "delete"):
+            raise EmpowerConfigurationError(
+                f"Unknown category budget action {action!r}; expected 'create', 'update', "
+                "or 'delete'."
+            )
+        policy = _resolve_requested_write_policy(
+            execution_mode,
+            max_policy=max_mutation_policy,
+            endpoint_hint="/categoryBudget/addCategoryBudget",
+        )
+        if act == "create":
+            amt_dec = _require_decimal_arg(amount, field_name="amount", action="create")
+            with _client_session(policy) as client:
+                return _serialize_dict(
+                    client.cashflow.add_category_budget(category_id=category_id, amount=amt_dec)
+                )
+        if act == "update":
+            amt_dec = _require_decimal_arg(amount, field_name="amount", action="update")
+            cat_opt = category_id if category_id > 0 else None
+            with _client_session(policy) as client:
+                return _serialize_dict(
+                    client.cashflow.update_category_budget(
+                        budget_id,
+                        amount=amt_dec,
+                        category_id=cat_opt,
+                    )
+                )
+        with _client_session(policy) as client:
+            return _serialize_dict(client.cashflow.delete_category_budget(budget_id))
+
+    @_register_tool
+    def manage_user_budget(
+        action: str,
+        amount: str,
+        user_budget_guid: str = "",
+        account_ids: list[int] | None = None,
+        execution_mode: str = "dry_run",
+    ) -> dict[str, Any]:
+        """Create or update monthly user budget (`action`: 'create'|'update', `dry_run` default)."""
+        act = action.strip().lower()
+        if act not in ("create", "update"):
+            raise EmpowerConfigurationError(
+                f"Unknown user budget action {action!r}; expected 'create' or 'update'."
+            )
+        policy = _resolve_requested_write_policy(
+            execution_mode,
+            max_policy=max_mutation_policy,
+            endpoint_hint="/userBudget/updateUserBudget",
+        )
+        amt_dec = parse_finite_decimal_string(amount, field_name="amount")
+        with _client_session(policy) as client:
+            if act == "create":
+                return _serialize_dict(
+                    client.cashflow.add_user_budget(amt_dec, account_ids=account_ids)
+                )
+            return _serialize_dict(
+                client.cashflow.update_user_budget(
+                    amt_dec,
+                    user_budget_guid=user_budget_guid,
+                    account_ids=account_ids,
+                )
+            )
+
+    @_register_tool
+    def save_emergency_fund(
+        goal_amount: str,
+        user_guid: str = "",
+        goal_guid: str = "",
+        linked_account_ids: list[int] | None = None,
+        cash_user_account_id: int | None = None,
+        execution_mode: str = "dry_run",
+    ) -> dict[str, Any]:
+        """Save Emergency Fund goal configuration (`dry_run` by default)."""
+        policy = _resolve_requested_write_policy(
+            execution_mode,
+            max_policy=max_mutation_policy,
+            endpoint_hint="/emergencyFund/api/saveEmergencyFund",
+        )
+        amt_dec = parse_finite_decimal_string(goal_amount, field_name="goal_amount")
+        with _client_session(policy) as client:
+            return _serialize_dict(
+                client.planners.save_emergency_fund(
+                    goal_amount=amt_dec,
+                    user_guid=user_guid,
+                    goal_guid=goal_guid,
+                    linked_account_ids=linked_account_ids,
+                    cash_user_account_id=cash_user_account_id,
                 )
             )
 

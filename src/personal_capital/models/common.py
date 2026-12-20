@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from personal_capital._typing import is_obj_list, is_str_dict
+from personal_capital.telemetry import redact_sensitive
 
 _CONTROL_OR_REPLACEMENT_RE = re.compile(r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f]")
 _ASCII_EPOCH_RE = re.compile(r"^[+-]?[0-9]+$")
@@ -208,3 +209,15 @@ def as_dict_list(value: object) -> list[dict[str, Any]]:
     if not is_obj_list(value):
         return []
     return [dict(item) for item in value if is_str_dict(item)]
+
+
+def extract_unmapped_fields(
+    raw: dict[str, Any],
+    consumed_keys: frozenset[str],
+) -> dict[str, Any]:
+    """Return unmapped upstream keys (with sensitive tokens redacted) for lossless serialization."""
+    unmapped = {str(k): v for k, v in raw.items() if str(k) not in consumed_keys}
+    if not unmapped:
+        return {}
+    redacted = redact_sensitive(unmapped)
+    return dict(redacted) if is_str_dict(redacted) else unmapped
