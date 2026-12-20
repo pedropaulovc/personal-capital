@@ -11,15 +11,15 @@ Documentation: [personal-capital.readthedocs.io](https://personal-capital.readth
 Requires Python 3.12 or newer.
 
 ```powershell
-uv pip install personal-capital
+uv pip install personal-capital-py
 ```
 
 Optional extras install browser bootstrap, MCP server support, or OpenTelemetry SDK integration:
 
 ```powershell
-uv pip install "personal-capital[browser]"
-uv pip install "personal-capital[mcp]"
-uv pip install "personal-capital[otel]"
+uv pip install "personal-capital-py[browser]"
+uv pip install "personal-capital-py[mcp]"
+uv pip install "personal-capital-py[otel]"
 ```
 
 From a local checkout:

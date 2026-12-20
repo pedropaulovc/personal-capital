@@ -5,7 +5,7 @@
 ## Install and run
 
 ```powershell
-uv pip install "personal-capital[mcp]"
+uv pip install "personal-capital-py[mcp]"
 personal-capital-mcp --mutation-policy dry_run
 ```
 
