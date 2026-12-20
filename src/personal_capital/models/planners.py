@@ -196,7 +196,7 @@ def _parse_linked_account_entry(entry: object) -> tuple[int | None, dict[str, An
         return (aid if aid is not None and aid > 0 else None), None
     consumed = {"userAccountId"}
     aid = to_optional_int(entry.get("userAccountId"))
-    if aid is None:
+    if aid is None or aid <= 0:
         fallback_aid = to_optional_int(entry.get("accountId"))
         if fallback_aid is not None and fallback_aid > 0:
             aid = fallback_aid
@@ -223,19 +223,21 @@ def _collect_linked_account_list(
 
 def _extract_linked_accounts_info(
     linked_raw: object,
-) -> tuple[tuple[int, ...], datetime | None, Any]:
+) -> tuple[tuple[int, ...], datetime | None, dict[str, Any]]:
     if is_obj_list(linked_raw):
         linked_ids, account_extras = _collect_linked_account_list(linked_raw)
         extra_out: dict[str, Any] = {"userAccounts": account_extras} if account_extras else {}
         return linked_ids, None, extra_out
     if not is_str_dict(linked_raw):
-        return (), None, linked_raw
+        return (), None, {}
     last_refreshed = to_optional_datetime(linked_raw.get("lastRefreshed"))
-    linked_extra = extract_unmapped_fields(
-        linked_raw,
-        frozenset({"lastRefreshed", "userAccounts"}),
-    )
     accts_raw = linked_raw.get("userAccounts")
+    consumed_linked = (
+        frozenset({"lastRefreshed", "userAccounts"})
+        if accts_raw is None or is_obj_list(accts_raw)
+        else frozenset({"lastRefreshed"})
+    )
+    linked_extra = extract_unmapped_fields(linked_raw, consumed_linked)
     if not is_obj_list(accts_raw):
         return (), last_refreshed, linked_extra
 
@@ -248,14 +250,15 @@ def _extract_linked_accounts_info(
 def parse_emergency_fund(sp_data: dict[str, Any]) -> EmergencyFundGoal:
     """Parse `/emergencyFund/api/getEmergencyFund` spData (including nested `goal`)."""
     merged_raw = merge_nested_record(sp_data, "goal")
-    linked_ids, last_refreshed, linked_extra = _extract_linked_accounts_info(
-        merged_raw.get("linkedAccounts")
+    raw_linked = merged_raw.get("linkedAccounts")
+    linked_ids, last_refreshed, linked_extra = _extract_linked_accounts_info(raw_linked)
+    is_structured_linked = raw_linked is None or is_str_dict(raw_linked) or is_obj_list(raw_linked)
+    base_consumed = _EMERGENCY_FUND_CONSUMED_KEYS | frozenset({"goal"})
+    consumed = (
+        base_consumed if is_structured_linked else (base_consumed - frozenset({"linkedAccounts"}))
     )
-    extra = extract_unmapped_fields(
-        merged_raw,
-        _EMERGENCY_FUND_CONSUMED_KEYS | frozenset({"goal"}),
-    )
-    if linked_extra is not None and linked_extra != {} and linked_extra != []:
+    extra = extract_unmapped_fields(merged_raw, consumed)
+    if linked_extra:
         extra["linkedAccounts"] = linked_extra
 
     return EmergencyFundGoal(

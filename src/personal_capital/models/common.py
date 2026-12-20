@@ -10,20 +10,10 @@ from typing import Any
 
 from personal_capital._typing import is_obj_list, is_obj_tuple, is_str_dict
 from personal_capital.telemetry import (
-    NORMALIZED_SENSITIVE_KEYS,
+    NORMALIZED_SECRET_TOKEN_KEYS,
     REDACTED_PLACEHOLDER,
     normalize_field_key,
     redact_secret_tokens_in_text,
-)
-
-_RESPONSE_SECRET_KEYS: frozenset[str] = NORMALIZED_SENSITIVE_KEYS - frozenset(
-    {
-        "code",
-        "email",
-        "phone",
-        "phonenumber",
-        "username",
-    }
 )
 
 _CONTROL_OR_REPLACEMENT_RE = re.compile(r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -231,7 +221,7 @@ def _redact_unmapped_response_value(value: Any) -> Any:
         out: dict[str, Any] = {}
         for raw_k, raw_v in value.items():
             key_str = str(raw_k)
-            if normalize_field_key(key_str) in _RESPONSE_SECRET_KEYS:
+            if normalize_field_key(key_str) in NORMALIZED_SECRET_TOKEN_KEYS:
                 out[key_str] = REDACTED_PLACEHOLDER
                 continue
             out[key_str] = _redact_unmapped_response_value(raw_v)

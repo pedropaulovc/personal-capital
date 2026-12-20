@@ -58,19 +58,28 @@ NORMALIZED_SENSITIVE_KEYS: frozenset[str] = frozenset(
     normalize_field_key(k) for k in _SENSITIVE_KEYS
 )
 
-
-def redact_text(value: str) -> str:
-    """Scrub inline emails, SSNs, US phone numbers, and Bearer tokens from free-form text."""
-    scrubbed = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", value)
-    scrubbed = _SSN_PATTERN.sub("[REDACTED_SSN]", scrubbed)
-    scrubbed = _PHONE_PATTERN.sub("[REDACTED_PHONE]", scrubbed)
-    return _BEARER_PATTERN.sub(r"\1[REDACTED_TOKEN]", scrubbed)
+NORMALIZED_SECRET_TOKEN_KEYS: frozenset[str] = NORMALIZED_SENSITIVE_KEYS - frozenset(
+    {
+        "code",
+        "email",
+        "phone",
+        "phonenumber",
+        "username",
+    }
+)
 
 
 def redact_secret_tokens_in_text(value: str) -> str:
     """Scrub inline Bearer tokens and SSNs while preserving non-secret contact strings."""
     scrubbed = _SSN_PATTERN.sub("[REDACTED_SSN]", value)
     return _BEARER_PATTERN.sub(r"\1[REDACTED_TOKEN]", scrubbed)
+
+
+def redact_text(value: str) -> str:
+    """Scrub inline emails, SSNs, US phone numbers, and Bearer tokens from free-form text."""
+    scrubbed = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", value)
+    scrubbed = _PHONE_PATTERN.sub("[REDACTED_PHONE]", scrubbed)
+    return redact_secret_tokens_in_text(scrubbed)
 
 
 def redact_sensitive(payload: Any, *, _parent_key: str = "") -> Any:

@@ -433,7 +433,7 @@ class AuthService:
                 bool(server_user) and server_user == target_user
             )
             if has_positive_user_match and not has_conflicting_server_user:
-                persistent_cookies = _filter_persistent_device_cookies(cached.cookies)
+                persistent_cookies = cached.cookies
 
         try:
             self.start_login(
@@ -476,6 +476,21 @@ class AuthService:
         self._rpc.set_csrf("")
         self._rpc.set_last_server_change_id(-1)
 
+    def _import_persistent_cookies(
+        self,
+        cookies: tuple[CookieRecord, ...],
+        *,
+        base_url: str,
+    ) -> None:
+        if not cookies:
+            return
+        sanitized = sanitize_session_cookies(
+            cookies,
+            default_domain=default_cookie_domain_for_base_url(base_url),
+        )
+        if sanitized:
+            self._rpc.transport.import_cookies(sanitized)
+
     def start_login(
         self,
         credentials: Credentials,
@@ -501,24 +516,12 @@ class AuthService:
         if flow in (AuthFlowKind.AUTO, AuthFlowKind.UNIFIED_MYERIRA):
             self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
             self._rpc.set_base_url(DEFAULT_API_BASE_URL)
-            if filtered_persistent:
-                myerira_cookies = sanitize_session_cookies(
-                    filtered_persistent,
-                    default_domain=default_cookie_domain_for_base_url(DEFAULT_API_BASE_URL),
-                )
-                if myerira_cookies:
-                    self._rpc.transport.import_cookies(myerira_cookies)
+            self._import_persistent_cookies(filtered_persistent, base_url=DEFAULT_API_BASE_URL)
             self._start_myerira_flow(credentials)
             return
 
         self._active_flow = AuthFlowKind.LEGACY_IDENTIFY
-        if filtered_persistent:
-            legacy_cookies = sanitize_session_cookies(
-                filtered_persistent,
-                default_domain=default_cookie_domain_for_base_url(self._rpc.base_url),
-            )
-            if legacy_cookies:
-                self._rpc.transport.import_cookies(legacy_cookies)
+        self._import_persistent_cookies(filtered_persistent, base_url=self._rpc.base_url)
         self._start_legacy_identify_flow(
             credentials,
             device_binding=device_binding,
@@ -724,13 +727,7 @@ class AuthService:
             self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
             self._state.reset()
             self._clear_runtime_auth_artifacts()
-            if persistent_cookies:
-                migrated_cookies = sanitize_session_cookies(
-                    persistent_cookies,
-                    default_domain=default_cookie_domain_for_base_url(DEFAULT_API_BASE_URL),
-                )
-                if migrated_cookies:
-                    self._rpc.transport.import_cookies(migrated_cookies)
+            self._import_persistent_cookies(persistent_cookies, base_url=DEFAULT_API_BASE_URL)
             self._start_myerira_flow(credentials)
             return
 

@@ -290,12 +290,14 @@ def parse_account_balances_history(sp_data: dict[str, Any]) -> AccountBalancesHi
 
     unique_accounts = {p.user_account_id for p in points}
     latest_dt = points[-1].entry_date
-    latest_sum = reported_aggregates.get(latest_dt)
-    if latest_sum is None:
-        latest_sum = sum(
-            (p.balance for p in points if p.entry_date == latest_dt),
-            Decimal(0),
-        )
+    reported_latest = reported_aggregates.get(latest_dt)
+    latest_sum = (
+        reported_latest
+        if reported_latest is not None
+        else sum((p.balance for p in points if p.entry_date == latest_dt), Decimal(0))
+    )
+    if daily_agg_tuple and daily_agg_tuple[-1][0] > latest_dt:
+        latest_dt, latest_sum = daily_agg_tuple[-1]
     return AccountBalancesHistoryResult(
         balances=tuple(points),
         account_count=len(unique_accounts),

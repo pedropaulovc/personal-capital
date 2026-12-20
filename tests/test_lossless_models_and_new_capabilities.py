@@ -1374,17 +1374,36 @@ def test_codjiflo_round2_regressions(tmp_path: Path) -> None:
         assert sp_wire[1]["includeInCashManager"] is True
         assert sp_wire[1]["customTags"] == {"systemTags": [], "userTags": []}
 
-    # [17] FixtureScrubber scrubs accountRef and userAccounts ID lists + reservations
+    # [17] FixtureScrubber scrubs accountRef, userAccounts, and list/dict linkedAccounts
     scrubber = FixtureScrubber()
-    scrubber.register_loaded_synthetic_ids({"accountRef": 100001, "userAccounts": [100002]})
+    scrubber.register_loaded_synthetic_ids(
+        {
+            "accountRef": 100001,
+            "userAccounts": [100002],
+            "linkedAccounts": {"userAccounts": [{"userAccountId": 100005}]},
+        }
+    )
     scrubbed_refs = scrubber.scrub_value(
         {
             "accountRef": 777001,
             "userAccounts": [777001, 777002],
+            "linkedAccounts": [777001, 777003],
+            "nestedWrapper": {
+                "linkedAccounts": {"userAccounts": [{"userAccountId": 777003, "email": "x@y.com"}]}
+            },
         }
     )
-    assert scrubbed_refs["accountRef"] == 100003
-    assert scrubbed_refs["userAccounts"] == [100003, 100004]
+    assert scrubbed_refs["accountRef"] == 100006
+    assert scrubbed_refs["userAccounts"] == [100006, 100007]
+    assert scrubbed_refs["linkedAccounts"] == [100006, 100008]
+    assert (
+        scrubbed_refs["nestedWrapper"]["linkedAccounts"]["userAccounts"][0]["userAccountId"]
+        == 100008
+    )
+    assert (
+        scrubbed_refs["nestedWrapper"]["linkedAccounts"]["userAccounts"][0]["email"]
+        == "user@example.test"
+    )
 
     # [18] Direct start_login filters JSESSIONID/expired cookies and stamps MYERIRA domain
     observed_direct_cookies: list[tuple[CookieRecord, ...]] = []
@@ -1503,12 +1522,12 @@ def test_codjiflo_round2_regressions(tmp_path: Path) -> None:
     assert "123-45-6789" not in prof_extra.extra_fields["leakedHeader"]
     assert prof_extra.extra_fields["idToken"] == "***REDACTED***"
 
-    # [21] EmergencyFund supports list-shaped linkedAccounts and preserves scalar linkedAccounts
+    # [21] EmergencyFund supports list-shaped linkedAccounts, 0 userAccountId, and scalar redaction
     ef_list_linked = parse_emergency_fund(
         {
             "goalGuid": "EF-LIST",
             "targetAmount": "10000.00",
-            "linkedAccounts": [{"userAccountId": 1001}, {"accountId": 1002}],
+            "linkedAccounts": [{"userAccountId": 1001}, {"userAccountId": 0, "accountId": 1002}],
         }
     )
     assert ef_list_linked.linked_user_account_ids == (1001, 1002)
@@ -1516,10 +1535,18 @@ def test_codjiflo_round2_regressions(tmp_path: Path) -> None:
         {
             "goalGuid": "EF-SCALAR",
             "targetAmount": "10000.00",
-            "linkedAccounts": "UNLINKED",
+            "linkedAccounts": "UNLINKED Bearer secret.ef.tok",
         }
     )
-    assert ef_scalar_linked.extra_fields["linkedAccounts"] == "UNLINKED"
+    assert "secret.ef.tok" not in ef_scalar_linked.extra_fields["linkedAccounts"]
+    ef_nonlist_ua = parse_emergency_fund(
+        {
+            "goalGuid": "EF-NONLIST-UA",
+            "targetAmount": "10000.00",
+            "linkedAccounts": {"userAccounts": "PENDING_LINK"},
+        }
+    )
+    assert ef_nonlist_ua.extra_fields["linkedAccounts"]["userAccounts"] == "PENDING_LINK"
 
     # [22] Split child category fallback ("category") parsed and consumed from extra_fields
     tx_cat_fb = parse_transactions_snapshot(
@@ -1591,6 +1618,17 @@ def test_codjiflo_round2_regressions(tmp_path: Path) -> None:
     )
     assert hist_agg_only.latest_date == date(2026, 12, 19)
     assert hist_agg_only.latest_aggregate_balance == Decimal("125.50")
+
+    hist_newer_agg = parse_account_balances_history(
+        {
+            "histories": [
+                {"date": "2026-12-18", "balances": {"1001": "80.00"}},
+                {"date": "2026-12-19", "aggregateBalance": "125.50", "balances": None},
+            ]
+        }
+    )
+    assert hist_newer_agg.latest_date == date(2026, 12, 19)
+    assert hist_newer_agg.latest_aggregate_balance == Decimal("125.50")
 
     # [26] merge_nested_record overrides empty top-level [] / {} containers with nested values
     ub_empty_top = parse_user_budget(
