@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import empty_any_dict
 from personal_capital.enums import (
+    AccountCapabilityFlag,
     AccountCategoryGroup,
     AccountLifecycle,
     AccountOrigin,
@@ -15,6 +16,7 @@ from personal_capital.enums import (
 from personal_capital.models.common import (
     as_dict_list,
     clean_text,
+    extract_unmapped_fields,
     first_dict_list,
     first_present,
     to_decimal,
@@ -23,6 +25,7 @@ from personal_capital.models.common import (
     to_optional_date,
     to_optional_datetime,
     to_optional_decimal,
+    to_optional_int,
 )
 
 if TYPE_CHECKING:
@@ -52,6 +55,117 @@ _LOAN_PRODUCTS: frozenset[str] = frozenset(
     {"LOAN", "AUTO_LOAN", "STUDENT_LOAN", "HOME_EQUITY", "PERSONAL_LOAN"}
 )
 
+_ACCOUNT_CAPABILITY_FLAG_MAP: tuple[tuple[str, AccountCapabilityFlag], ...] = (
+    ("isOnUs", AccountCapabilityFlag.ON_US),
+    ("isOnUsBank", AccountCapabilityFlag.ON_US_BANK),
+    ("isAccountNumberValidated", AccountCapabilityFlag.ACCOUNT_NUMBER_VALIDATED),
+    ("isAccountUsedInFunding", AccountCapabilityFlag.USED_IN_FUNDING),
+    ("isTaxDeferredOrNonTaxable", AccountCapabilityFlag.TAX_DEFERRED_OR_NON_TAXABLE),
+    ("isEsog", AccountCapabilityFlag.ESOG),
+    ("isPlaidAccount", AccountCapabilityFlag.PLAID_ACCOUNT),
+    ("isHome", AccountCapabilityFlag.HOME),
+    ("isIAVEligible", AccountCapabilityFlag.IAV_ELIGIBLE),
+    ("isTransferEligibleForFunding", AccountCapabilityFlag.TRANSFER_ELIGIBLE_FOR_FUNDING),
+    ("isExcludeFromHousehold", AccountCapabilityFlag.EXCLUDE_FROM_HOUSEHOLD),
+    ("isPaymentFromCapable", AccountCapabilityFlag.PAYMENT_FROM_CAPABLE),
+)
+
+_ACCOUNT_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "userAccountId",
+        "accountId",
+        "name",
+        "accountName",
+        "originalName",
+        "originalAccountName",
+        "firmName",
+        "originalFirmName",
+        "accountType",
+        "accountTypeNew",
+        "accountTypeSubtype",
+        "accountTypeGroup",
+        "productType",
+        "isAsset",
+        "isManual",
+        "isCustom",
+        "closedDate",
+        "isClosed",
+        "createdDate",
+        "balance",
+        "currentBalance",
+        "availableCash",
+        "creditLimit",
+        "availableCredit",
+        "minPayment",
+        "interestRate",
+        "feesPerYear",
+        "fundFees",
+        "totalFee",
+        "advisoryFeePercentage",
+        "currency",
+        "oldestTransactionDate",
+        "lastRefreshed",
+        "siteId",
+        "userSiteId",
+        "aggregatingInstitutionId",
+        "nextAction",
+        "accountNumber",
+        "maskedAccountNumber",
+        *(k for k, _ in _ACCOUNT_CAPABILITY_FLAG_MAP),
+    }
+)
+
+_ACCOUNTS_SUMMARY_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "accounts",
+        "networth",
+        "netWorth",
+        "assets",
+        "liabilities",
+        "cashAccountsTotal",
+        "totalCash",
+        "investmentAccountsTotal",
+        "totalInvestment",
+        "creditCardAccountsTotal",
+        "totalCreditCard",
+        "mortgageAccountsTotal",
+        "totalMortgage",
+        "loanAccountsTotal",
+        "totalLoan",
+        "otherAssetAccountsTotal",
+        "totalOtherAssets",
+        "otherLiabilitiesAccountsTotal",
+        "totalOtherLiabilities",
+    }
+)
+
+_BILL_REMINDER_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "userAccountId",
+        "accountName",
+        "name",
+        "paymentDueDate",
+        "dueDate",
+        "amountDue",
+        "paymentAmount",
+        "minPayment",
+        "statementBalance",
+    }
+)
+
+_ACCOUNT_TYPE_CONSUMED_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "name",
+        "accountType",
+        "accountTypeGroup",
+        "group",
+        "description",
+        "displayName",
+        "isAsset",
+    }
+)
+
 
 def classify_account_group(group_raw: str, product_raw: str) -> AccountCategoryGroup:
     """Map Empower's accountTypeGroup / productType to a canonical AccountCategoryGroup."""
@@ -72,7 +186,7 @@ def classify_account_group(group_raw: str, product_raw: str) -> AccountCategoryG
 
 @dataclass(frozen=True, slots=True)
 class Account:
-    """Canonical representation of a linked or manual Empower account."""
+    """Canonical lossless representation of a linked or manual Empower account."""
 
     user_account_id: int
     account_id: str
@@ -100,6 +214,16 @@ class Account:
     closed_date: date | None = None
     oldest_transaction_date: date | None = None
     last_refreshed_at: datetime | None = None
+    created_at: datetime | None = None
+    original_firm_name: str = ""
+    account_type_subtype: str = ""
+    site_id: str = ""
+    user_site_id: int | None = None
+    aggregating_institution_id: str = ""
+    masked_account_number: str = ""
+    next_action: str = ""
+    capabilities: tuple[AccountCapabilityFlag, ...] = ()
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
     raw: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
@@ -117,6 +241,7 @@ class AccountsSummary:
     loan_total: Decimal
     other_asset_total: Decimal
     other_liability_total: Decimal
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +262,7 @@ class BillReminder:
     amount_due: Decimal | None
     min_payment: Decimal | None
     statement_balance: Decimal | None
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
     raw: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
@@ -148,6 +274,8 @@ class AccountTypeSpec:
     group: str
     description: str
     nature: BalanceNature
+    type_id: str = ""
+    extra_fields: dict[str, Any] = field(default_factory=empty_any_dict)
     raw: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
@@ -158,12 +286,11 @@ def parse_account(raw: dict[str, Any]) -> Account:
     firm = clean_text(raw.get("firmName"))
     acct_type = clean_text(first_present(raw, "accountType", "accountTypeNew"))
     name = clean_text(first_present(raw, "name", "accountName")) or f"{firm} {acct_type}".strip()
-    original_name = clean_text(raw.get("originalName"))
+    original_name = clean_text(first_present(raw, "originalName", "originalAccountName"))
     grp_str = clean_text(raw.get("accountTypeGroup"))
     prod_str = clean_text(raw.get("productType"))
     category_group = classify_account_group(grp_str, prod_str)
 
-    # Absent or null isAsset means asset; explicit False means liability.
     nature = BalanceNature.LIABILITY if raw.get("isAsset") is False else BalanceNature.ASSET
     is_manual_raw = raw.get("isManual") is True or raw.get("isCustom") is True
     origin = AccountOrigin.MANUAL if is_manual_raw else AccountOrigin.AGGREGATED
@@ -173,6 +300,7 @@ def parse_account(raw: dict[str, Any]) -> Account:
     lifecycle = AccountLifecycle.CLOSED if is_closed else AccountLifecycle.OPEN
 
     balance = to_decimal(first_present(raw, "balance", "currentBalance"))
+    capabilities = tuple(flag for key, flag in _ACCOUNT_CAPABILITY_FLAG_MAP if raw.get(key) is True)
 
     return Account(
         user_account_id=user_account_id,
@@ -201,6 +329,18 @@ def parse_account(raw: dict[str, Any]) -> Account:
         closed_date=closed_dt,
         oldest_transaction_date=to_optional_date(raw.get("oldestTransactionDate")),
         last_refreshed_at=to_optional_datetime(raw.get("lastRefreshed")),
+        created_at=to_optional_datetime(raw.get("createdDate")),
+        original_firm_name=clean_text(raw.get("originalFirmName")),
+        account_type_subtype=clean_text(raw.get("accountTypeSubtype")),
+        site_id=to_id_str(raw, "siteId"),
+        user_site_id=to_optional_int(raw.get("userSiteId")),
+        aggregating_institution_id=to_id_str(raw, "aggregatingInstitutionId"),
+        masked_account_number=clean_text(
+            first_present(raw, "maskedAccountNumber", "accountNumber")
+        ),
+        next_action=clean_text(raw.get("nextAction")),
+        capabilities=capabilities,
+        extra_fields=extract_unmapped_fields(raw, _ACCOUNT_CONSUMED_KEYS),
         raw=dict(raw),
     )
 
@@ -209,16 +349,25 @@ def parse_accounts_snapshot(sp_data: dict[str, Any]) -> AccountsSnapshot:
     """Parse spData from `/newaccount/getAccounts2` into an AccountsSnapshot."""
     accounts = tuple(parse_account(item) for item in as_dict_list(sp_data.get("accounts")))
     summary = AccountsSummary(
-        networth=to_decimal(sp_data.get("networth")),
+        networth=to_decimal(first_present(sp_data, "networth", "netWorth")),
         assets=to_decimal(sp_data.get("assets")),
         liabilities=to_decimal(sp_data.get("liabilities")),
-        cash_total=to_decimal(sp_data.get("cashAccountsTotal")),
-        investment_total=to_decimal(sp_data.get("investmentAccountsTotal")),
-        credit_card_total=to_decimal(sp_data.get("creditCardAccountsTotal")),
-        mortgage_total=to_decimal(sp_data.get("mortgageAccountsTotal")),
-        loan_total=to_decimal(sp_data.get("loanAccountsTotal")),
-        other_asset_total=to_decimal(sp_data.get("otherAssetAccountsTotal")),
-        other_liability_total=to_decimal(sp_data.get("otherLiabilitiesAccountsTotal")),
+        cash_total=to_decimal(first_present(sp_data, "cashAccountsTotal", "totalCash")),
+        investment_total=to_decimal(
+            first_present(sp_data, "investmentAccountsTotal", "totalInvestment")
+        ),
+        credit_card_total=to_decimal(
+            first_present(sp_data, "creditCardAccountsTotal", "totalCreditCard")
+        ),
+        mortgage_total=to_decimal(first_present(sp_data, "mortgageAccountsTotal", "totalMortgage")),
+        loan_total=to_decimal(first_present(sp_data, "loanAccountsTotal", "totalLoan")),
+        other_asset_total=to_decimal(
+            first_present(sp_data, "otherAssetAccountsTotal", "totalOtherAssets")
+        ),
+        other_liability_total=to_decimal(
+            first_present(sp_data, "otherLiabilitiesAccountsTotal", "totalOtherLiabilities")
+        ),
+        extra_fields=extract_unmapped_fields(sp_data, _ACCOUNTS_SUMMARY_CONSUMED_KEYS),
     )
     return AccountsSnapshot(accounts=accounts, summary=summary)
 
@@ -234,6 +383,7 @@ def parse_bill_reminders(sp_data: dict[str, Any]) -> tuple[BillReminder, ...]:
             amount_due=to_optional_decimal(first_present(item, "amountDue", "paymentAmount")),
             min_payment=to_optional_decimal(item.get("minPayment")),
             statement_balance=to_optional_decimal(item.get("statementBalance")),
+            extra_fields=extract_unmapped_fields(item, _BILL_REMINDER_CONSUMED_KEYS),
             raw=dict(item),
         )
         for item in rows
@@ -249,6 +399,8 @@ def parse_account_types(sp_data: dict[str, Any]) -> tuple[AccountTypeSpec, ...]:
             group=clean_text(first_present(item, "accountTypeGroup", "group")),
             description=clean_text(first_present(item, "description", "displayName")),
             nature=BalanceNature.LIABILITY if item.get("isAsset") is False else BalanceNature.ASSET,
+            type_id=to_id_str(item, "id"),
+            extra_fields=extract_unmapped_fields(item, _ACCOUNT_TYPE_CONSUMED_KEYS),
             raw=dict(item),
         )
         for item in rows

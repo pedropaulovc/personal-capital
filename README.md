@@ -73,15 +73,22 @@ uv run pc holdings list --consolidation consolidated
 uv run pc histories net-worth --start 2026-01-01 --end 2026-12-19
 uv run pc histories balances --start 2026-12-01 --end 2026-12-19
 uv run pc transactions list --start 2026-12-01 --end 2026-12-19
+uv run pc transactions recurring
 uv run pc categories list
 uv run pc tags list
 uv run pc cashflow spending --start 2026-12-01 --end 2026-12-19
+uv run pc cashflow user-budget
+uv run pc cashflow category-budgets
 uv run pc planners plans
+uv run pc planners emergency-fund
+uv run pc planners debt-info --start 2026-01-01 --end 2026-12-31
 uv run pc profile me
 
 # Mutations require --dry-run (preview) or --live-write (execute)
 uv run pc --dry-run tags create tax-2026
 uv run pc --live-write transactions update 9001 --category-id 14 --tag reimbursable
+uv run pc --live-write transactions split 9001 --item 25.00:14:Groceries --item 15.00:15:Household
+uv run pc --live-write transactions unsplit 9001
 
 # Record PII-scrubbed VCR cassettes once, then replay 100% offline
 uv run pc --record-cassettes ./cassettes accounts list

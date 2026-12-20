@@ -9,15 +9,20 @@ from personal_capital.domain._validation import (
     call_mapping_mutation,
     encode_non_empty_texts,
     encode_wire_json,
+    format_finite_decimal,
     require_non_empty_text,
+    require_positive_int,
+    validate_date_range,
     validate_mutation_mapping,
 )
 from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
 from personal_capital.models.planners import (
+    EmergencyFundGoal,
     FinancialPlannerOverview,
     RetirementGoal,
     RetirementPlanSummary,
+    parse_emergency_fund,
     parse_financial_planner_overview,
     parse_retirement_goals,
     parse_retirement_plans,
@@ -25,6 +30,8 @@ from personal_capital.models.planners import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from datetime import date
+    from decimal import Decimal
 
     from personal_capital.rpc import RpcClient
 
@@ -183,3 +190,63 @@ class PlannersService:
     def save_risk_tolerance(self, payload: Mapping[str, Any]) -> MutationReceipt:
         """Save risk tolerance profile (`/strategy/saveRiskToleranceRec`)."""
         return call_mapping_mutation(self._rpc, "/strategy/saveRiskToleranceRec", payload)
+
+    def get_emergency_fund(self) -> EmergencyFundGoal:
+        """Fetch dedicated Emergency Fund goal (`/emergencyFund/api/getEmergencyFund`)."""
+        env = self._rpc.call("/emergencyFund/api/getEmergencyFund")
+        return parse_emergency_fund(env.data)
+
+    def save_emergency_fund(
+        self,
+        *,
+        goal_amount: Decimal,
+        user_guid: str = "",
+        goal_guid: str = "",
+        linked_account_ids: Sequence[int] | None = None,
+        cash_user_account_id: int | None = None,
+    ) -> MutationReceipt:
+        """Save Emergency Fund goal configuration (`/emergencyFund/api/saveEmergencyFund`)."""
+        amt_str = format_finite_decimal(goal_amount, field_name="goal_amount")
+        payload: dict[str, str] = {"goalAmount": amt_str}
+        if user_guid.strip():
+            payload["userGuid"] = user_guid.strip()
+        if goal_guid.strip():
+            payload["goalGuid"] = goal_guid.strip()
+        if linked_account_ids is not None:
+            if isinstance(linked_account_ids, (str, bytes, bytearray)):
+                raise EmpowerConfigurationError(
+                    "linked_account_ids must be a sequence of positive account IDs."
+                )
+            validated_ids = [
+                require_positive_int(item, field_name="Account ID") for item in linked_account_ids
+            ]
+            payload["linkedUserAccountIdList"] = ",".join(str(i) for i in validated_ids)
+        if cash_user_account_id is not None:
+            payload["cashUserAccountId"] = str(
+                require_positive_int(cash_user_account_id, field_name="cash_user_account_id")
+            )
+        env = self._rpc.call("/emergencyFund/api/saveEmergencyFund", payload)
+        return build_mutation_receipt(env)
+
+    def get_user_debt_info(
+        self,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> dict[str, Any]:
+        """Fetch debt management breakdown (`/userDebt/getUserDebtInfo`)."""
+        if (start_date is None) != (end_date is None):
+            raise EmpowerConfigurationError(
+                "get_user_debt_info requires either both start_date and end_date or neither."
+            )
+        if start_date is not None and end_date is not None:
+            start_iso, end_iso = validate_date_range(start_date, end_date)
+            return self._rpc.call(
+                "/userDebt/getUserDebtInfo",
+                {"startDate": start_iso, "endDate": end_iso},
+            ).data
+        return self._rpc.call("/userDebt/getUserDebtInfo").data
+
+    def get_tax_status(self) -> dict[str, Any]:
+        """Fetch tax filing status (`/taxfiling/getTaxStatus`)."""
+        return self._rpc.call("/taxfiling/getTaxStatus").data

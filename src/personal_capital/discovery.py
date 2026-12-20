@@ -31,9 +31,9 @@ _SCANNABLE_SUFFIXES: frozenset[str] = frozenset(
     {".js", ".mjs", ".cjs", ".ts", ".html", ".htm", ".json", ".har", ".map", ".txt"}
 )
 
-# Matches `/api/<service>/<action>[/<sub1>[/<sub2>]]` inside quotes, backticks, or full URLs.
+# Matches `/api/<service>/<action>[/<sub1>[/<sub2>[/<sub3>]]]` inside quotes, backticks, or URLs.
 _EXPLICIT_API_PATH_RE = re.compile(
-    r"""(?:https?://[A-Za-z0-9.-]+)?/api/([A-Za-z][A-Za-z0-9_-]{1,40}(?:/[A-Za-z][A-Za-z0-9_-]{1,64}){1,3})(?=[`'\"?#\s),;\]}]|$)"""
+    r"""(?:https?://[A-Za-z0-9.-]+)?/api/([A-Za-z][A-Za-z0-9_-]{1,40}(?:/[A-Za-z][A-Za-z0-9_-]{1,64}){1,4})(?=[`'\"?#\s),;\]}]|$)"""
 )
 
 _FORBIDDEN_KEYWORDS: tuple[str, ...] = (
@@ -43,13 +43,22 @@ _FORBIDDEN_KEYWORDS: tuple[str, ...] = (
     "moneytransfer",
     "executetransfer",
     "executetransaction",
+    "transfercheck",
+    "captureaccountdetails",
     "submitorder",
     "placeorder",
+    "receivetrades",
     "rebalance",
     "fundtofund",
     "microdeposit",
+    "movecashgoal",
+    "rollover",
+    "submitenrollment",
+    "savefunding",
+    "deletefunding",
     "deleteuser",
     "closeuseraccount",
+    "closemanagedcash",
 )
 
 _READ_ACTION_PREFIXES: tuple[str, ...] = (
@@ -78,7 +87,7 @@ def _compile_quoted_service_route_re(services: tuple[str, ...]) -> re.Pattern[st
         return None
     service_alt = "|".join(re.escape(svc) for svc in services)
     return re.compile(
-        rf"""(?P<q>[`'\"])/?((?i:(?:{service_alt}))/[A-Za-z][A-Za-z0-9_-]{{1,64}}(?:/[A-Za-z][A-Za-z0-9_-]{{1,64}}){{0,2}})(?P=q)"""
+        rf"""(?P<q>[`'\"])/?((?i:(?:{service_alt}))/[A-Za-z][A-Za-z0-9_-]{{1,64}}(?:/[A-Za-z][A-Za-z0-9_-]{{1,64}}){{0,3}})(?P=q)"""
     )
 
 
@@ -90,10 +99,14 @@ def infer_route_safety(normalized_path: str) -> EndpointSafety:
             return EndpointSafety.FORBIDDEN_MONEY_MOVEMENT
 
     segments = [seg for seg in normalized_path.split("/") if seg]
-    first_seg = segments[0].lower() if segments else ""
-    last_seg = segments[-1].lower() if segments else ""
+    lower_segments = [seg.lower() for seg in segments]
+    first_seg = lower_segments[0] if lower_segments else ""
+    last_seg = lower_segments[-1] if lower_segments else ""
 
-    if first_seg in ("auth", "login", "credential"):
+    if "enrollment" in lower_segments and last_seg.startswith(("submit", "sign")):
+        return EndpointSafety.FORBIDDEN_MONEY_MOVEMENT
+
+    if first_seg in ("auth", "login", "credential", "totp"):
         if first_seg == "login" and last_seg.startswith(("querysession", "keepalive")):
             return EndpointSafety.READ
         return EndpointSafety.AUTH_FLOW

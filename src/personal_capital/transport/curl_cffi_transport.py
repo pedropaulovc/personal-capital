@@ -165,7 +165,8 @@ class CurlCffiTransport:
         """
         req_headers = dict(headers) if headers else {}
         existing_cookies = self.export_cookies()
-        if not existing_cookies:
+        has_session_cookie = any(c.name.upper() == "JSESSIONID" for c in existing_cookies)
+        if not has_session_cookie:
             return self.send(
                 HttpRequest(
                     method=HttpMethod.GET,

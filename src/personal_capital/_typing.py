@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeGuard
+
+if TYPE_CHECKING:
+    from decimal import Decimal
 
 
 def is_str_dict(value: object) -> TypeGuard[dict[str, Any]]:
@@ -27,4 +30,9 @@ def empty_str_dict() -> dict[str, str]:
 
 def empty_any_dict() -> dict[str, Any]:
     """Typed default_factory for dict[str, Any] fields."""
+    return {}
+
+
+def empty_decimal_dict() -> dict[str, Decimal]:
+    """Typed default_factory for dict[str, Decimal] fields."""
     return {}

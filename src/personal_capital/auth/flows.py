@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,7 @@ from personal_capital.enums import (
     AuthFlowKind,
     AuthPhase,
     ChallengeChannel,
+    CookieIsolation,
     DeviceBinding,
     EndpointSafety,
     EnvelopeCheckMode,
@@ -57,7 +59,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from personal_capital.rpc import RpcClient, RpcEnvelope, SpHeader
-    from personal_capital.transport.protocol import HttpTransport
+    from personal_capital.transport.protocol import CookieRecord, HttpTransport
 
 _AUTHENTICATED_LEVELS: frozenset[str] = frozenset({"SESSION_AUTHENTICATED"})
 _REMEMBERED_LEVELS: frozenset[str] = frozenset({"USER_REMEMBERED", "DEVICE_AUTHORIZED"})
@@ -155,6 +157,20 @@ class _SessionDelta(StrEnum):
 def _unwrap_curl_transport(transport: HttpTransport) -> CurlCffiTransport | None:
     underlying = transport.inner if isinstance(transport, ReplayTransport) else transport
     return underlying if isinstance(underlying, CurlCffiTransport) else None
+
+
+def _filter_persistent_device_cookies(
+    cookies: tuple[CookieRecord, ...],
+) -> tuple[CookieRecord, ...]:
+    if not cookies:
+        return ()
+    now_epoch = time.time()
+    return tuple(
+        c
+        for c in cookies
+        if c.name.strip().upper() != "JSESSIONID"
+        and (c.expires_epoch is None or c.expires_epoch > now_epoch)
+    )
 
 
 class AuthService:
@@ -398,22 +414,34 @@ class AuthService:
         target_user = credentials.username.strip().lower()
         cached = self._store.load_or_none_on_invalid()
 
-        if cached is not None and (
-            not cached.username_hint.strip() or cached.username_hint.strip().lower() == target_user
-        ):
+        persistent_cookies: tuple[CookieRecord, ...] = ()
+        cached_hint = cached.username_hint.strip().lower() if cached is not None else ""
+        if cached is not None and (not cached_hint or cached_hint == target_user):
             self.apply_session_state(cached)
             health = self.query_session()
+            server_user = (health.username or "").strip().lower()
             if health.phase == AuthPhase.SESSION_AUTHENTICATED and (
-                not health.username or health.username.strip().lower() == target_user
+                not server_user or server_user == target_user
             ):
                 return (
                     self._last_persisted_session
                     if self._last_persisted_session is not None
                     else cached
                 )
+            has_conflicting_server_user = bool(server_user) and server_user != target_user
+            has_positive_user_match = (bool(cached_hint) and cached_hint == target_user) or (
+                bool(server_user) and server_user == target_user
+            )
+            if has_positive_user_match and not has_conflicting_server_user:
+                persistent_cookies = cached.cookies
 
         try:
-            self.start_login(credentials, flow=flow, device_binding=device_binding)
+            self.start_login(
+                credentials,
+                flow=flow,
+                device_binding=device_binding,
+                persistent_cookies=persistent_cookies,
+            )
         except TwoFactorRequiredError:
             if sms_code_provider is None:
                 if prompt_policy == PromptPolicy.NON_INTERACTIVE:
@@ -448,16 +476,33 @@ class AuthService:
         self._rpc.set_csrf("")
         self._rpc.set_last_server_change_id(-1)
 
+    def _import_persistent_cookies(
+        self,
+        cookies: tuple[CookieRecord, ...],
+        *,
+        base_url: str,
+    ) -> None:
+        if not cookies:
+            return
+        sanitized = sanitize_session_cookies(
+            cookies,
+            default_domain=default_cookie_domain_for_base_url(base_url),
+        )
+        if sanitized:
+            self._rpc.transport.import_cookies(sanitized)
+
     def start_login(
         self,
         credentials: Credentials,
         *,
         flow: AuthFlowKind = AuthFlowKind.AUTO,
         device_binding: DeviceBinding = DeviceBinding.BIND,
+        persistent_cookies: tuple[CookieRecord, ...] = (),
     ) -> None:
         """Execute Phase 1 of authentication; raises TwoFactorRequiredError if SMS MFA is needed."""
         self._state.reset()
         self._clear_runtime_auth_artifacts()
+        filtered_persistent = _filter_persistent_device_cookies(persistent_cookies)
 
         self._username_hint = credentials.username
         if not self._device_fingerprint:
@@ -470,11 +515,18 @@ class AuthService:
 
         if flow in (AuthFlowKind.AUTO, AuthFlowKind.UNIFIED_MYERIRA):
             self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
+            self._rpc.set_base_url(DEFAULT_API_BASE_URL)
+            self._import_persistent_cookies(filtered_persistent, base_url=DEFAULT_API_BASE_URL)
             self._start_myerira_flow(credentials)
             return
 
         self._active_flow = AuthFlowKind.LEGACY_IDENTIFY
-        self._start_legacy_identify_flow(credentials, device_binding=device_binding)
+        self._import_persistent_cookies(filtered_persistent, base_url=self._rpc.base_url)
+        self._start_legacy_identify_flow(
+            credentials,
+            device_binding=device_binding,
+            persistent_cookies=filtered_persistent,
+        )
 
     def request_sms_challenge(
         self,
@@ -649,6 +701,7 @@ class AuthService:
         credentials: Credentials,
         *,
         device_binding: DeviceBinding,
+        persistent_cookies: tuple[CookieRecord, ...] = (),
     ) -> None:
         initial_csrf = self._fetch_landing_csrf()
         self._rpc.set_csrf(initial_csrf)
@@ -674,6 +727,7 @@ class AuthService:
             self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
             self._state.reset()
             self._clear_runtime_auth_artifacts()
+            self._import_persistent_cookies(persistent_cookies, base_url=DEFAULT_API_BASE_URL)
             self._start_myerira_flow(credentials)
             return
 
@@ -729,7 +783,10 @@ class AuthService:
         self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
 
     def _fetch_landing_csrf(self) -> str:
-        resp = self._rpc.fetch_landing_page("/page/login/goHome")
+        resp = self._rpc.fetch_landing_page(
+            "/page/login/goHome",
+            cookie_isolation=CookieIsolation.SHARED_JAR,
+        )
         extracted = extract_csrf_from_html(resp.text)
         if not extracted:
             raise EmpowerAuthError(

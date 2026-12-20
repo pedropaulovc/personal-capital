@@ -208,3 +208,11 @@ class ProfileService:
     def list_planning_topics(self) -> dict[str, Any]:
         """Fetch financial planning topics (`/fptopic/getTopics`)."""
         return self._rpc.call("/fptopic/getTopics").data
+
+    def list_delegates(self) -> dict[str, Any]:
+        """Fetch household account delegates (`/delegate/getPersonDelegates`)."""
+        return self._rpc.call("/delegate/getPersonDelegates").data
+
+    def list_coach_cards(self) -> dict[str, Any]:
+        """Fetch personalized dashboard coach cards (`/message/getCoachCards`)."""
+        return self._rpc.call("/message/getCoachCards").data

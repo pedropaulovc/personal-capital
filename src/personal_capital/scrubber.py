@@ -18,24 +18,25 @@ from typing import TYPE_CHECKING, Any
 from personal_capital._typing import is_obj_list, is_obj_tuple, is_str_dict
 from personal_capital.enums import CassetteMode, IdMappingMode, ScrubScope
 from personal_capital.exceptions import EmpowerConfigurationError
-from personal_capital.telemetry import NORMALIZED_SENSITIVE_KEYS, normalize_field_key, redact_text
+from personal_capital.telemetry import (
+    NORMALIZED_SECRET_TOKEN_KEYS,
+    normalize_field_key,
+    redact_text,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-_SECRET_TOKEN_FIELDS: frozenset[str] = NORMALIZED_SENSITIVE_KEYS - frozenset(
-    {
-        "code",
-        "email",
-        "phone",
-        "phonenumber",
-        "username",
-    }
+_ID_FIELDS_ACCOUNT: frozenset[str] = frozenset(
+    {"useraccountid", "accountid", "accountref", "usersiteid", "cashuseraccountid"}
 )
-
-_ID_FIELDS_ACCOUNT: frozenset[str] = frozenset({"useraccountid", "accountid", "usersiteid"})
-_ID_FIELDS_TRANSACTION: frozenset[str] = frozenset({"usertransactionid"})
-_ID_FIELDS_PERSON: frozenset[str] = frozenset({"personid", "userguid", "guid", "deviceid"})
+_ID_LIST_FIELDS_ACCOUNT: frozenset[str] = frozenset(
+    {"useraccountids", "linkeduseraccountidlist", "useraccounts", "linkedaccounts"}
+)
+_ID_FIELDS_TRANSACTION: frozenset[str] = frozenset({"usertransactionid", "recurringtransactionid"})
+_ID_FIELDS_PERSON: frozenset[str] = frozenset(
+    {"personid", "userguid", "guid", "deviceid", "userbudgetguid", "goalguid"}
+)
 
 _TEXT_PII_FIELDS: dict[str, str] = {
     "username": "user@example.test",
@@ -102,7 +103,7 @@ class FixtureScrubber:
         if value is None or isinstance(value, bool):
             return value
 
-        if norm_field in _SECRET_TOKEN_FIELDS:
+        if norm_field in NORMALIZED_SECRET_TOKEN_KEYS:
             return SYNTHETIC_REDACTED_TOKEN
 
         if (
@@ -119,11 +120,12 @@ class FixtureScrubber:
         if norm_field in _ID_FIELDS_ACCOUNT and isinstance(value, (int, str)):
             return self._resolve_account_id(value, id_mode=id_mode)
 
-        if norm_field == "useraccountids":
+        if norm_field in _ID_LIST_FIELDS_ACCOUNT:
             return self._scrub_int_ids_field(
                 value,
                 singular_field="userAccountId",
                 resolver=self._resolve_account_id,
+                parent_field=norm_field,
                 scope=scope,
                 id_mode=id_mode,
             )
@@ -136,6 +138,7 @@ class FixtureScrubber:
                 value,
                 singular_field="userTransactionId",
                 resolver=self._resolve_txn_id,
+                parent_field=norm_field,
                 scope=scope,
                 id_mode=id_mode,
             )
@@ -177,9 +180,17 @@ class FixtureScrubber:
         *,
         singular_field: str,
         resolver: Any,
+        parent_field: str,
         scope: ScrubScope,
         id_mode: IdMappingMode,
     ) -> Any:
+        if is_str_dict(value):
+            return self._scrub_dict(
+                value,
+                parent_field=parent_field,
+                scope=scope,
+                id_mode=id_mode,
+            )
         if is_obj_list(value) or is_obj_tuple(value):
             return [
                 self.scrub_value(
@@ -341,7 +352,12 @@ class FixtureScrubber:
 
     def _scrub_string(self, text: str, *, norm_field: str) -> str:
         cleaned = redact_text(text)
-        if norm_field in ("originalname", "accountnumber", "maskedaccountnumber"):
+        if norm_field in (
+            "originalname",
+            "originalaccountname",
+            "accountnumber",
+            "maskedaccountnumber",
+        ):
             return _TRAILING_DIGITS_PATTERN.sub("0000", cleaned)
         return cleaned
 
@@ -484,11 +500,12 @@ class FixtureScrubber:
             self._resolve_account_id(value, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
             return
 
-        if norm_field == "useraccountids":
+        if norm_field in _ID_LIST_FIELDS_ACCOUNT:
             self._register_int_ids_field(
                 value,
                 singular_field="userAccountId",
                 resolver=self._resolve_account_id,
+                parent_field=norm_field,
             )
             return
 
@@ -501,6 +518,7 @@ class FixtureScrubber:
                 value,
                 singular_field="userTransactionId",
                 resolver=self._resolve_txn_id,
+                parent_field=norm_field,
             )
             return
 
@@ -530,7 +548,15 @@ class FixtureScrubber:
         *,
         singular_field: str,
         resolver: Any,
+        parent_field: str,
     ) -> None:
+        if is_str_dict(value):
+            for raw_key, raw_val in value.items():
+                key_str = str(raw_key)
+                if parent_field == "balances":
+                    self._scrub_balance_map_key(key_str, id_mode=IdMappingMode.REGISTER_LOADED_IDS)
+                self._walk_register_ids(raw_val, field_name=key_str)
+            return
         if is_obj_list(value) or is_obj_tuple(value):
             for item in value:
                 self._walk_register_ids(item, field_name=singular_field)
