@@ -22,16 +22,15 @@ from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.client import EmpowerClient
 from personal_capital.discovery import scan_bundle_paths
 from personal_capital.domain._validation import (
-    parse_enum_string,
     parse_finite_decimal_string,
     parse_iso_date_string,
+    parse_split_spec_mapping,
     require_positive_int,
 )
 from personal_capital.enums import (
     AuthFlowKind,
     BalanceNature,
     CashflowDirection,
-    CashManagerInclusion,
     CassetteMode,
     CategoryKind,
     ConsolidationMode,
@@ -124,51 +123,7 @@ def _parse_cli_split_specs(args: argparse.Namespace) -> list[TransactionSplitSpe
         if not is_obj_list(decoded):
             raise EmpowerConfigurationError("--splits-json must decode to a JSON array.")
         for entry in decoded:
-            if not is_str_dict(entry):
-                raise EmpowerConfigurationError(
-                    "Each split entry in --splits-json must be an object."
-                )
-            amt = parse_finite_decimal_string(
-                str(entry.get("amount", "")), field_name="split.amount"
-            )
-            raw_cid = entry.get("category_id", entry.get("categoryId"))
-            if isinstance(raw_cid, bool) or not isinstance(raw_cid, int):
-                raise EmpowerConfigurationError(
-                    f"split.category_id must be a positive integer, got {raw_cid!r}."
-                )
-            cid = require_positive_int(raw_cid, field_name="split.category_id")
-            desc = str(entry.get("description", ""))
-            raw_tags = entry.get("tags")
-            tags: tuple[int | str, ...] = ()
-            if is_obj_list(raw_tags):
-                tags = tuple(
-                    t
-                    for t in raw_tags
-                    if (isinstance(t, int) and not isinstance(t, bool)) or isinstance(t, str)
-                )
-                if len(tags) != len(raw_tags):
-                    raise EmpowerConfigurationError(
-                        "split.tags items must be integer tag IDs or string tag names."
-                    )
-            cm_raw = entry.get("cash_manager_inclusion")
-            cm = (
-                parse_enum_string(
-                    str(cm_raw),
-                    CashManagerInclusion,
-                    field_name="split.cash_manager_inclusion",
-                )
-                if cm_raw is not None
-                else None
-            )
-            specs.append(
-                TransactionSplitSpec(
-                    amount=amt,
-                    category_id=cid,
-                    description=desc,
-                    tags=tags,
-                    cash_manager_inclusion=cm,
-                )
-            )
+            specs.append(parse_split_spec_mapping(entry))
 
     for token in list(getattr(args, "item", None) or []):
         parts = token.split(":", 2)

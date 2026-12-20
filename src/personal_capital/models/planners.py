@@ -11,6 +11,7 @@ from personal_capital.models.common import (
     extract_unmapped_fields,
     first_dict_list,
     first_present,
+    merge_nested_record,
     to_decimal,
     to_id_str,
     to_optional_datetime,
@@ -189,30 +190,56 @@ def parse_financial_planner_overview(sp_data: dict[str, Any]) -> FinancialPlanne
     )
 
 
+def _parse_linked_account_entry(entry: object) -> tuple[int | None, dict[str, Any] | None]:
+    if not is_str_dict(entry):
+        aid = to_optional_int(entry)
+        return (aid if aid is not None and aid > 0 else None), None
+    aid = to_optional_int(entry.get("userAccountId"))
+    valid_aid = aid if aid is not None and aid > 0 else None
+    acct_extra = extract_unmapped_fields(entry, frozenset({"userAccountId"}))
+    extra_record = {"userAccountId": valid_aid, **acct_extra} if acct_extra else None
+    return valid_aid, extra_record
+
+
+def _extract_linked_accounts_info(
+    linked_raw: object,
+) -> tuple[tuple[int, ...], datetime | None, dict[str, Any]]:
+    if not is_str_dict(linked_raw):
+        return (), None, {}
+    last_refreshed = to_optional_datetime(linked_raw.get("lastRefreshed"))
+    linked_extra = extract_unmapped_fields(
+        linked_raw,
+        frozenset({"lastRefreshed", "userAccounts"}),
+    )
+    accts_raw = linked_raw.get("userAccounts")
+    if not is_obj_list(accts_raw):
+        return (), last_refreshed, linked_extra
+
+    linked_ids: list[int] = []
+    account_extras: list[dict[str, Any]] = []
+    for entry in accts_raw:
+        aid, extra_rec = _parse_linked_account_entry(entry)
+        if aid is not None:
+            linked_ids.append(aid)
+        if extra_rec is not None:
+            account_extras.append(extra_rec)
+    if account_extras:
+        linked_extra["userAccounts"] = account_extras
+    return tuple(linked_ids), last_refreshed, linked_extra
+
+
 def parse_emergency_fund(sp_data: dict[str, Any]) -> EmergencyFundGoal:
     """Parse `/emergencyFund/api/getEmergencyFund` spData (including nested `goal`)."""
-    nested_goal = sp_data.get("goal")
-    goal_src = nested_goal if is_str_dict(nested_goal) else sp_data
-
-    linked_raw = sp_data.get("linkedAccounts") or goal_src.get("linkedAccounts")
-    linked_ids: list[int] = []
-    last_refreshed = None
-    if is_str_dict(linked_raw):
-        last_refreshed = to_optional_datetime(linked_raw.get("lastRefreshed"))
-        accts_raw = linked_raw.get("userAccounts")
-        if is_obj_list(accts_raw):
-            for entry in accts_raw:
-                if is_str_dict(entry):
-                    aid = to_optional_int(entry.get("userAccountId"))
-                else:
-                    aid = to_optional_int(entry)
-                if aid is not None and aid > 0:
-                    linked_ids.append(aid)
-
-    merged_raw = dict(sp_data)
-    if is_str_dict(nested_goal):
-        for k, v in nested_goal.items():
-            merged_raw.setdefault(k, v)
+    merged_raw = merge_nested_record(sp_data, "goal")
+    linked_ids, last_refreshed, linked_extra = _extract_linked_accounts_info(
+        merged_raw.get("linkedAccounts")
+    )
+    extra = extract_unmapped_fields(
+        merged_raw,
+        _EMERGENCY_FUND_CONSUMED_KEYS | frozenset({"goal"}),
+    )
+    if linked_extra:
+        extra["linkedAccounts"] = linked_extra
 
     return EmergencyFundGoal(
         goal_guid=to_id_str(merged_raw, "goalGuid", "id"),
@@ -221,11 +248,8 @@ def parse_emergency_fund(sp_data: dict[str, Any]) -> EmergencyFundGoal:
         goal_type=clean_text(merged_raw.get("type")),
         user_guid=to_id_str(merged_raw, "userGuid"),
         cash_user_account_id=to_optional_int(merged_raw.get("cashUserAccountId")),
-        linked_user_account_ids=tuple(linked_ids),
+        linked_user_account_ids=linked_ids,
         linked_accounts_last_refreshed_at=last_refreshed,
-        extra_fields=extract_unmapped_fields(
-            merged_raw,
-            _EMERGENCY_FUND_CONSUMED_KEYS | frozenset({"goal"}),
-        ),
+        extra_fields=extra,
         raw=dict(sp_data),
     )

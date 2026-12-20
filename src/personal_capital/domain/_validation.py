@@ -11,10 +11,14 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
-from personal_capital._typing import is_obj_list, is_obj_tuple
-from personal_capital.enums import EmptyMappingPolicy
+from personal_capital._typing import is_obj_list, is_obj_tuple, is_str_dict
+from personal_capital.enums import CashManagerInclusion, EmptyMappingPolicy
 from personal_capital.exceptions import EmpowerConfigurationError
-from personal_capital.models.mutations import MutationReceipt, build_mutation_receipt
+from personal_capital.models.mutations import (
+    MutationReceipt,
+    TransactionSplitSpec,
+    build_mutation_receipt,
+)
 from personal_capital.telemetry import normalize_field_key
 
 if TYPE_CHECKING:
@@ -346,6 +350,80 @@ def validate_mutation_mapping(
     if empty_policy == EmptyMappingPolicy.REJECT_EMPTY and not cleaned:
         raise EmpowerConfigurationError(f"{field_name} must contain at least one non-None field.")
     return cleaned
+
+
+def parse_split_spec_mapping(entry: object) -> TransactionSplitSpec:
+    """Validate and parse a JSON/dict split item into a `TransactionSplitSpec`."""
+    if not is_str_dict(entry):
+        raise EmpowerConfigurationError("Each split item must be a mapping/object.")
+
+    raw_amt = entry.get("amount")
+    if raw_amt is None or isinstance(raw_amt, bool):
+        raise EmpowerConfigurationError("split.amount is required and must be a finite decimal.")
+    amt = parse_finite_decimal_string(str(raw_amt), field_name="split.amount")
+
+    raw_cid = entry.get("category_id")
+    if raw_cid is None:
+        raw_cid = entry.get("categoryId")
+    if isinstance(raw_cid, bool) or not isinstance(raw_cid, int):
+        raise EmpowerConfigurationError(
+            f"split.category_id must be a positive integer, got {raw_cid!r}."
+        )
+    cid = require_positive_int(raw_cid, field_name="split.category_id")
+
+    raw_desc = entry.get("description")
+    if raw_desc is None:
+        desc = ""
+    elif isinstance(raw_desc, str):
+        desc = raw_desc.strip()
+    else:
+        raise EmpowerConfigurationError(
+            f"split.description must be a string or null, got {raw_desc!r}."
+        )
+
+    raw_tags = entry.get("tags")
+    tags: tuple[int | str, ...] = ()
+    if raw_tags is not None:
+        if not is_obj_list(raw_tags) and not is_obj_tuple(raw_tags):
+            raise EmpowerConfigurationError(
+                "split.tags must be a list of integer tag IDs or string tag names."
+            )
+        parsed_tags: list[int | str] = []
+        for raw_tag in raw_tags:
+            if isinstance(raw_tag, bool):
+                raise EmpowerConfigurationError(
+                    "split.tags items must be integer tag IDs or string tag names, not bool."
+                )
+            if isinstance(raw_tag, int):
+                parsed_tags.append(require_positive_int(raw_tag, field_name="split.tag_id"))
+                continue
+            if isinstance(raw_tag, str):
+                parsed_tags.append(require_non_empty_text(raw_tag, field_name="split.tag"))
+                continue
+            raise EmpowerConfigurationError(
+                f"split.tags items must be integer tag IDs or string tag names, got {raw_tag!r}."
+            )
+        tags = tuple(parsed_tags)
+
+    cm_raw = entry.get("cash_manager_inclusion")
+    cm: CashManagerInclusion | None = None
+    if cm_raw is not None:
+        if not isinstance(cm_raw, str):
+            raise EmpowerConfigurationError("split.cash_manager_inclusion must be a string.")
+        if cm_raw.strip():
+            cm = parse_enum_string(
+                cm_raw,
+                CashManagerInclusion,
+                field_name="split.cash_manager_inclusion",
+            )
+
+    return TransactionSplitSpec(
+        amount=amt,
+        category_id=cid,
+        description=desc,
+        tags=tags,
+        cash_manager_inclusion=cm,
+    )
 
 
 def call_mapping_mutation(

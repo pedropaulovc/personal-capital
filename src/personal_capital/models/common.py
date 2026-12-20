@@ -8,8 +8,15 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from personal_capital._typing import is_obj_list, is_str_dict
-from personal_capital.telemetry import redact_sensitive
+from personal_capital._typing import is_obj_list, is_obj_tuple, is_str_dict
+from personal_capital.telemetry import (
+    NORMALIZED_SENSITIVE_KEYS,
+    REDACTED_PLACEHOLDER,
+    normalize_field_key,
+    redact_text,
+)
+
+_RESPONSE_SECRET_KEYS: frozenset[str] = NORMALIZED_SENSITIVE_KEYS - frozenset({"code"})
 
 _CONTROL_OR_REPLACEMENT_RE = re.compile(r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f]")
 _ASCII_EPOCH_RE = re.compile(r"^[+-]?[0-9]+$")
@@ -211,13 +218,45 @@ def as_dict_list(value: object) -> list[dict[str, Any]]:
     return [dict(item) for item in value if is_str_dict(item)]
 
 
+def _redact_unmapped_response_value(value: Any) -> Any:
+    if is_str_dict(value):
+        out: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            key_str = str(raw_k)
+            if normalize_field_key(key_str) in _RESPONSE_SECRET_KEYS:
+                out[key_str] = REDACTED_PLACEHOLDER
+                continue
+            out[key_str] = _redact_unmapped_response_value(raw_v)
+        return out
+    if is_obj_list(value):
+        return [_redact_unmapped_response_value(item) for item in value]
+    if is_obj_tuple(value):
+        return tuple(_redact_unmapped_response_value(item) for item in value)
+    if isinstance(value, str):
+        return redact_text(value)
+    return value
+
+
 def extract_unmapped_fields(
     raw: dict[str, Any],
     consumed_keys: frozenset[str],
 ) -> dict[str, Any]:
-    """Return unmapped upstream keys (with sensitive tokens redacted) for lossless serialization."""
+    """Return unmapped upstream keys (with secret tokens redacted) for lossless serialization."""
     unmapped = {str(k): v for k, v in raw.items() if str(k) not in consumed_keys}
     if not unmapped:
         return {}
-    redacted = redact_sensitive(unmapped)
+    redacted = _redact_unmapped_response_value(unmapped)
     return dict(redacted) if is_str_dict(redacted) else unmapped
+
+
+def merge_nested_record(sp_data: dict[str, Any], nested_key: str) -> dict[str, Any]:
+    """Merge a nested sub-dict into `sp_data`, overriding missing, None, or blank top-level keys."""
+    merged = dict(sp_data)
+    nested = sp_data.get(nested_key)
+    if not is_str_dict(nested):
+        return merged
+    for k, v in nested.items():
+        existing = merged.get(k)
+        if existing is None or (isinstance(existing, str) and not existing.strip()):
+            merged[k] = v
+    return merged

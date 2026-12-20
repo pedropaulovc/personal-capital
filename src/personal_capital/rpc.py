@@ -382,7 +382,12 @@ class RpcClient:
             self._telemetry.rpc_requests.add(1, attributes={**span_attrs, "pc.outcome": "ok"})
             return decoded
 
-    def fetch_landing_page(self, path: str = "/page/login/goHome") -> HttpResponse:
+    def fetch_landing_page(
+        self,
+        path: str = "/page/login/goHome",
+        *,
+        cookie_isolation: CookieIsolation = CookieIsolation.ISOLATED_IF_AUTHENTICATED,
+    ) -> HttpResponse:
         """Fetch an HTML landing page with full telemetry, circuit-breaker, and replay gating."""
         clean_path = "/" + path.lstrip("/")
         url = f"{self._base_url}{clean_path}"
@@ -396,7 +401,7 @@ class RpcClient:
             method=HttpMethod.GET,
             url=url,
             encoding=PayloadEncoding.EMPTY,
-            cookie_isolation=CookieIsolation.ISOLATED_IF_AUTHENTICATED,
+            cookie_isolation=cookie_isolation,
             timeout_seconds=self._timeout_seconds,
         )
         with self._telemetry.tracer.start_as_current_span(

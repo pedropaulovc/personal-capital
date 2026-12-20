@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 from personal_capital.domain._validation import (
     call_mapping_mutation,
     encode_non_empty_texts,
-    encode_positive_ids,
     encode_wire_json,
     format_finite_decimal,
     require_non_empty_text,
@@ -218,14 +217,10 @@ class PlannersService:
                 raise EmpowerConfigurationError(
                     "linked_account_ids must be a sequence of positive account IDs."
                 )
-            ids_list = list(linked_account_ids)
-            if ids_list:
-                _ = encode_positive_ids(
-                    ids_list,
-                    field_name="linked_account_ids",
-                    item_label="Account ID",
-                )
-                payload["linkedUserAccountIdList"] = ",".join(str(i) for i in ids_list)
+            validated_ids = [
+                require_positive_int(item, field_name="Account ID") for item in linked_account_ids
+            ]
+            payload["linkedUserAccountIdList"] = ",".join(str(i) for i in validated_ids)
         if cash_user_account_id is not None:
             payload["cashUserAccountId"] = str(
                 require_positive_int(cash_user_account_id, field_name="cash_user_account_id")

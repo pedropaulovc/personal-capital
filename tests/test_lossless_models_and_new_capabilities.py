@@ -19,7 +19,9 @@ from personal_capital import (
     AuthService,
     BudgetMigrationState,
     CashManagerInclusion,
+    CategoryKind,
     ContactPriority,
+    CookieIsolation,
     CookieRecord,
     Credentials,
     CreditDebitKind,
@@ -41,11 +43,14 @@ from personal_capital import (
     TransactionSplitSpec,
     TransactionSplitState,
     create_mcp_server,
+    extract_routes_from_js_text,
     infer_route_safety,
     serialize_model,
 )
 from personal_capital.cli import main as cli_main
+from personal_capital.domain._validation import parse_split_spec_mapping
 from personal_capital.models import (
+    parse_account_balances_history,
     parse_accounts_snapshot,
     parse_emergency_fund,
     parse_holdings_snapshot,
@@ -53,6 +58,7 @@ from personal_capital.models import (
     parse_performance_snapshot,
     parse_quotes_snapshot,
     parse_transactions_snapshot,
+    parse_user_budget,
     parse_user_profile,
 )
 from personal_capital.transport.protocol import HttpRequest, HttpResponse
@@ -1002,3 +1008,336 @@ def test_bound_device_cookie_preservation_and_cross_user_isolation(tmp_path: Pat
     )
     assert bob_saved.csrf == "bob-csrf"
     assert bob_observed_cookies == [set()]
+
+
+def test_codjiflo_round1_regressions(tmp_path: Path) -> None:
+    # 1. Zero aggregateBalance ("0.00" or 0) preserved without falsy-Decimal drop
+    bal_hist = parse_account_balances_history(
+        {
+            "histories": [
+                {
+                    "date": "2026-12-19",
+                    "balances": {"1001": "50.00", "1002": "-50.00", "aggregateBalance": "0.00"},
+                }
+            ]
+        }
+    )
+    assert bal_hist.latest_aggregate_balance == Decimal("0.00")
+    assert bal_hist.daily_aggregates == ((date(2026, 12, 19), Decimal("0.00")),)
+
+    # 2 & 3. Blank username_hint isolates cookies; legacy 920 preserves them for same user
+    blank_store = SessionStore(tmp_path / "blank_hint.json")
+    future_exp = int(time.time()) + 86400 * 30
+    blank_store.save(
+        SessionState(
+            csrf="stale-csrf",
+            cookies=(
+                CookieRecord(
+                    name="PMData",
+                    value="user-a-device",
+                    domain=".empower-retirement.com",
+                    expires_epoch=future_exp,
+                ),
+            ),
+            username_hint="",
+        )
+    )
+    observed_blank: list[set[str]] = []
+
+    def blank_responder(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/api/login/querySession"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"spHeader": {"success": false, "authLevel": "NONE"}}',
+                url=req.url,
+            )
+        if req.url.endswith("/api/auth/multiauth/noauth/authenticate"):
+            observed_blank.append({c.name for c in blank_tr.export_cookies()})
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"success": true, "idToken": "jwt-b"}',
+                url=req.url,
+            )
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=(
+                '{"spHeader": {"success": true, "authLevel": "SESSION_AUTHENTICATED", '
+                '"csrf": "b-csrf"}}'
+            ),
+            url=req.url,
+        )
+
+    blank_tr = ReplayTransport(stub_handler=blank_responder)
+    AuthService(RpcClient(blank_tr), session_store=blank_store).authenticate(
+        Credentials(username="user_b@example.test", password="pw"),
+        flow=AuthFlowKind.UNIFIED_MYERIRA,
+    )
+    assert observed_blank == [set()]
+
+    # Legacy flow uses SHARED_JAR on landing GET and preserves cookies across Code 920 migration
+    mig_store = SessionStore(tmp_path / "mig_bound.json")
+    mig_store.save(
+        SessionState(
+            csrf="stale",
+            cookies=(
+                CookieRecord(
+                    name="PMData",
+                    value="alice-device",
+                    domain=".empower-retirement.com",
+                    expires_epoch=future_exp,
+                ),
+            ),
+            username_hint="alice@example.test",
+        )
+    )
+    landing_isolations: list[CookieIsolation] = []
+    mig_myerira_cookies: list[set[str]] = []
+
+    def mig_responder(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/api/login/querySession"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"spHeader": {"success": false, "authLevel": "NONE"}}',
+                url=req.url,
+            )
+        if req.url.endswith("/page/login/goHome"):
+            landing_isolations.append(req.cookie_isolation)
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "text/html"},
+                text="<script>window.csrf = 'land-csrf';</script>",
+                url=req.url,
+            )
+        if req.url.endswith("/api/login/identifyUser"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=(
+                    '{"spHeader": {"success": false, "errors": '
+                    '[{"code": 920, "message": "migrated"}]}}'
+                ),
+                url=req.url,
+            )
+        if req.url.endswith("/api/auth/multiauth/noauth/authenticate"):
+            mig_myerira_cookies.append({c.name for c in mig_tr.export_cookies()})
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"success": true, "idToken": "jwt-mig"}',
+                url=req.url,
+            )
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=(
+                '{"spHeader": {"success": true, "authLevel": "SESSION_AUTHENTICATED", '
+                '"csrf": "mig-csrf"}}'
+            ),
+            url=req.url,
+        )
+
+    mig_tr = ReplayTransport(stub_handler=mig_responder)
+    AuthService(RpcClient(mig_tr), session_store=mig_store).authenticate(
+        Credentials(username="alice@example.test", password="pw"),
+        flow=AuthFlowKind.LEGACY_IDENTIFY,
+    )
+    assert landing_isolations == [CookieIsolation.SHARED_JAR]
+    assert mig_myerira_cookies == [{"PMData"}]
+
+    # 4. Excluded split with user tags populates customTags.userTags
+    with _build_extended_stub(MutationPolicy.LIVE_WRITE) as client:
+        rec = client.transactions.update_transaction_splits(
+            9001,
+            [
+                TransactionSplitSpec(
+                    amount=Decimal("10.00"),
+                    category_id=14,
+                    tags=("work", 71),
+                    cash_manager_inclusion=CashManagerInclusion.EXCLUDED,
+                )
+            ],
+        )
+        encoded_sp = json.loads(rec.data["receivedPayload"]["splits"])[0]
+        assert encoded_sp["customTags"] == {
+            "systemTags": [SYSTEM_TAG_EXCLUDE_CASH_MANAGER],
+            "userTags": ["work", 71],
+        }
+
+        # 13. save_emergency_fund with empty linked_account_ids=[] sends ""
+        ef_unlink = client.planners.save_emergency_fund(
+            goal_amount=Decimal("10000.00"),
+            linked_account_ids=[],
+        )
+        assert ef_unlink.data["receivedPayload"]["linkedUserAccountIdList"] == ""
+
+    # 5, 6, 7. Split category doesn't clobber parent CategoryKind; stringified "100003" systemTag;
+    # unmapped response "code" field is NOT redacted
+    tx_snap = parse_transactions_snapshot(
+        {
+            "transactions": [
+                {
+                    # Newer split row sorts BEFORE older parent row with categoryId=15
+                    "userTransactionId": 9202,
+                    "userAccountId": 1001,
+                    "transactionDate": "2026-12-19",
+                    "description": "Newer Split",
+                    "categoryId": 14,
+                    "categoryName": "General",
+                    "categoryType": "EXPENSE",
+                    "amount": "50.00",
+                    "splits": [
+                        {
+                            "userTransactionId": 92021,
+                            "amount": "50.00",
+                            "categoryId": 15,
+                            "customTags": {"systemTags": ["100003"], "userTags": []},
+                        }
+                    ],
+                    "code": "ISO-OK",
+                },
+                {
+                    "userTransactionId": 9201,
+                    "userAccountId": 1001,
+                    "transactionDate": "2026-12-18",
+                    "description": "Older Groceries",
+                    "categoryId": 15,
+                    "categoryName": "Groceries",
+                    "categoryType": "EXPENSE",
+                    "amount": "20.00",
+                },
+            ]
+        }
+    )
+    cat_15 = next(c for c in tx_snap.categories if c.category_id == 15)
+    assert cat_15.kind == CategoryKind.EXPENSE
+    assert tx_snap.transactions[0].splits[0].category_name == "Groceries"
+    assert tx_snap.transactions[0].splits[0].cash_manager_inclusion == CashManagerInclusion.EXCLUDED
+    assert tx_snap.transactions[0].extra_fields["code"] == "ISO-OK"
+
+    # 8 & 9. Shared parse_split_spec_mapping handles null description, categoryId fallback, bad tags
+    parsed_sp = parse_split_spec_mapping(
+        {
+            "amount": "12.50",
+            "category_id": None,
+            "categoryId": 15,
+            "description": None,
+            "cash_manager_inclusion": "   ",
+        }
+    )
+    assert parsed_sp.category_id == 15
+    assert parsed_sp.description == ""
+    assert parsed_sp.cash_manager_inclusion is None
+    with pytest.raises(EmpowerConfigurationError, match=r"split\.tags"):
+        parse_split_spec_mapping({"amount": "10.00", "category_id": 15, "tags": "not-a-list"})
+
+    # 10 & 11. parse_emergency_fund null top-level + linkedAccounts extras; parse_user_budget merge
+    ef_nulls = parse_emergency_fund(
+        {
+            "goalGuid": None,
+            "targetAmount": "",
+            "goal": {
+                "goalGuid": "EF-REAL",
+                "targetAmount": "25000.00",
+                "depositedAmount": "500.00",
+            },
+            "linkedAccounts": {
+                "lastRefreshed": 1700000000000,
+                "aggregateBalance": "500.00",
+                "userAccounts": [{"userAccountId": 1001, "nickname": "Vault"}],
+            },
+        }
+    )
+    assert ef_nulls.goal_guid == "EF-REAL"
+    assert ef_nulls.target_amount == Decimal("25000.00")
+    assert ef_nulls.extra_fields["linkedAccounts"]["aggregateBalance"] == "500.00"
+    assert ef_nulls.extra_fields["linkedAccounts"]["userAccounts"][0]["nickname"] == "Vault"
+
+    ub_nested = parse_user_budget(
+        {
+            "userGuid": "TOP-USER",
+            "topMeta": "kept",
+            "userBudget": {"userBudgetGuid": "UB-9", "amount": "3200.00"},
+        }
+    )
+    assert ub_nested.user_guid == "TOP-USER"
+    assert ub_nested.user_budget_guid == "UB-9"
+    assert ub_nested.extra_fields == {"topMeta": "kept"}
+    assert "userGuid" in ub_nested.raw
+
+    # 12 & 15. MCP negative category_id rejected; get_emergency_fund_and_debt fails before RPC
+    rpc_counter = 0
+
+    def counting_factory(policy: MutationPolicy) -> EmpowerClient:
+        def count_resp(req: HttpRequest) -> HttpResponse:
+            nonlocal rpc_counter
+            rpc_counter += 1
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text=_envelope({}),
+                url=req.url,
+            )
+
+        return EmpowerClient(ReplayTransport(stub_handler=count_resp), mutation_policy=policy)
+
+    guard_mcp = create_mcp_server(
+        client_factory=counting_factory,
+        max_mutation_policy=MutationPolicy.LIVE_WRITE,
+        session_path=tmp_path / "g_sess.json",
+        circuit_state_path=tmp_path / "g_cb.json",
+    )
+
+    async def _check_mcp_guards() -> None:
+        with pytest.raises(ToolError, match="start_date"):
+            await guard_mcp.call_tool(
+                "get_emergency_fund_and_debt",
+                {"start_date": "2026-01-01"},
+            )
+        assert rpc_counter == 0
+        with pytest.raises(ToolError, match="positive integer"):
+            await guard_mcp.call_tool(
+                "manage_category_budget",
+                {
+                    "action": "update",
+                    "budget_id": "CB-1",
+                    "amount": "500.00",
+                    "category_id": -5,
+                    "execution_mode": "live_write",
+                },
+            )
+        assert rpc_counter == 0
+
+    anyio.run(_check_mcp_guards)
+
+    # 14. Discovery 5-segment quoted routes & enrollment/submit forbidden inference
+    assert (
+        infer_route_safety("/empower/sps/enrollment/v1/submitV2")
+        == EndpointSafety.FORBIDDEN_MONEY_MOVEMENT
+    )
+    assert (
+        infer_route_safety("/pcbaccount/captureAccountDetails3")
+        == EndpointSafety.FORBIDDEN_MONEY_MOVEMENT
+    )
+    extracted_5 = extract_routes_from_js_text('const S = "empower/sps/enrollment/v1/submit";')
+    assert "/empower/sps/enrollment/v1/submit" in extracted_5
+
+    # 16, 17, 18. Quotes non-caret DJI/IXIC list row & NaN last_price; scrubber originalAccountName
+    q_edge = parse_quotes_snapshot(
+        {
+            "histories": [{"date": "2026-12-19", "DJI": "3.50", "IXIC": "4.20"}],
+            "latestQuotes": [
+                {"ticker": "^VIX", "last": "NaN", "change": "0", "percentChange": "0"}
+            ],
+        }
+    )
+    assert q_edge.portfolio_vs_benchmark[0].dow_jones_percent == Decimal("3.50")
+    assert q_edge.portfolio_vs_benchmark[0].nasdaq_percent == Decimal("4.20")
+    assert q_edge.market_quotes[0].ticker == "^VIX"
+    assert q_edge.market_quotes[0].last_price is None
+
+    scrubbed_acct = FixtureScrubber().scrub_value({"originalAccountName": "Checking 9876"})
+    assert "9876" not in scrubbed_acct["originalAccountName"]

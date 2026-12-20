@@ -284,7 +284,7 @@ class MarketQuote:
 
     ticker: str
     description: str
-    last_price: Decimal
+    last_price: Decimal | None
     change: Decimal
     percent_change: Decimal
     as_of_date: date | None = None
@@ -560,15 +560,26 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
                     )
                 )
     elif is_obj_list(histories_raw):
-        known_row_keys = {"date", "YOU", "you", "^INX", "benchmark", "^DJI", "^IXIC"}
+        known_row_keys = {
+            "date",
+            "YOU",
+            "you",
+            "^INX",
+            "INX",
+            "benchmark",
+            "^DJI",
+            "DJI",
+            "^IXIC",
+            "IXIC",
+        }
         for row in as_dict_list(histories_raw):
             dt = to_optional_date(row.get("date"))
             if dt is None:
                 continue
             you_opt = to_optional_decimal(first_present(row, "YOU", "you"))
-            inx_opt = to_optional_decimal(first_present(row, "^INX", "benchmark"))
-            if you_opt is None and inx_opt is None:
-                continue
+            inx_opt = to_optional_decimal(first_present(row, "^INX", "INX", "benchmark"))
+            dji_opt = to_optional_decimal(first_present(row, "^DJI", "DJI"))
+            ixic_opt = to_optional_decimal(first_present(row, "^IXIC", "IXIC"))
             extra_pt: dict[str, Decimal] = {}
             for rk, rv in row.items():
                 if rk in known_row_keys:
@@ -576,13 +587,21 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
                 dec = to_optional_decimal(rv)
                 if dec is not None:
                     extra_pt[str(rk)] = dec
+            if (
+                you_opt is None
+                and inx_opt is None
+                and dji_opt is None
+                and ixic_opt is None
+                and not extra_pt
+            ):
+                continue
             pvb.append(
                 PortfolioVsBenchmarkPoint(
                     entry_date=dt,
                     portfolio_percent=you_opt if you_opt is not None else Decimal(0),
                     benchmark_percent=inx_opt if inx_opt is not None else Decimal(0),
-                    dow_jones_percent=to_optional_decimal(row.get("^DJI")),
-                    nasdaq_percent=to_optional_decimal(row.get("^IXIC")),
+                    dow_jones_percent=dji_opt,
+                    nasdaq_percent=ixic_opt,
                     extra_series=extra_pt,
                 )
             )
@@ -601,14 +620,15 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
     for q_row in first_dict_list(sp_data, "latestQuotes", "quotes", "latestPortfolioQuotes"):
         ticker = clean_text(q_row.get("ticker"))
         last_opt = to_optional_decimal(first_present(q_row, "last", "price"))
-        if last_opt is None:
-            continue
         chg_val = to_decimal(q_row.get("change"))
         pct_val = to_decimal(q_row.get("percentChange"))
         if ticker.upper() == "YOU":
-            you_last = last_opt
+            if last_opt is not None:
+                you_last = last_opt
             you_change = chg_val
             you_pct = pct_val
+            continue
+        if not ticker and last_opt is None:
             continue
         quotes.append(
             MarketQuote(

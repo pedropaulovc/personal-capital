@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from personal_capital._typing import is_obj_list, is_str_dict
+from personal_capital._typing import is_str_dict
 from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.client import EmpowerClient
 from personal_capital.discovery import scan_bundle_paths
@@ -19,13 +19,13 @@ from personal_capital.domain._validation import (
     parse_enum_string,
     parse_finite_decimal_string,
     parse_iso_date_string,
-    require_positive_int,
+    parse_split_spec_mapping,
+    validate_date_range,
     validate_mutation_mapping,
 )
 from personal_capital.enums import (
     BalanceNature,
     CashflowDirection,
-    CashManagerInclusion,
     CategoryKind,
     ConsolidationMode,
     EmptyMappingPolicy,
@@ -45,7 +45,6 @@ from personal_capital.exceptions import (
     EmpowerError,
     MutationBlockedError,
 )
-from personal_capital.models.mutations import TransactionSplitSpec
 from personal_capital.pacing import PacingController
 from personal_capital.routes import RouteSpec, lookup_route, normalize_rpc_path, serialize_routes
 from personal_capital.serialization import serialize_model
@@ -57,6 +56,8 @@ if TYPE_CHECKING:
     from decimal import Decimal
 
     from mcp.server import MCPServer
+
+    from personal_capital.models.mutations import TransactionSplitSpec
 
 _POLICY_RANK: dict[MutationPolicy, int] = {
     MutationPolicy.READ_ONLY: 0,
@@ -182,53 +183,7 @@ def _resolve_requested_write_policy(
 def _parse_mcp_split_specs(raw_splits: list[dict[str, Any]] | None) -> list[TransactionSplitSpec]:
     if not raw_splits:
         raise EmpowerConfigurationError("splits must be a non-empty list when action='split'.")
-    specs: list[TransactionSplitSpec] = []
-    for entry in raw_splits:
-        if not is_str_dict(entry):
-            raise EmpowerConfigurationError("Each split item must be a dictionary.")
-        raw_amt = entry.get("amount")
-        if raw_amt is None:
-            raise EmpowerConfigurationError("split.amount is required.")
-        amt = parse_finite_decimal_string(str(raw_amt), field_name="split.amount")
-        raw_cid = entry.get("category_id", entry.get("categoryId"))
-        if isinstance(raw_cid, bool) or not isinstance(raw_cid, int):
-            raise EmpowerConfigurationError(
-                f"split.category_id must be a positive integer, got {raw_cid!r}."
-            )
-        cid = require_positive_int(raw_cid, field_name="split.category_id")
-        desc = str(entry.get("description", ""))
-        raw_tags = entry.get("tags")
-        tags: tuple[int | str, ...] = ()
-        if is_obj_list(raw_tags):
-            tags = tuple(
-                t
-                for t in raw_tags
-                if (isinstance(t, int) and not isinstance(t, bool)) or isinstance(t, str)
-            )
-            if len(tags) != len(raw_tags):
-                raise EmpowerConfigurationError(
-                    "split.tags items must be integer tag IDs or string tag names."
-                )
-        cm_raw = entry.get("cash_manager_inclusion")
-        cm = (
-            parse_enum_string(
-                str(cm_raw),
-                CashManagerInclusion,
-                field_name="split.cash_manager_inclusion",
-            )
-            if cm_raw is not None and str(cm_raw).strip()
-            else None
-        )
-        specs.append(
-            TransactionSplitSpec(
-                amount=amt,
-                category_id=cid,
-                description=desc,
-                tags=tags,
-                cash_manager_inclusion=cm,
-            )
-        )
-    return specs
+    return [parse_split_spec_mapping(entry) for entry in raw_splits]
 
 
 def _serialize_dict(value: Any) -> dict[str, Any]:
@@ -471,6 +426,13 @@ def create_mcp_server(
             else None
         )
         e_dt = parse_iso_date_string(end_date, field_name="end_date") if end_date.strip() else None
+        if (s_dt is None) != (e_dt is None):
+            raise EmpowerConfigurationError(
+                "get_emergency_fund_and_debt requires either both start_date and end_date "
+                "or neither."
+            )
+        if s_dt is not None and e_dt is not None:
+            validate_date_range(s_dt, e_dt)
         with _client_session(MutationPolicy.READ_ONLY) as client:
             return {
                 "emergency_fund": serialize_model(client.planners.get_emergency_fund()),
@@ -671,7 +633,7 @@ def create_mcp_server(
     @_register_tool
     def manage_category_budget(
         action: str,
-        category_id: int = 0,
+        category_id: int | None = None,
         budget_id: str = "",
         amount: str | None = None,
         execution_mode: str = "dry_run",
@@ -689,6 +651,8 @@ def create_mcp_server(
             endpoint_hint="/categoryBudget/addCategoryBudget",
         )
         if act == "create":
+            if category_id is None:
+                raise EmpowerConfigurationError("category_id is required when action='create'.")
             amt_dec = _require_decimal_arg(amount, field_name="amount", action="create")
             with _client_session(policy) as client:
                 return _serialize_dict(
@@ -696,13 +660,12 @@ def create_mcp_server(
                 )
         if act == "update":
             amt_dec = _require_decimal_arg(amount, field_name="amount", action="update")
-            cat_opt = category_id if category_id > 0 else None
             with _client_session(policy) as client:
                 return _serialize_dict(
                     client.cashflow.update_category_budget(
                         budget_id,
                         amount=amt_dec,
-                        category_id=cat_opt,
+                        category_id=category_id,
                     )
                 )
         with _client_session(policy) as client:

@@ -17,6 +17,7 @@ from personal_capital.enums import (
     AuthFlowKind,
     AuthPhase,
     ChallengeChannel,
+    CookieIsolation,
     DeviceBinding,
     EndpointSafety,
     EnvelopeCheckMode,
@@ -400,20 +401,24 @@ class AuthService:
         cached = self._store.load_or_none_on_invalid()
 
         persistent_cookies: tuple[CookieRecord, ...] = ()
-        if cached is not None and (
-            not cached.username_hint.strip() or cached.username_hint.strip().lower() == target_user
-        ):
+        cached_hint = cached.username_hint.strip().lower() if cached is not None else ""
+        if cached is not None and (not cached_hint or cached_hint == target_user):
             self.apply_session_state(cached)
             health = self.query_session()
+            server_user = (health.username or "").strip().lower()
             if health.phase == AuthPhase.SESSION_AUTHENTICATED and (
-                not health.username or health.username.strip().lower() == target_user
+                not server_user or server_user == target_user
             ):
                 return (
                     self._last_persisted_session
                     if self._last_persisted_session is not None
                     else cached
                 )
-            if not health.username or health.username.strip().lower() == target_user:
+            has_conflicting_server_user = bool(server_user) and server_user != target_user
+            has_positive_user_match = (bool(cached_hint) and cached_hint == target_user) or (
+                bool(server_user) and server_user == target_user
+            )
+            if has_positive_user_match and not has_conflicting_server_user:
                 now_epoch = time.time()
                 persistent_cookies = tuple(
                     c
@@ -474,6 +479,7 @@ class AuthService:
         """Execute Phase 1 of authentication; raises TwoFactorRequiredError if SMS MFA is needed."""
         self._state.reset()
         self._clear_runtime_auth_artifacts()
+        sanitized_persistent: tuple[CookieRecord, ...] = ()
         if persistent_cookies:
             sanitized_persistent = sanitize_session_cookies(
                 persistent_cookies,
@@ -497,7 +503,11 @@ class AuthService:
             return
 
         self._active_flow = AuthFlowKind.LEGACY_IDENTIFY
-        self._start_legacy_identify_flow(credentials, device_binding=device_binding)
+        self._start_legacy_identify_flow(
+            credentials,
+            device_binding=device_binding,
+            persistent_cookies=sanitized_persistent,
+        )
 
     def request_sms_challenge(
         self,
@@ -672,6 +682,7 @@ class AuthService:
         credentials: Credentials,
         *,
         device_binding: DeviceBinding,
+        persistent_cookies: tuple[CookieRecord, ...] = (),
     ) -> None:
         initial_csrf = self._fetch_landing_csrf()
         self._rpc.set_csrf(initial_csrf)
@@ -697,6 +708,13 @@ class AuthService:
             self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
             self._state.reset()
             self._clear_runtime_auth_artifacts()
+            if persistent_cookies:
+                migrated_cookies = sanitize_session_cookies(
+                    persistent_cookies,
+                    default_domain=default_cookie_domain_for_base_url(DEFAULT_API_BASE_URL),
+                )
+                if migrated_cookies:
+                    self._rpc.transport.import_cookies(migrated_cookies)
             self._start_myerira_flow(credentials)
             return
 
@@ -752,7 +770,10 @@ class AuthService:
         self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
 
     def _fetch_landing_csrf(self) -> str:
-        resp = self._rpc.fetch_landing_page("/page/login/goHome")
+        resp = self._rpc.fetch_landing_page(
+            "/page/login/goHome",
+            cookie_isolation=CookieIsolation.SHARED_JAR,
+        )
         extracted = extract_csrf_from_html(resp.text)
         if not extracted:
             raise EmpowerAuthError(

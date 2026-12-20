@@ -243,9 +243,9 @@ def parse_account_balances_history(sp_data: dict[str, Any]) -> AccountBalancesHi
         balances_raw = day.get("balances")
         if not is_str_dict(balances_raw):
             continue
-        agg_val = to_optional_decimal(
-            first_present(balances_raw, "aggregateBalance")
-        ) or to_optional_decimal(day.get("aggregateBalance"))
+        agg_val = to_optional_decimal(balances_raw.get("aggregateBalance"))
+        if agg_val is None:
+            agg_val = to_optional_decimal(day.get("aggregateBalance"))
         if agg_val is not None:
             reported_aggregates[dt] = agg_val
         for key, val in balances_raw.items():

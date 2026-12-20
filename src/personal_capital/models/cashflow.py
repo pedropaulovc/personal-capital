@@ -13,6 +13,7 @@ from personal_capital.models.common import (
     extract_unmapped_fields,
     first_dict_list,
     first_present,
+    merge_nested_record,
     to_decimal,
     to_id_str,
     to_int,
@@ -216,8 +217,7 @@ def parse_savings_target(sp_data: dict[str, Any]) -> SavingsTargetSummary:
 
 def parse_user_budget(sp_data: dict[str, Any]) -> UserBudgetSummary:
     """Parse `/userBudget/getUserBudget` spData."""
-    nested = sp_data.get("userBudget")
-    source = nested if is_str_dict(nested) else sp_data
+    source = merge_nested_record(sp_data, "userBudget")
     raw_ids = source.get("userAccountIds")
     acct_ids: list[int] = []
     if is_obj_list(raw_ids):
@@ -236,8 +236,11 @@ def parse_user_budget(sp_data: dict[str, Any]) -> UserBudgetSummary:
         user_account_ids=tuple(acct_ids),
         user_guid=to_id_str(source, "userGuid"),
         migration_state=mig,
-        extra_fields=extract_unmapped_fields(source, _USER_BUDGET_CONSUMED_KEYS),
-        raw=dict(source),
+        extra_fields=extract_unmapped_fields(
+            source,
+            _USER_BUDGET_CONSUMED_KEYS | frozenset({"userBudget"}),
+        ),
+        raw=dict(sp_data),
     )
 
 

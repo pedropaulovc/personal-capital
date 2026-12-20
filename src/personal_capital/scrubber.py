@@ -345,7 +345,12 @@ class FixtureScrubber:
 
     def _scrub_string(self, text: str, *, norm_field: str) -> str:
         cleaned = redact_text(text)
-        if norm_field in ("originalname", "accountnumber", "maskedaccountnumber"):
+        if norm_field in (
+            "originalname",
+            "originalaccountname",
+            "accountnumber",
+            "maskedaccountnumber",
+        ):
             return _TRAILING_DIGITS_PATTERN.sub("0000", cleaned)
         return cleaned
 

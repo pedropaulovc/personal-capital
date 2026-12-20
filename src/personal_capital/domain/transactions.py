@@ -73,8 +73,9 @@ def _encode_split_wire_item(sp: TransactionSplitSpec) -> dict[str, Any]:
         "categoryId": require_positive_int(sp.category_id, field_name="split.category_id"),
         "description": sp.description.strip(),
     }
-    if sp.tags:
-        item["tags"] = _normalize_tag_sequence(sp.tags)
+    normalized_tags = _normalize_tag_sequence(sp.tags) if sp.tags else []
+    if normalized_tags:
+        item["tags"] = normalized_tags
     if sp.cash_manager_inclusion is not None:
         valid_cm = require_enum_member(
             sp.cash_manager_inclusion,
@@ -83,8 +84,12 @@ def _encode_split_wire_item(sp: TransactionSplitSpec) -> dict[str, Any]:
         )
         is_inc = valid_cm == CashManagerInclusion.INCLUDED
         item["includeInCashManager"] = is_inc
-        if not is_inc:
-            item["customTags"] = {"systemTags": [SYSTEM_TAG_EXCLUDE_CASH_MANAGER], "userTags": []}
+        sys_tags = [] if is_inc else [SYSTEM_TAG_EXCLUDE_CASH_MANAGER]
+        if not is_inc or normalized_tags:
+            item["customTags"] = {
+                "systemTags": sys_tags,
+                "userTags": list(normalized_tags),
+            }
     return item
 
 

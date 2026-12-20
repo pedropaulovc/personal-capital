@@ -43,6 +43,8 @@ _FORBIDDEN_KEYWORDS: tuple[str, ...] = (
     "moneytransfer",
     "executetransfer",
     "executetransaction",
+    "transfercheck",
+    "captureaccountdetails",
     "submitorder",
     "placeorder",
     "receivetrades",
@@ -85,7 +87,7 @@ def _compile_quoted_service_route_re(services: tuple[str, ...]) -> re.Pattern[st
         return None
     service_alt = "|".join(re.escape(svc) for svc in services)
     return re.compile(
-        rf"""(?P<q>[`'\"])/?((?i:(?:{service_alt}))/[A-Za-z][A-Za-z0-9_-]{{1,64}}(?:/[A-Za-z][A-Za-z0-9_-]{{1,64}}){{0,2}})(?P=q)"""
+        rf"""(?P<q>[`'\"])/?((?i:(?:{service_alt}))/[A-Za-z][A-Za-z0-9_-]{{1,64}}(?:/[A-Za-z][A-Za-z0-9_-]{{1,64}}){{0,3}})(?P=q)"""
     )
 
 
@@ -97,8 +99,12 @@ def infer_route_safety(normalized_path: str) -> EndpointSafety:
             return EndpointSafety.FORBIDDEN_MONEY_MOVEMENT
 
     segments = [seg for seg in normalized_path.split("/") if seg]
-    first_seg = segments[0].lower() if segments else ""
-    last_seg = segments[-1].lower() if segments else ""
+    lower_segments = [seg.lower() for seg in segments]
+    first_seg = lower_segments[0] if lower_segments else ""
+    last_seg = lower_segments[-1] if lower_segments else ""
+
+    if "enrollment" in lower_segments and last_seg.startswith(("submit", "sign")):
+        return EndpointSafety.FORBIDDEN_MONEY_MOVEMENT
 
     if first_seg in ("auth", "login", "credential", "totp"):
         if first_seg == "login" and last_seg.startswith(("querysession", "keepalive")):

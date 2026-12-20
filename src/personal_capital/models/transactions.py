@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
@@ -381,6 +381,14 @@ def _collect_tag_entries(
             ids_out.append(tag_id)
 
 
+def _collect_system_tag_ids(entries: list[Any], *, ids_out: list[int]) -> None:
+    for entry in entries:
+        raw_val = first_present(entry, "tagId", "id") if is_str_dict(entry) else entry
+        tag_id = to_optional_int(raw_val)
+        if tag_id is not None and tag_id not in ids_out:
+            ids_out.append(tag_id)
+
+
 def _extract_tag_bundle(
     raw_tags: object,
     raw_custom_tags: object,
@@ -399,7 +407,7 @@ def _extract_tag_bundle(
         if is_obj_list(u_list):
             _collect_tag_entries(u_list, names_out=names, ids_out=user_ids)
         if is_obj_list(s_list):
-            _collect_tag_entries(s_list, names_out=[], ids_out=system_ids)
+            _collect_system_tag_ids(s_list, ids_out=system_ids)
 
     if is_obj_list(raw_custom_tags):
         _collect_tag_entries(raw_custom_tags, names_out=names, ids_out=user_ids)
@@ -409,7 +417,7 @@ def _extract_tag_bundle(
         if is_obj_list(u_list):
             _collect_tag_entries(u_list, names_out=names, ids_out=user_ids)
         if is_obj_list(s_list):
-            _collect_tag_entries(s_list, names_out=[], ids_out=system_ids)
+            _collect_system_tag_ids(s_list, ids_out=system_ids)
 
     if tag_names:
         for tid in user_ids:
@@ -570,6 +578,11 @@ def parse_transactions_snapshot(
         cname = clean_text(first_present(item, "categoryName", "category"))
         if cid and cname and cid not in resolved_cat_names:
             resolved_cat_names[cid] = cname
+        for sp_item in as_dict_list(item.get("splits")):
+            scid = to_int(sp_item.get("categoryId"))
+            scname = clean_text(first_present(sp_item, "categoryName", "category"))
+            if scid and scname and scid not in resolved_cat_names:
+                resolved_cat_names[scid] = scname
 
     parsed_txns = [
         parse_transaction(
@@ -594,6 +607,7 @@ def parse_transactions_snapshot(
                 kind=_classify_category_kind(txn.category_type),
                 origin=AccountOrigin.AGGREGATED,
             )
+    for txn in parsed_txns:
         for sp in txn.splits:
             if sp.category_id and sp.category_id not in seen_cats:
                 seen_cats[sp.category_id] = TransactionCategory(
@@ -602,22 +616,6 @@ def parse_transactions_snapshot(
                     kind=CategoryKind.UNCATEGORIZED,
                     origin=AccountOrigin.AGGREGATED,
                 )
-
-    # Backfill split category_name if discovered on a sibling row
-    enriched_txns: list[Transaction] = []
-    for txn in parsed_txns:
-        if not txn.splits or all(
-            sp.category_name or sp.category_id not in seen_cats for sp in txn.splits
-        ):
-            enriched_txns.append(txn)
-            continue
-        updated_splits = tuple(
-            replace(sp, category_name=seen_cats[sp.category_id].name)
-            if not sp.category_name and sp.category_id in seen_cats
-            else sp
-            for sp in txn.splits
-        )
-        enriched_txns.append(replace(txn, splits=updated_splits))
 
     money_in = to_decimal(sp_data.get("moneyIn"))
     money_out = to_decimal(sp_data.get("moneyOut"))
@@ -634,7 +632,7 @@ def parse_transactions_snapshot(
         extra_fields=extract_unmapped_fields(sp_data, _SUMMARY_CONSUMED_KEYS),
     )
     return TransactionsSnapshot(
-        transactions=tuple(enriched_txns),
+        transactions=tuple(parsed_txns),
         categories=tuple(sorted(seen_cats.values(), key=lambda c: c.category_id)),
         summary=summary,
     )
