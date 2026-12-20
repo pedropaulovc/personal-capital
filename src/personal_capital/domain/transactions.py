@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from personal_capital.domain._validation import (
     encode_account_ids,
+    encode_one_tag_item,
     encode_positive_ids,
     format_finite_decimal,
     require_enum_member,
@@ -45,22 +46,12 @@ if TYPE_CHECKING:
     from personal_capital.rpc import RpcClient
 
 
-def _encode_one_tag_obj(raw_item: object) -> int | str:
-    if isinstance(raw_item, bool):
-        raise EmpowerConfigurationError("Tag item must be an int ID or string name, not bool.")
-    if isinstance(raw_item, int):
-        return require_positive_int(raw_item, field_name="tag_id")
-    if isinstance(raw_item, str):
-        return require_non_empty_text(raw_item, field_name="tag")
-    raise EmpowerConfigurationError(f"Tag item must be an int ID or string name, got {raw_item!r}.")
-
-
 def _normalize_tag_sequence(tags: Sequence[int | str]) -> list[int | str]:
     if isinstance(tags, (str, bytes, bytearray)):
         raise EmpowerConfigurationError(
             f"tags must be a sequence of tag IDs/names, not a bare {type(tags).__name__}."
         )
-    return [_encode_one_tag_obj(item) for item in tags]
+    return [encode_one_tag_item(item) for item in tags]
 
 
 def _encode_tags(tags: Sequence[int | str]) -> str:
@@ -73,9 +64,10 @@ def _encode_split_wire_item(sp: TransactionSplitSpec) -> dict[str, Any]:
         "categoryId": require_positive_int(sp.category_id, field_name="split.category_id"),
         "description": sp.description.strip(),
     }
-    normalized_tags = _normalize_tag_sequence(sp.tags) if sp.tags else []
+    normalized_tags = _normalize_tag_sequence(sp.tags)
     if normalized_tags:
         item["tags"] = normalized_tags
+    sys_tags: list[int] = []
     if sp.cash_manager_inclusion is not None:
         valid_cm = require_enum_member(
             sp.cash_manager_inclusion,
@@ -84,12 +76,13 @@ def _encode_split_wire_item(sp: TransactionSplitSpec) -> dict[str, Any]:
         )
         is_inc = valid_cm == CashManagerInclusion.INCLUDED
         item["includeInCashManager"] = is_inc
-        sys_tags = [] if is_inc else [SYSTEM_TAG_EXCLUDE_CASH_MANAGER]
-        if not is_inc or normalized_tags:
-            item["customTags"] = {
-                "systemTags": sys_tags,
-                "userTags": list(normalized_tags),
-            }
+        if not is_inc:
+            sys_tags = [SYSTEM_TAG_EXCLUDE_CASH_MANAGER]
+    if normalized_tags or sp.cash_manager_inclusion is not None:
+        item["customTags"] = {
+            "systemTags": sys_tags,
+            "userTags": list(normalized_tags),
+        }
     return item
 
 

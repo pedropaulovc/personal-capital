@@ -352,15 +352,54 @@ def validate_mutation_mapping(
     return cleaned
 
 
+def encode_one_tag_item(raw_item: object, *, field_prefix: str = "") -> int | str:
+    """Validate a single tag entry as a positive integer tag ID or non-empty string tag name."""
+    id_field = f"{field_prefix}tag_id" if field_prefix else "tag_id"
+    str_field = f"{field_prefix}tag" if field_prefix else "tag"
+    label = f"{field_prefix}tags items" if field_prefix else "Tag item"
+    if isinstance(raw_item, bool):
+        raise EmpowerConfigurationError(
+            f"{label} must be integer tag IDs or string tag names, not bool."
+        )
+    if isinstance(raw_item, int):
+        return require_positive_int(raw_item, field_name=id_field)
+    if isinstance(raw_item, str):
+        return require_non_empty_text(raw_item, field_name=str_field)
+    raise EmpowerConfigurationError(
+        f"{label} must be integer tag IDs or string tag names, got {raw_item!r}."
+    )
+
+
+def _coerce_split_amount(raw_amt: object) -> Decimal:
+    if raw_amt is None or isinstance(raw_amt, bool):
+        raise EmpowerConfigurationError("split.amount is required and must be a finite decimal.")
+    if isinstance(raw_amt, Decimal):
+        val = raw_amt
+    elif isinstance(raw_amt, int):
+        val = Decimal(raw_amt)
+    elif isinstance(raw_amt, float):
+        if not math.isfinite(raw_amt):
+            raise EmpowerConfigurationError(
+                f"split.amount must be a finite decimal, got {raw_amt!r}."
+            )
+        val = Decimal(str(raw_amt))
+    elif isinstance(raw_amt, str):
+        return parse_finite_decimal_string(raw_amt, field_name="split.amount")
+    else:
+        raise EmpowerConfigurationError(f"split.amount must be a finite decimal, got {raw_amt!r}.")
+    if not val.is_finite() or abs(val.adjusted()) > 30:
+        raise EmpowerConfigurationError(
+            f"split.amount must be a finite decimal within supported magnitude, got {raw_amt!r}."
+        )
+    return val
+
+
 def parse_split_spec_mapping(entry: object) -> TransactionSplitSpec:
     """Validate and parse a JSON/dict split item into a `TransactionSplitSpec`."""
     if not is_str_dict(entry):
         raise EmpowerConfigurationError("Each split item must be a mapping/object.")
 
-    raw_amt = entry.get("amount")
-    if raw_amt is None or isinstance(raw_amt, bool):
-        raise EmpowerConfigurationError("split.amount is required and must be a finite decimal.")
-    amt = parse_finite_decimal_string(str(raw_amt), field_name="split.amount")
+    amt = _coerce_split_amount(entry.get("amount"))
 
     raw_cid = entry.get("category_id")
     if raw_cid is None:
@@ -388,22 +427,7 @@ def parse_split_spec_mapping(entry: object) -> TransactionSplitSpec:
             raise EmpowerConfigurationError(
                 "split.tags must be a list of integer tag IDs or string tag names."
             )
-        parsed_tags: list[int | str] = []
-        for raw_tag in raw_tags:
-            if isinstance(raw_tag, bool):
-                raise EmpowerConfigurationError(
-                    "split.tags items must be integer tag IDs or string tag names, not bool."
-                )
-            if isinstance(raw_tag, int):
-                parsed_tags.append(require_positive_int(raw_tag, field_name="split.tag_id"))
-                continue
-            if isinstance(raw_tag, str):
-                parsed_tags.append(require_non_empty_text(raw_tag, field_name="split.tag"))
-                continue
-            raise EmpowerConfigurationError(
-                f"split.tags items must be integer tag IDs or string tag names, got {raw_tag!r}."
-            )
-        tags = tuple(parsed_tags)
+        tags = tuple(encode_one_tag_item(raw_tag, field_prefix="split.") for raw_tag in raw_tags)
 
     cm_raw = entry.get("cash_manager_inclusion")
     cm: CashManagerInclusion | None = None

@@ -194,18 +194,42 @@ def _parse_linked_account_entry(entry: object) -> tuple[int | None, dict[str, An
     if not is_str_dict(entry):
         aid = to_optional_int(entry)
         return (aid if aid is not None and aid > 0 else None), None
+    consumed = {"userAccountId"}
     aid = to_optional_int(entry.get("userAccountId"))
+    if aid is None:
+        fallback_aid = to_optional_int(entry.get("accountId"))
+        if fallback_aid is not None and fallback_aid > 0:
+            aid = fallback_aid
+            consumed.add("accountId")
     valid_aid = aid if aid is not None and aid > 0 else None
-    acct_extra = extract_unmapped_fields(entry, frozenset({"userAccountId"}))
+    acct_extra = extract_unmapped_fields(entry, frozenset(consumed))
     extra_record = {"userAccountId": valid_aid, **acct_extra} if acct_extra else None
     return valid_aid, extra_record
 
 
+def _collect_linked_account_list(
+    accts_raw: list[Any],
+) -> tuple[tuple[int, ...], list[dict[str, Any]]]:
+    linked_ids: list[int] = []
+    account_extras: list[dict[str, Any]] = []
+    for entry in accts_raw:
+        aid, extra_rec = _parse_linked_account_entry(entry)
+        if aid is not None:
+            linked_ids.append(aid)
+        if extra_rec is not None:
+            account_extras.append(extra_rec)
+    return tuple(linked_ids), account_extras
+
+
 def _extract_linked_accounts_info(
     linked_raw: object,
-) -> tuple[tuple[int, ...], datetime | None, dict[str, Any]]:
+) -> tuple[tuple[int, ...], datetime | None, Any]:
+    if is_obj_list(linked_raw):
+        linked_ids, account_extras = _collect_linked_account_list(linked_raw)
+        extra_out: dict[str, Any] = {"userAccounts": account_extras} if account_extras else {}
+        return linked_ids, None, extra_out
     if not is_str_dict(linked_raw):
-        return (), None, {}
+        return (), None, linked_raw
     last_refreshed = to_optional_datetime(linked_raw.get("lastRefreshed"))
     linked_extra = extract_unmapped_fields(
         linked_raw,
@@ -215,17 +239,10 @@ def _extract_linked_accounts_info(
     if not is_obj_list(accts_raw):
         return (), last_refreshed, linked_extra
 
-    linked_ids: list[int] = []
-    account_extras: list[dict[str, Any]] = []
-    for entry in accts_raw:
-        aid, extra_rec = _parse_linked_account_entry(entry)
-        if aid is not None:
-            linked_ids.append(aid)
-        if extra_rec is not None:
-            account_extras.append(extra_rec)
+    linked_ids_tuple, account_extras = _collect_linked_account_list(accts_raw)
     if account_extras:
         linked_extra["userAccounts"] = account_extras
-    return tuple(linked_ids), last_refreshed, linked_extra
+    return linked_ids_tuple, last_refreshed, linked_extra
 
 
 def parse_emergency_fund(sp_data: dict[str, Any]) -> EmergencyFundGoal:
@@ -238,7 +255,7 @@ def parse_emergency_fund(sp_data: dict[str, Any]) -> EmergencyFundGoal:
         merged_raw,
         _EMERGENCY_FUND_CONSUMED_KEYS | frozenset({"goal"}),
     )
-    if linked_extra:
+    if linked_extra is not None and linked_extra != {} and linked_extra != []:
         extra["linkedAccounts"] = linked_extra
 
     return EmergencyFundGoal(

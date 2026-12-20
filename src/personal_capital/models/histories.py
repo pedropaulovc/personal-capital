@@ -242,6 +242,9 @@ def parse_account_balances_history(sp_data: dict[str, Any]) -> AccountBalancesHi
             continue
         balances_raw = day.get("balances")
         if not is_str_dict(balances_raw):
+            top_agg = to_optional_decimal(day.get("aggregateBalance"))
+            if top_agg is not None:
+                reported_aggregates[dt] = top_agg
             continue
         agg_val = to_optional_decimal(balances_raw.get("aggregateBalance"))
         if agg_val is None:
@@ -273,11 +276,13 @@ def parse_account_balances_history(sp_data: dict[str, Any]) -> AccountBalancesHi
     points.sort(key=lambda p: (p.entry_date, p.user_account_id))
     daily_agg_tuple = tuple(sorted(reported_aggregates.items(), key=lambda pair: pair[0]))
     if not points:
+        fallback_dt = daily_agg_tuple[-1][0] if daily_agg_tuple else None
+        fallback_agg = daily_agg_tuple[-1][1] if daily_agg_tuple else Decimal(0)
         return AccountBalancesHistoryResult(
             balances=(),
             account_count=0,
-            latest_date=None,
-            latest_aggregate_balance=Decimal(0),
+            latest_date=fallback_dt,
+            latest_aggregate_balance=fallback_agg,
             start_date=start_dt,
             end_date=end_dt,
             daily_aggregates=daily_agg_tuple,

@@ -13,10 +13,18 @@ from personal_capital.telemetry import (
     NORMALIZED_SENSITIVE_KEYS,
     REDACTED_PLACEHOLDER,
     normalize_field_key,
-    redact_text,
+    redact_secret_tokens_in_text,
 )
 
-_RESPONSE_SECRET_KEYS: frozenset[str] = NORMALIZED_SENSITIVE_KEYS - frozenset({"code"})
+_RESPONSE_SECRET_KEYS: frozenset[str] = NORMALIZED_SENSITIVE_KEYS - frozenset(
+    {
+        "code",
+        "email",
+        "phone",
+        "phonenumber",
+        "username",
+    }
+)
 
 _CONTROL_OR_REPLACEMENT_RE = re.compile(r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f]")
 _ASCII_EPOCH_RE = re.compile(r"^[+-]?[0-9]+$")
@@ -233,7 +241,7 @@ def _redact_unmapped_response_value(value: Any) -> Any:
     if is_obj_tuple(value):
         return tuple(_redact_unmapped_response_value(item) for item in value)
     if isinstance(value, str):
-        return redact_text(value)
+        return redact_secret_tokens_in_text(value)
     return value
 
 
@@ -250,13 +258,21 @@ def extract_unmapped_fields(
 
 
 def merge_nested_record(sp_data: dict[str, Any], nested_key: str) -> dict[str, Any]:
-    """Merge a nested sub-dict into `sp_data`, overriding missing, None, or blank top-level keys."""
+    """Merge a nested sub-dict into `sp_data`, overriding missing, None, or empty top-level keys."""
     merged = dict(sp_data)
     nested = sp_data.get(nested_key)
     if not is_str_dict(nested):
         return merged
     for k, v in nested.items():
         existing = merged.get(k)
-        if existing is None or (isinstance(existing, str) and not existing.strip()):
+        if existing is None:
+            merged[k] = v
+            continue
+        is_empty_container = (
+            (isinstance(existing, str) and not existing.strip())
+            or (is_obj_list(existing) and not existing)
+            or (is_str_dict(existing) and not existing)
+        )
+        if is_empty_container and v is not None:
             merged[k] = v
     return merged

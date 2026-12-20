@@ -67,6 +67,12 @@ def redact_text(value: str) -> str:
     return _BEARER_PATTERN.sub(r"\1[REDACTED_TOKEN]", scrubbed)
 
 
+def redact_secret_tokens_in_text(value: str) -> str:
+    """Scrub inline Bearer tokens and SSNs while preserving non-secret contact strings."""
+    scrubbed = _SSN_PATTERN.sub("[REDACTED_SSN]", value)
+    return _BEARER_PATTERN.sub(r"\1[REDACTED_TOKEN]", scrubbed)
+
+
 def redact_sensitive(payload: Any, *, _parent_key: str = "") -> Any:
     """Recursively redact secret keys and inline PII patterns for safe telemetry and logs."""
     if isinstance(payload, dict):

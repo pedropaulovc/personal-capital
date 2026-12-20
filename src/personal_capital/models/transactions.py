@@ -47,6 +47,7 @@ _SPLIT_CONSUMED_KEYS: frozenset[str] = frozenset(
         "userTransactionId",
         "amount",
         "categoryId",
+        "category",
         "categoryName",
         "description",
         "includeInCashManager",
@@ -399,25 +400,17 @@ def _extract_tag_bundle(
     user_ids: list[int] = []
     system_ids: list[int] = []
 
-    if is_obj_list(raw_tags):
-        _collect_tag_entries(raw_tags, names_out=names, ids_out=user_ids)
-    elif is_str_dict(raw_tags):
-        u_list = raw_tags.get("userTags")
-        s_list = raw_tags.get("systemTags")
-        if is_obj_list(u_list):
-            _collect_tag_entries(u_list, names_out=names, ids_out=user_ids)
-        if is_obj_list(s_list):
-            _collect_system_tag_ids(s_list, ids_out=system_ids)
-
-    if is_obj_list(raw_custom_tags):
-        _collect_tag_entries(raw_custom_tags, names_out=names, ids_out=user_ids)
-    elif is_str_dict(raw_custom_tags):
-        u_list = raw_custom_tags.get("userTags")
-        s_list = raw_custom_tags.get("systemTags")
-        if is_obj_list(u_list):
-            _collect_tag_entries(u_list, names_out=names, ids_out=user_ids)
-        if is_obj_list(s_list):
-            _collect_system_tag_ids(s_list, ids_out=system_ids)
+    for container in (raw_tags, raw_custom_tags):
+        if is_obj_list(container):
+            _collect_tag_entries(container, names_out=names, ids_out=user_ids)
+            continue
+        if is_str_dict(container):
+            u_list = container.get("userTags")
+            s_list = container.get("systemTags")
+            if is_obj_list(u_list):
+                _collect_tag_entries(u_list, names_out=names, ids_out=user_ids)
+            if is_obj_list(s_list):
+                _collect_system_tag_ids(s_list, ids_out=system_ids)
 
     if tag_names:
         for tid in user_ids:
@@ -436,7 +429,7 @@ def parse_transaction_split(
 ) -> TransactionSplit:
     """Parse one embedded child split entry inside `transaction['splits']`."""
     cat_id = to_int(raw.get("categoryId"))
-    cat_name = clean_text(raw.get("categoryName"))
+    cat_name = clean_text(first_present(raw, "categoryName", "category"))
     if not cat_name and category_names and cat_id in category_names:
         cat_name = clean_text(category_names[cat_id])
 

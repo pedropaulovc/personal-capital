@@ -620,13 +620,15 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
     for q_row in first_dict_list(sp_data, "latestQuotes", "quotes", "latestPortfolioQuotes"):
         ticker = clean_text(q_row.get("ticker"))
         last_opt = to_optional_decimal(first_present(q_row, "last", "price"))
-        chg_val = to_decimal(q_row.get("change"))
-        pct_val = to_decimal(q_row.get("percentChange"))
+        chg_opt = to_optional_decimal(q_row.get("change"))
+        pct_opt = to_optional_decimal(q_row.get("percentChange"))
         if ticker.upper() == "YOU":
             if last_opt is not None:
                 you_last = last_opt
-            you_change = chg_val
-            you_pct = pct_val
+            if chg_opt is not None:
+                you_change = chg_opt
+            if pct_opt is not None:
+                you_pct = pct_opt
             continue
         if not ticker and last_opt is None:
             continue
@@ -635,8 +637,8 @@ def parse_quotes_snapshot(sp_data: dict[str, Any]) -> QuotesSnapshot:
                 ticker=ticker,
                 description=clean_text(first_present(q_row, "longName", "description")),
                 last_price=last_opt,
-                change=chg_val,
-                percent_change=pct_val,
+                change=chg_opt if chg_opt is not None else Decimal(0),
+                percent_change=pct_opt if pct_opt is not None else Decimal(0),
                 as_of_date=to_optional_date(q_row.get("date")),
                 bid=to_optional_decimal(q_row.get("bid")),
                 ask=to_optional_decimal(q_row.get("ask")),

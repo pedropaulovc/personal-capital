@@ -74,6 +74,7 @@ _CUSTOM_CATEGORY_KINDS: tuple[CategoryKind, ...] = (
 _RESTRICTED_MCP_SERVICE_PREFIXES: tuple[str, ...] = (
     "/auth/",
     "/credential/",
+    "/delegate/",
     "/fastlink/",
     "/login/",
     "/plaid/",

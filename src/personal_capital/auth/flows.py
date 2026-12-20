@@ -159,6 +159,20 @@ def _unwrap_curl_transport(transport: HttpTransport) -> CurlCffiTransport | None
     return underlying if isinstance(underlying, CurlCffiTransport) else None
 
 
+def _filter_persistent_device_cookies(
+    cookies: tuple[CookieRecord, ...],
+) -> tuple[CookieRecord, ...]:
+    if not cookies:
+        return ()
+    now_epoch = time.time()
+    return tuple(
+        c
+        for c in cookies
+        if c.name.strip().upper() != "JSESSIONID"
+        and (c.expires_epoch is None or c.expires_epoch > now_epoch)
+    )
+
+
 class AuthService:
     """Coordinates session restoration, validation, keepalive, and two-phase MFA login flows."""
 
@@ -419,13 +433,7 @@ class AuthService:
                 bool(server_user) and server_user == target_user
             )
             if has_positive_user_match and not has_conflicting_server_user:
-                now_epoch = time.time()
-                persistent_cookies = tuple(
-                    c
-                    for c in cached.cookies
-                    if c.name.upper() != "JSESSIONID"
-                    and (c.expires_epoch is None or c.expires_epoch > now_epoch)
-                )
+                persistent_cookies = _filter_persistent_device_cookies(cached.cookies)
 
         try:
             self.start_login(
@@ -479,14 +487,7 @@ class AuthService:
         """Execute Phase 1 of authentication; raises TwoFactorRequiredError if SMS MFA is needed."""
         self._state.reset()
         self._clear_runtime_auth_artifacts()
-        sanitized_persistent: tuple[CookieRecord, ...] = ()
-        if persistent_cookies:
-            sanitized_persistent = sanitize_session_cookies(
-                persistent_cookies,
-                default_domain=default_cookie_domain_for_base_url(self._rpc.base_url),
-            )
-            if sanitized_persistent:
-                self._rpc.transport.import_cookies(sanitized_persistent)
+        filtered_persistent = _filter_persistent_device_cookies(persistent_cookies)
 
         self._username_hint = credentials.username
         if not self._device_fingerprint:
@@ -499,14 +500,29 @@ class AuthService:
 
         if flow in (AuthFlowKind.AUTO, AuthFlowKind.UNIFIED_MYERIRA):
             self._active_flow = AuthFlowKind.UNIFIED_MYERIRA
+            self._rpc.set_base_url(DEFAULT_API_BASE_URL)
+            if filtered_persistent:
+                myerira_cookies = sanitize_session_cookies(
+                    filtered_persistent,
+                    default_domain=default_cookie_domain_for_base_url(DEFAULT_API_BASE_URL),
+                )
+                if myerira_cookies:
+                    self._rpc.transport.import_cookies(myerira_cookies)
             self._start_myerira_flow(credentials)
             return
 
         self._active_flow = AuthFlowKind.LEGACY_IDENTIFY
+        if filtered_persistent:
+            legacy_cookies = sanitize_session_cookies(
+                filtered_persistent,
+                default_domain=default_cookie_domain_for_base_url(self._rpc.base_url),
+            )
+            if legacy_cookies:
+                self._rpc.transport.import_cookies(legacy_cookies)
         self._start_legacy_identify_flow(
             credentials,
             device_binding=device_binding,
-            persistent_cookies=sanitized_persistent,
+            persistent_cookies=filtered_persistent,
         )
 
     def request_sms_challenge(

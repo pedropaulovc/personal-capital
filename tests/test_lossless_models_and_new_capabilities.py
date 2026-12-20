@@ -1341,3 +1341,266 @@ def test_codjiflo_round1_regressions(tmp_path: Path) -> None:
 
     scrubbed_acct = FixtureScrubber().scrub_value({"originalAccountName": "Checking 9876"})
     assert "9876" not in scrubbed_acct["originalAccountName"]
+
+
+def test_codjiflo_round2_regressions(tmp_path: Path) -> None:
+    future_exp = int(time.time()) + 86400 * 30
+    past_exp = int(time.time()) - 3600
+
+    # [16] Split wire encoding rejects bare-string tags="" and always syncs customTags
+    with _build_extended_stub(MutationPolicy.LIVE_WRITE) as client:
+        with pytest.raises(EmpowerConfigurationError, match="not a bare str"):
+            client.transactions.update_transaction_splits(
+                9001,
+                [TransactionSplitSpec(amount=Decimal("10.00"), category_id=14, tags="")],  # type: ignore[arg-type]
+            )
+        rec = client.transactions.update_transaction_splits(
+            9001,
+            [
+                TransactionSplitSpec(
+                    amount=Decimal("15.00"),
+                    category_id=14,
+                    tags=("work", 71),
+                ),
+                TransactionSplitSpec(
+                    amount=Decimal("5.00"),
+                    category_id=15,
+                    cash_manager_inclusion=CashManagerInclusion.INCLUDED,
+                ),
+            ],
+        )
+        sp_wire = json.loads(rec.data["receivedPayload"]["splits"])
+        assert sp_wire[0]["customTags"] == {"systemTags": [], "userTags": ["work", 71]}
+        assert sp_wire[1]["includeInCashManager"] is True
+        assert sp_wire[1]["customTags"] == {"systemTags": [], "userTags": []}
+
+    # [17] FixtureScrubber scrubs accountRef and userAccounts ID lists + reservations
+    scrubber = FixtureScrubber()
+    scrubber.register_loaded_synthetic_ids({"accountRef": 100001, "userAccounts": [100002]})
+    scrubbed_refs = scrubber.scrub_value(
+        {
+            "accountRef": 777001,
+            "userAccounts": [777001, 777002],
+        }
+    )
+    assert scrubbed_refs["accountRef"] == 100003
+    assert scrubbed_refs["userAccounts"] == [100003, 100004]
+
+    # [18] Direct start_login filters JSESSIONID/expired cookies and stamps MYERIRA domain
+    observed_direct_cookies: list[tuple[CookieRecord, ...]] = []
+
+    def direct_myerira_resp(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/api/auth/multiauth/noauth/authenticate"):
+            observed_direct_cookies.append(direct_tr.export_cookies())
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"success": true, "idToken": "jwt-direct"}',
+                url=req.url,
+            )
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=(
+                '{"spHeader": {"success": true, "authLevel": "SESSION_AUTHENTICATED", '
+                '"csrf": "direct-csrf"}}'
+            ),
+            url=req.url,
+        )
+
+    direct_tr = ReplayTransport(stub_handler=direct_myerira_resp)
+    direct_rpc = RpcClient(direct_tr, base_url="https://home.personalcapital.com")
+    direct_auth = AuthService(direct_rpc, session_store=SessionStore(tmp_path / "direct.json"))
+    direct_auth.start_login(
+        Credentials(username="alice@example.test", password="pw"),
+        flow=AuthFlowKind.AUTO,
+        persistent_cookies=(
+            CookieRecord(name="JSESSIONID", value="stale"),
+            CookieRecord(name="OLD_PM", value="exp", expires_epoch=past_exp),
+            CookieRecord(name="PMData", value="domainless-device", expires_epoch=future_exp),
+        ),
+    )
+    assert len(observed_direct_cookies) == 1
+    assert [(c.name, c.domain) for c in observed_direct_cookies[0]] == [
+        ("PMData", ".empower-retirement.com")
+    ]
+
+    # Also check legacy -> Code 920 migration stamps domain-less cookie to .empower-retirement.com
+    mig920_cookies: list[tuple[CookieRecord, ...]] = []
+
+    def mig920_resp(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/page/login/goHome"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "text/html"},
+                text="<script>window.csrf = 'legacy-csrf';</script>",
+                url=req.url,
+            )
+        if req.url.endswith("/api/login/identifyUser"):
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"spHeader": {"success": false, "errors": [{"code": 920, "message": "m"}]}}',
+                url=req.url,
+            )
+        if req.url.endswith("/api/auth/multiauth/noauth/authenticate"):
+            mig920_cookies.append(mig920_tr.export_cookies())
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                text='{"success": true, "idToken": "jwt-920"}',
+                url=req.url,
+            )
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            text=(
+                '{"spHeader": {"success": true, "authLevel": "SESSION_AUTHENTICATED", '
+                '"csrf": "c920"}}'
+            ),
+            url=req.url,
+        )
+
+    mig920_tr = ReplayTransport(stub_handler=mig920_resp)
+    mig920_rpc = RpcClient(mig920_tr, base_url="https://home.personalcapital.com")
+    AuthService(mig920_rpc, session_store=SessionStore(tmp_path / "m920.json")).start_login(
+        Credentials(username="alice@example.test", password="pw"),
+        flow=AuthFlowKind.LEGACY_IDENTIFY,
+        persistent_cookies=(
+            CookieRecord(name="JSESSIONID", value="stale"),
+            CookieRecord(name="PMData", value="domainless-920", expires_epoch=future_exp),
+        ),
+    )
+    assert [(c.name, c.domain) for c in mig920_cookies[0]] == [
+        ("PMData", ".empower-retirement.com")
+    ]
+
+    # [19] Quotes YOU row with NaN/missing change does not clobber latestPortfolio
+    quotes_nan = parse_quotes_snapshot(
+        {
+            "latestPortfolio": {"last": "1250.50", "change": "15.25", "percentChange": "1.23"},
+            "latestQuotes": [{"ticker": "YOU", "last": "NaN", "change": "NaN"}],
+        }
+    )
+    assert quotes_nan.you_last == Decimal("1250.50")
+    assert quotes_nan.you_change == Decimal("15.25")
+    assert quotes_nan.you_percent_change == Decimal("1.23")
+
+    # [20] Unmapped extra_fields preserve non-secret email/phone strings while scrubbing tokens/SSNs
+    prof_extra = parse_user_profile(
+        {
+            "userGuid": "U-1",
+            "advisorContactNote": "Reach advisor@empower.example or (555) 234-5678",
+            "leakedHeader": "Bearer secret.jwt.value and 123-45-6789",
+            "idToken": "raw-secret-jwt",
+        }
+    )
+    assert (
+        prof_extra.extra_fields["advisorContactNote"]
+        == "Reach advisor@empower.example or (555) 234-5678"
+    )
+    assert "secret.jwt.value" not in prof_extra.extra_fields["leakedHeader"]
+    assert "123-45-6789" not in prof_extra.extra_fields["leakedHeader"]
+    assert prof_extra.extra_fields["idToken"] == "***REDACTED***"
+
+    # [21] EmergencyFund supports list-shaped linkedAccounts and preserves scalar linkedAccounts
+    ef_list_linked = parse_emergency_fund(
+        {
+            "goalGuid": "EF-LIST",
+            "targetAmount": "10000.00",
+            "linkedAccounts": [{"userAccountId": 1001}, {"accountId": 1002}],
+        }
+    )
+    assert ef_list_linked.linked_user_account_ids == (1001, 1002)
+    ef_scalar_linked = parse_emergency_fund(
+        {
+            "goalGuid": "EF-SCALAR",
+            "targetAmount": "10000.00",
+            "linkedAccounts": "UNLINKED",
+        }
+    )
+    assert ef_scalar_linked.extra_fields["linkedAccounts"] == "UNLINKED"
+
+    # [22] Split child category fallback ("category") parsed and consumed from extra_fields
+    tx_cat_fb = parse_transactions_snapshot(
+        {
+            "transactions": [
+                {
+                    "userTransactionId": 9301,
+                    "userAccountId": 1001,
+                    "transactionDate": "2026-12-19",
+                    "description": "Split Fallback",
+                    "amount": "20.00",
+                    "splits": [
+                        {
+                            "userTransactionId": 93011,
+                            "amount": "20.00",
+                            "categoryId": 99,
+                            "category": "Inline Split Category",
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    sp_child = tx_cat_fb.transactions[0].splits[0]
+    assert sp_child.category_name == "Inline Split Category"
+    assert "category" not in sp_child.extra_fields
+
+    # [23] MCP call_cataloged_rpc blocks /delegate/* endpoints
+    delegate_mcp = create_mcp_server(
+        client_factory=_build_extended_stub,
+        max_mutation_policy=MutationPolicy.LIVE_WRITE,
+        session_path=tmp_path / "d_sess.json",
+        circuit_state_path=tmp_path / "d_cb.json",
+    )
+
+    async def _check_delegate_blocked() -> None:
+        with pytest.raises(ToolError):
+            await delegate_mcp.call_tool(
+                "call_cataloged_rpc",
+                {"endpoint": "/delegate/getPersonDelegates", "execution_mode": "read_only"},
+            )
+
+    anyio.run(_check_delegate_blocked)
+
+    # [24] parse_split_spec_mapping supports scientific-notation float/Decimal and int amounts
+    sp_sci = parse_split_spec_mapping({"amount": 0.00001, "category_id": 14})
+    assert sp_sci.amount == Decimal("0.00001")
+    sp_dec_exp = parse_split_spec_mapping({"amount": Decimal("0.0000000"), "category_id": 14})
+    assert sp_dec_exp.amount == Decimal("0.0000000")
+    sp_int = parse_split_spec_mapping({"amount": 25, "category_id": 14, "tags": ["work", 7]})
+    assert sp_int.amount == Decimal(25)
+    assert sp_int.tags == ("work", 7)
+    with pytest.raises(EmpowerConfigurationError, match="finite decimal"):
+        parse_split_spec_mapping({"amount": float("nan"), "category_id": 14})
+
+    # [25] AccountBalancesHistory preserves day.aggregateBalance even when balances is absent
+    hist_agg_only = parse_account_balances_history(
+        {
+            "histories": [
+                {"date": "2026-12-18", "aggregateBalance": "100.00"},
+                {"date": "2026-12-19", "aggregateBalance": "125.50", "balances": None},
+            ]
+        }
+    )
+    assert hist_agg_only.balances == ()
+    assert hist_agg_only.daily_aggregates == (
+        (date(2026, 12, 18), Decimal("100.00")),
+        (date(2026, 12, 19), Decimal("125.50")),
+    )
+    assert hist_agg_only.latest_date == date(2026, 12, 19)
+    assert hist_agg_only.latest_aggregate_balance == Decimal("125.50")
+
+    # [26] merge_nested_record overrides empty top-level [] / {} containers with nested values
+    ub_empty_top = parse_user_budget(
+        {
+            "userAccountIds": [],
+            "userBudget": {
+                "userBudgetGuid": "UB-MERGED",
+                "amount": "3500.00",
+                "userAccountIds": [1001, 1002],
+            },
+        }
+    )
+    assert ub_empty_top.user_account_ids == (1001, 1002)
