@@ -1,0 +1,49 @@
+site_name: personal-capital
+site_description: Python client, CLI, and MCP server for Empower Personal Dashboard
+site_url: https://personal-capital.readthedocs.io/
+repo_url: https://github.com/pedropaulovc/personal-capital
+repo_name: pedropaulovc/personal-capital
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            show_source: false
+            show_root_heading: true
+            members_order: source
+            docstring_style: google
+            separate_signature: true
+            show_signature_annotations: true
+
+markdown_extensions:
+  - admonition
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.snippets:
+      base_path: [.]
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Authentication and sessions: auth.md
+  - Python client: python-api.md
+  - CLI reference: cli.md
+  - MCP server: mcp.md
+  - Safety and cassettes: safety.md
+  - API reference: reference.md
+  - Changelog: changelog.md

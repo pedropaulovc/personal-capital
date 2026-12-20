@@ -1,5 +1,8 @@
 """personal_capital — Anti-bot-aware Python client for Empower Personal Dashboard."""
 
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+
 from personal_capital.auth import (
     AuthService,
     AuthStateMachine,
@@ -213,6 +216,11 @@ from personal_capital.transport import (
     ReplayTransport,
 )
 
+try:
+    __version__ = _pkg_version("personal-capital")
+except _PackageNotFoundError:  # pragma: no cover
+    __version__ = "1.0.0"
+
 __all__ = [
     "DEFAULT_BROWSER_PROFILE_DIR",
     "DEFAULT_CIRCUIT_PATH",
@@ -380,6 +388,7 @@ __all__ = [
     "UserContact",
     "UserMessage",
     "UserProfile",
+    "__version__",
     "bootstrap_session_via_headed_playwright",
     "build_mutation_receipt",
     "build_telemetry",

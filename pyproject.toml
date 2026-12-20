@@ -4,11 +4,21 @@ build-backend = "hatchling.build"
 
 [project]
 name = "personal-capital"
-version = "0.1.0"
+version = "1.0.0"
 description = "Anti-bot-aware read/write Python client, CLI, and MCP server for Empower Personal Dashboard (ira.empower-retirement.com)"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
+keywords = ["empower", "personal-capital", "finance", "mcp", "cli"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial",
+    "Typing :: Typed",
+]
 authors = [
     { name = "Pedro Paulo Vezza Campos", email = "pedro@vezza.com.br" },
 ]
@@ -27,6 +37,18 @@ mcp = [
 otel = [
     "opentelemetry-sdk>=1.25.0",
 ]
+docs = [
+    "mkdocs>=1.6.0",
+    "mkdocs-material>=9.5.0",
+    "mkdocstrings[python]>=0.27.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/pedropaulovc/personal-capital"
+Documentation = "https://personal-capital.readthedocs.io/"
+Repository = "https://github.com/pedropaulovc/personal-capital"
+Issues = "https://github.com/pedropaulovc/personal-capital/issues"
+Changelog = "https://github.com/pedropaulovc/personal-capital/blob/main/CHANGELOG.md"
 
 [project.scripts]
 pc = "personal_capital.cli:main"
