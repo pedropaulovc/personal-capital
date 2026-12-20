@@ -14,7 +14,7 @@ First stable release of `personal-capital`, packaging the Python library, `pc` C
 - Persistent `0600` circuit breaker (`CircuitBreaker`) and human-paced request jitter (`PacingController`) defaulting to 2.5 to 6.0 seconds spacing and 12 requests per minute.
 - Deterministic PII scrubbing (`FixtureScrubber`) and cassette recording/replay (`CassetteStore`) with `ResponseOrigin` tracking (`LIVE_NETWORK`, `OFFLINE_REPLAY`, `RECORD_CACHE_HIT`).
 - Session store (`0600` permissions, RFC 6265 cookie domains and paths, rotated `csrf`, `lastServerChangeId`, per-install `device_fingerprint`) with headed Playwright bootstrap, cURL, HAR, Playwright `storageState`, and `MYERIRA` / legacy login importers.
-- Read services and frozen lossless models preserving unmapped wire fields (`raw_extra`) for accounts, investments, holdings, histories, transactions, categories, tags, cashflow, budgets, planners, and profile data.
+- Read services and frozen lossless models preserving unmapped wire fields (`extra_fields`) for accounts, investments, holdings, histories, transactions, categories, tags, cashflow, budgets, planners, and profile data.
 - Safe dashboard write services gated by `MutationPolicy` (`READ_ONLY`, `DRY_RUN`, `LIVE_WRITE`), including manual account CRUD, manual holding CRUD, transaction edits, bulk edits, transaction splits/unsplits, custom categories and tags, budget CRUD, and planner updates.
 - Structural blocking of `FORBIDDEN_MONEY_MOVEMENT` routes across all policies.
 - Full `pc` CLI emitting deterministic JSON with exact `Decimal` strings.

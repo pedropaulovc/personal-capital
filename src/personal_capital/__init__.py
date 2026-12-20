@@ -1,6 +1,7 @@
 """personal_capital — Anti-bot-aware Python client for Empower Personal Dashboard."""
 
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 
 from personal_capital.auth import (
     AuthService,
@@ -216,8 +217,8 @@ from personal_capital.transport import (
 )
 
 try:
-    __version__ = version("personal-capital")
-except PackageNotFoundError:  # pragma: no cover
+    __version__ = _pkg_version("personal-capital")
+except _PackageNotFoundError:  # pragma: no cover
     __version__ = "1.0.0"
 
 __all__ = [

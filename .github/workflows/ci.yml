@@ -39,9 +39,9 @@ jobs:
         with:
           enable-cache: true
       - name: Sync virtual environment with docs extra
-        run: uv sync --frozen --extra docs
+        run: uv sync --frozen --no-dev --extra docs
       - name: Build docs strictly
-        run: uv run mkdocs build --strict
+        run: uv run --no-sync mkdocs build --strict
       - name: Build wheel and sdist
         run: uv build
       - name: Upload build artifacts

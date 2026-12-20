@@ -15,7 +15,7 @@ with EmpowerClient.from_cached_session() as client:
     balances = client.histories.get_account_balances(date(2026, 12, 1), date(2026, 12, 19))
     txns = client.transactions.list_transactions(date(2026, 12, 1), date(2026, 12, 19))
     recurring = client.transactions.list_recurring_transactions()
-    profile = client.profile.get_profile()
+    profile = client.profile.get_user_profile()
 ```
 
 Domain services attached to `EmpowerClient`:
@@ -54,4 +54,4 @@ Real-money transfers, microdeposits, trade or rebalance execution, and `deleteUs
 
 ## Lossless models
 
-Parsed domain models retain unmapped wire fields in `raw_extra` so newer Empower fields are preserved rather than silently dropped. Use `serialize_model()` to emit deterministic JSON with `Decimal` values encoded as strings.
+Parsed domain models retain unmapped wire fields in `extra_fields` so newer Empower fields are preserved rather than silently dropped. Use `serialize_model()` to convert models into JSON-ready Python primitives with `Decimal` values encoded as strings.

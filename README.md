@@ -134,4 +134,4 @@ personal-capital-mcp --mutation-policy dry_run
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+MIT. See [LICENSE](https://github.com/pedropaulovc/personal-capital/blob/main/LICENSE) and [NOTICE.md](https://github.com/pedropaulovc/personal-capital/blob/main/NOTICE.md).

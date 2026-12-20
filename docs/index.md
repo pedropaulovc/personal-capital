@@ -30,10 +30,10 @@ uv run pytest
 
 ## Quick start
 
-Save a session once (for example via headed Chromium login):
+Save a session once (for example via headed Chromium login with the `[browser]` extra and Chromium installed, or `pc auth import-curl` with no extra dependencies):
 
 ```powershell
-uv run pc auth browser
+pc auth browser
 ```
 
 Then read accounts, net worth history, holdings, and transactions from Python:
