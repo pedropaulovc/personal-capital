@@ -1,39 +1,57 @@
 # personal-capital
 
-Synchronous Python library (`import personal_capital`), CLI (`pc`), offline SPA route scanner, and policy-gated MCP server (`personal-capital-mcp`) for **Empower Personal Dashboard** (`https://ira.empower-retirement.com/dashboard/` backed by `https://pc-api.empower-retirement.com/api/`).
+Synchronous Python library (`import personal_capital`), CLI (`pc`), offline SPA route scanner, and policy-gated MCP server (`personal-capital-mcp`) for Empower Personal Dashboard (`https://ira.empower-retirement.com/dashboard/`, backed by `https://pc-api.empower-retirement.com/api/`).
 
-> **Unofficial client.** Not affiliated with or endorsed by Empower. Automated requests against Empower can trigger Cloudflare bot challenges or account lockouts. This library defaults to browser-first session bootstrap, Chrome TLS/HTTP2 impersonation (`curl_cffi`), human-paced jitter (`2.5–6.0s` spacing, 12 req/min cap), and a persistent `0600` circuit breaker that stops traffic on HTTP `403`, HTTP `429`, `cf-mitigated: challenge`, or unexpected HTML responses.
+Documentation: [personal-capital.readthedocs.io](https://personal-capital.readthedocs.io/)
+
+> **Unofficial client.** This project has no affiliation with Empower. Automated requests can trigger Cloudflare bot challenges or account lockouts. By default, the client uses browser-first session bootstrap, Chrome TLS and HTTP/2 impersonation (`curl_cffi`), human-paced jitter (2.5 to 6.0 seconds spacing, 12 requests per minute cap), and a persistent `0600` circuit breaker that stops traffic on HTTP `403`, HTTP `429`, `cf-mitigated: challenge`, or unexpected HTML responses.
 
 ## Install
+
+Requires Python 3.12 or newer.
+
+```powershell
+uv pip install personal-capital
+```
+
+Optional extras install browser bootstrap, MCP server support, or OpenTelemetry SDK integration:
+
+```powershell
+uv pip install "personal-capital[browser]"
+uv pip install "personal-capital[mcp]"
+uv pip install "personal-capital[otel]"
+```
+
+From a local checkout:
 
 ```powershell
 uv sync --all-extras
 uv run pytest
 ```
 
-## Session Bootstrap
+## Session bootstrap
 
-Save an authenticated session once to `~/.personal-capital/session.json` (`0600` permissions, RFC 6265 cookie domains/paths, rotated `csrf`, `lastServerChangeId`, and a per-install `device_fingerprint`):
+Save an authenticated session once to `~/.personal-capital/session.json` (`0600` permissions, RFC 6265 cookie domains and paths, rotated `csrf`, `lastServerChangeId`, and a per-install `device_fingerprint`):
 
 ```powershell
-# Option 1: Interactive headed Chromium login (user completes login/MFA in visible browser)
-uv run pc auth browser
+# Interactive headed Chromium login (complete login and MFA in the visible browser)
+pc auth browser
 
-# Option 2: Import a DevTools "Copy as cURL" request from /dashboard/
-uv run pc auth import-curl --file snippet.curl --delete-source
+# Import a DevTools "Copy as cURL" request from /dashboard/
+pc auth import-curl --file snippet.curl --delete-source
 
-# Option 3: Import from an exported HAR or Playwright storageState
-uv run pc auth import-har empower.har
-uv run pc auth import-playwright storage.json --csrf "<window.csrf>"
+# Import an exported HAR or Playwright storageState
+pc auth import-har empower.har
+pc auth import-playwright storage.json --csrf "<window.csrf>"
 
-# Option 4: Direct MYERIRA / legacy login from EMPOWER_USERNAME & EMPOWER_PASSWORD in .env
-uv run pc auth login
+# Direct MYERIRA / legacy login using EMPOWER_USERNAME and EMPOWER_PASSWORD in .env
+pc auth login
 
-# Inspect cached session & circuit breaker (add --verify for one paced querySession check)
-uv run pc auth status
+# Inspect cached session and circuit breaker (add --verify for one paced querySession check)
+pc auth status
 ```
 
-## Python Usage
+## Python usage
 
 ```python
 from datetime import date
@@ -68,47 +86,52 @@ with EmpowerClient.from_cached_session(mutation_policy=MutationPolicy.LIVE_WRITE
 All commands emit deterministic JSON with exact `Decimal` strings:
 
 ```powershell
-uv run pc accounts list
-uv run pc holdings list --consolidation consolidated
-uv run pc histories net-worth --start 2026-01-01 --end 2026-12-19
-uv run pc histories balances --start 2026-12-01 --end 2026-12-19
-uv run pc transactions list --start 2026-12-01 --end 2026-12-19
-uv run pc transactions recurring
-uv run pc categories list
-uv run pc tags list
-uv run pc cashflow spending --start 2026-12-01 --end 2026-12-19
-uv run pc cashflow user-budget
-uv run pc cashflow category-budgets
-uv run pc planners plans
-uv run pc planners emergency-fund
-uv run pc planners debt-info --start 2026-01-01 --end 2026-12-31
-uv run pc profile me
+pc accounts list
+pc holdings list --consolidation consolidated
+pc histories net-worth --start 2026-01-01 --end 2026-12-19
+pc histories balances --start 2026-12-01 --end 2026-12-19
+pc transactions list --start 2026-12-01 --end 2026-12-19
+pc transactions recurring
+pc categories list
+pc tags list
+pc cashflow spending --start 2026-12-01 --end 2026-12-19
+pc cashflow user-budget
+pc cashflow category-budgets
+pc planners plans
+pc planners emergency-fund
+pc planners debt-info --start 2026-01-01 --end 2026-12-31
+pc profile me
 
 # Mutations require --dry-run (preview) or --live-write (execute)
-uv run pc --dry-run tags create tax-2026
-uv run pc --live-write transactions update 9001 --category-id 14 --tag reimbursable
-uv run pc --live-write transactions split 9001 --item 25.00:14:Groceries --item 15.00:15:Household
-uv run pc --live-write transactions unsplit 9001
+pc --dry-run tags create tax-2026
+pc --live-write transactions update 9001 --category-id 14 --tag reimbursable
+pc --live-write transactions split 9001 --item 25.00:14:Groceries --item 15.00:15:Household
+pc --live-write transactions unsplit 9001
 
-# Record PII-scrubbed VCR cassettes once, then replay 100% offline
-uv run pc --record-cassettes ./cassettes accounts list
-uv run pc --replay-cassettes ./cassettes accounts list
+# Record PII-scrubbed VCR cassettes once, then replay offline
+pc --record-cassettes ./cassettes accounts list
+pc --replay-cassettes ./cassettes accounts list
 
-# Offline static SPA JS/HAR bundle route discovery & catalog diff
-uv run pc discover-routes ./downloaded-spa-bundles/
-uv run pc routes --domain transactions
+# Offline static SPA JS/HAR bundle route discovery and catalog diff
+pc discover-routes ./downloaded-spa-bundles/
+pc routes --domain transactions
 ```
 
-## Safety Tiers & MCP Server
+## Safety tiers and MCP server
 
-Every route in `ROUTE_CATALOG` carries an `EndpointSafety` tier:
-- `READ` — Portfolio, history, transaction, planner, profile, and read-only transfer queries.
-- `AUTH_FLOW` — `MYERIRA` MultiAuth and legacy `identifyUser` / MFA endpoints.
-- `DASHBOARD_MUTATION` — Blocked under `MutationPolicy.READ_ONLY`; simulated under `DRY_RUN`; executed under `LIVE_WRITE`.
-- `FORBIDDEN_MONEY_MOVEMENT` — Money transfers (`submitTransfer`), microdeposits, trade/rebalance execution, and `deleteUser` are structurally blocked under all policies.
+Every route in `ROUTE_CATALOG` (311 routes) carries an `EndpointSafety` tier:
+
+- `READ`: portfolio, history, transaction, planner, profile, and read-only transfer queries.
+- `AUTH_FLOW`: `MYERIRA` MultiAuth and legacy `identifyUser` / MFA endpoints.
+- `DASHBOARD_MUTATION`: blocked under `MutationPolicy.READ_ONLY`, simulated under `DRY_RUN`, and executed under `LIVE_WRITE`.
+- `FORBIDDEN_MONEY_MOVEMENT`: money transfers (`submitTransfer`), microdeposits, trade or rebalance execution, and `deleteUser` stay blocked under every policy.
 
 Run the MCP server over stdio (capped at `dry_run` by default unless `--mutation-policy live_write` is passed explicitly):
 
 ```powershell
-uv run personal-capital-mcp --mutation-policy dry_run
+personal-capital-mcp --mutation-policy dry_run
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
