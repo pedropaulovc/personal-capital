@@ -1626,16 +1626,19 @@ def test_headed_playwright_channel_fallback_cdp_attach_and_auth_diagnostics(
         tmp_path / "default-profiles",
     )
 
-    # 1) AUTO falls back from missing chrome -> msedge and namespaces default profile per channel
+    # 1) AUTO falls back from missing chrome -> msedge, namespaces default profile per channel,
+    #    and cleans up the empty failed chrome/ directory
     st1 = bootstrap_session_via_headed_playwright(timeout_seconds=5.0)
     assert st1.csrf == "stealth-csrf-999"
     assert [ch for ch, _ in attempted_launches] == ["chrome", "msedge"]
     assert attempted_launches[0][1].endswith("chrome")
     assert attempted_launches[1][1].endswith("msedge")
+    assert not (tmp_path / "default-profiles" / "chrome").exists()
+    assert (tmp_path / "default-profiles" / "msedge").exists()
     assert last_ctx[-1].closed is True
 
-    # Exercise auth response diagnostics on 403 (with hint), 400 JSON (with detail, no hint),
-    # and 200 rejected response
+    # Exercise auth response diagnostics on 403 (hint excludes already-used msedge),
+    # 400 JSON (with detail, no hint), 200 rejected, and 200 authenticateToken (no text() IPC)
     listener = last_ctx[-1].listeners[0]
     listener(
         _FakeResp(
@@ -1661,8 +1664,22 @@ def test_headed_playwright_channel_fallback_cdp_attach_and_auth_diagnostics(
             '{"success": false, "errorMessage": "Invalid credentials"}',
         )
     )
+
+    class _NoTextResp(_FakeResp):
+        def text(self) -> str:
+            raise AssertionError("resp.text() should not be called for 200 authenticateToken")
+
+    listener(
+        _NoTextResp(
+            "https://pc-api.empower-retirement.com/api/credential/authenticateToken",
+            200,
+            {"content-type": "application/json"},
+            "{}",
+        )
+    )
     diag_err = capsys.readouterr().err
-    assert "HTTP 403" in diag_err and "ray-123" in diag_err and "--cdp-url" in diag_err
+    assert "HTTP 403" in diag_err and "ray-123" in diag_err and "--channel chrome" in diag_err
+    assert "--channel msedge" not in diag_err
     assert "HTTP 400" in diag_err and "Bad passcode" in diag_err
     assert "Invalid credentials" in diag_err
 
@@ -1734,23 +1751,24 @@ def test_headed_playwright_channel_fallback_cdp_attach_and_auth_diagnostics(
     assert cdp_browser.closed is False
     assert "Attached to existing browser tab via CDP" in capsys.readouterr().err
 
-    # 7) CDP attach does NOT reuse a marketing Empower tab; opens an owned login tab and closes it
-    marketing_tab = _FakePage("https://www.empower-retirement.com/about")
-    marketing_ctx = _FakeCtx([marketing_tab])
+    # 7) CDP attach does NOT reuse marketing or /login-help /mfa-guide Empower tabs
+    marketing_tab = _FakePage("https://www.empower-retirement.com/login-help")
+    faq_tab = _FakePage("https://ira.empower-retirement.com/security/mfa-guide")
+    marketing_ctx = _FakeCtx([marketing_tab, faq_tab])
     cdp_browser_2 = _FakeBrowser([marketing_ctx])
     cdp_browsers.append(cdp_browser_2)
     bootstrap_session_via_headed_playwright(
         cdp_url="http://localhost:9222",
         timeout_seconds=5.0,
     )
-    assert marketing_tab.closed is False
-    assert len(marketing_ctx.pages) == 2
-    assert marketing_ctx.pages[1].goto_urls != []
-    assert marketing_ctx.pages[1].closed is True
+    assert marketing_tab.closed is False and faq_tab.closed is False
+    assert len(marketing_ctx.pages) == 3
+    assert marketing_ctx.pages[2].goto_urls != []
+    assert marketing_ctx.pages[2].closed is True
     assert marketing_ctx.closed is False
     assert cdp_browser_2.closed is False
 
-    # 8) Closing owned CDP login tab fails fast instead of hanging until timeout
+    # 8) Closing owned OR reused CDP login tab fails fast instead of hanging until timeout
     class _ClosingLoginPage(_FakePage):
         def goto(self, url: str, *, wait_until: str) -> None:
             self.goto_urls.append(url)
@@ -1772,16 +1790,55 @@ def test_headed_playwright_channel_fallback_cdp_attach_and_auth_diagnostics(
             timeout_seconds=5.0,
         )
 
-    # 9) Invalid cdp_url variants & Python API conflict with profile_dir/channel fail fast
+    reused_closing_tab = _FakePage("https://ira.empower-retirement.com/participant/#/sfd-login")
+
+    def _close_on_front() -> None:
+        reused_closing_tab.closed = True
+
+    reused_closing_tab.bring_to_front = _close_on_front  # type: ignore[method-assign]
+    cdp_browsers.append(_FakeBrowser([_FakeCtx([bg_tab, reused_closing_tab])]))
+    with pytest.raises(EmpowerAuthError, match="login tab was closed"):
+        bootstrap_session_via_headed_playwright(
+            cdp_url="http://localhost:9222",
+            timeout_seconds=5.0,
+        )
+
+    # 8b) Failed goto() inside CDP open still cleans up owned tab without leaking it
+    class _GotoFailPage(_FakePage):
+        def goto(self, url: str, *, wait_until: str) -> None:
+            raise RuntimeError("Navigation timeout")
+
+    class _GotoFailCtx(_FakeCtx):
+        def new_page(self) -> _FakePage:
+            pg = _GotoFailPage("about:blank")
+            self.pages.append(pg)
+            return pg
+
+    goto_fail_ctx = _GotoFailCtx([bg_tab])
+    cdp_browsers.append(_FakeBrowser([goto_fail_ctx]))
+    with pytest.raises(EmpowerAuthError, match="Navigation timeout"):
+        bootstrap_session_via_headed_playwright(
+            cdp_url="http://localhost:9222",
+            timeout_seconds=5.0,
+        )
+    assert len(goto_fail_ctx.pages) == 2
+    assert goto_fail_ctx.pages[1].closed is True
+    assert goto_fail_ctx.closed is False
+
+    # 9) Invalid cdp_url variants, port 0, invalid channel, & API conflict fail fast
     for bad_url in (
         "ftp://localhost:9222",
         "http://:9222",
         "http://user@",
         "http://localhost:abc",
+        "http://localhost:0",
         "http://localhost:99999",
     ):
         with pytest.raises(EmpowerConfigurationError, match="Invalid"):
             bootstrap_session_via_headed_playwright(cdp_url=bad_url)
+
+    with pytest.raises(EmpowerConfigurationError, match="Invalid browser channel"):
+        bootstrap_session_via_headed_playwright(channel="firefox")
 
     with pytest.raises(EmpowerConfigurationError, match="cannot be combined"):
         bootstrap_session_via_headed_playwright(

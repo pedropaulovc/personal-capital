@@ -780,14 +780,8 @@ _DIAGNOSTIC_AUTH_PATHS: tuple[str, ...] = (
     "/api/auth/multiauth/noauth/authenticate",
     "/api/credential/authenticateToken",
 )
-_LOGIN_ROUTE_MARKERS: tuple[str, ...] = (
-    "/sfd-login",
-    "/sfdlogin",
-    "/login",
-    "/redwoodmfa",
-    "/mfa",
-    "/verifycode",
-    "/page/login/",
+_LOGIN_ROUTE_SEGMENTS: frozenset[str] = frozenset(
+    {"sfd-login", "sfdlogin", "login", "redwoodmfa", "mfa", "verifycode"}
 )
 
 
@@ -806,25 +800,35 @@ class _BootstrapHandle:
     resolved_channel: BrowserChannel | None = None
 
 
+def _path_segments(raw_path: str) -> tuple[str, ...]:
+    return tuple(seg for seg in raw_path.lower().split("/") if seg)
+
+
 def _is_empower_login_url(url: str) -> bool:
     parsed = _safe_urlsplit(url)
     if parsed is None or not is_trusted_empower_domain(parsed.hostname or ""):
         return False
     lower_path = parsed.path.lower()
     lower_frag = parsed.fragment.split("?", 1)[0].lower()
-    if any(marker in lower_path or marker in lower_frag for marker in _LOGIN_ROUTE_MARKERS):
+    if any(seg in _LOGIN_ROUTE_SEGMENTS for seg in _path_segments(lower_path)):
+        return True
+    if any(seg in _LOGIN_ROUTE_SEGMENTS for seg in _path_segments(lower_frag)):
         return True
     return lower_path in ("/participant", "/participant/") and not lower_frag
 
 
-def _extract_auth_error_detail(body_text: str) -> str:
+def _parse_json_object(body_text: str) -> dict[str, Any] | None:
     if not body_text.lstrip().startswith("{"):
-        return ""
+        return None
     try:
         decoded: object = json.loads(body_text)
     except json.JSONDecodeError:
-        return ""
-    if not is_str_dict(decoded):
+        return None
+    return decoded if is_str_dict(decoded) else None
+
+
+def _extract_auth_error_detail(decoded: dict[str, Any] | None) -> str:
+    if decoded is None:
         return ""
     raw_detail = decoded.get("errorMessage") or decoded.get("message") or decoded.get("status")
     return redact_text(str(raw_detail)) if raw_detail else ""
@@ -833,9 +837,11 @@ def _extract_auth_error_detail(body_text: str) -> str:
 def _build_auth_hint(mode: _BootstrapMode, resolved_channel: BrowserChannel | None) -> str:
     if mode == _BootstrapMode.CDP:
         return ""
-    if resolved_channel == BrowserChannel.CHROMIUM:
-        return " Try `--channel chrome`, `--channel msedge`, or `--cdp-url`."
-    return " Try `--channel msedge`, `--channel chrome`, or `--cdp-url`."
+    if resolved_channel == BrowserChannel.CHROME:
+        return " Try `--channel msedge` or `--cdp-url`."
+    if resolved_channel == BrowserChannel.MSEDGE:
+        return " Try `--channel chrome` or `--cdp-url`."
+    return " Try `--channel chrome`, `--channel msedge`, or `--cdp-url`."
 
 
 def _attach_auth_response_diagnostics(
@@ -857,19 +863,22 @@ def _attach_auth_response_diagnostics(
             if parsed.path not in _DIAGNOSTIC_AUTH_PATHS:
                 return
             status = int(getattr(resp, "status", 0) or 0)
-            headers_raw = getattr(resp, "headers", None)
-            headers: dict[str, str] = (
-                {k.lower(): str(v) for k, v in headers_raw.items()}
-                if is_str_dict(headers_raw)
-                else {}
-            )
+            if status < 400 and parsed.path != "/api/auth/multiauth/noauth/authenticate":
+                return
             body_text = ""
             with contextlib.suppress(Exception):
                 body_text = str(resp.text())
+            decoded = _parse_json_object(body_text)
             if status >= 400:
+                headers_raw = getattr(resp, "headers", None)
+                headers: dict[str, str] = (
+                    {k.lower(): str(v) for k, v in headers_raw.items()}
+                    if is_str_dict(headers_raw)
+                    else {}
+                )
                 cf_mitigated = headers.get("cf-mitigated", "")
                 cf_ray = headers.get("cf-ray", "")
-                detail = _extract_auth_error_detail(body_text)
+                detail = _extract_auth_error_detail(decoded)
                 detail_suffix = f", detail={detail!r}" if detail else ""
                 hint = (
                     _build_auth_hint(mode, resolved_channel)
@@ -881,14 +890,9 @@ def _attach_auth_response_diagnostics(
                     f"(cf-mitigated={cf_mitigated!r}, cf-ray={cf_ray!r}{detail_suffix}).{hint}\n"
                 )
                 return
-            if parsed.path != "/api/auth/multiauth/noauth/authenticate":
+            if decoded is None or decoded.get("success") is True:
                 return
-            if not body_text.lstrip().startswith("{"):
-                return
-            decoded: object = json.loads(body_text)
-            if not is_str_dict(decoded) or decoded.get("success") is True:
-                return
-            detail = _extract_auth_error_detail(body_text) or "rejected"
+            detail = _extract_auth_error_detail(decoded) or "rejected"
             sys.stderr.write(f"Warning: Empower auth {parsed.path} rejected sign-in ({detail}).\n")
 
     with contextlib.suppress(Exception):
@@ -920,11 +924,15 @@ def _validate_cdp_url(cdp_url: str) -> str:
             f"Invalid cdp_url {cdp_url!r}; expected an http(s):// or ws(s):// CDP endpoint."
         )
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise EmpowerConfigurationError(
             f"Invalid port in cdp_url {cdp_url!r}; expected an http(s):// or ws(s):// CDP endpoint."
         ) from exc
+    if port is not None and port <= 0:
+        raise EmpowerConfigurationError(
+            f"Invalid port {port} in cdp_url {cdp_url!r}; expected a positive TCP port."
+        )
     return clean
 
 
@@ -938,6 +946,7 @@ def _prepare_profile_dir(target: Path) -> Path:
 
 def _open_cdp_bootstrap(
     pw: Any,
+    stack: contextlib.ExitStack,
     *,
     clean_cdp_url: str,
     login_url: str,
@@ -971,8 +980,12 @@ def _open_cdp_bootstrap(
     else:
         ctx = browser.new_context(no_viewport=True)
         ctx_ownership = ContextOwnership.OWNED
+        stack.callback(_suppress_close, ctx.close)
+
     _attach_auth_response_diagnostics(ctx, mode=_BootstrapMode.CDP)
     initial_page = ctx.new_page()
+    if ctx_ownership == ContextOwnership.BORROWED:
+        stack.callback(_suppress_close, initial_page.close)
     initial_page.goto(login_url, wait_until="domcontentloaded")
     return _BootstrapHandle(
         ctx=ctx,
@@ -985,21 +998,46 @@ def _open_cdp_bootstrap(
 
 def _open_launched_bootstrap(
     pw: Any,
+    stack: contextlib.ExitStack,
     *,
     profile_dir: Path | None,
     channel: BrowserChannel,
     login_url: str,
 ) -> _BootstrapHandle:
-    def _dir_for_channel(resolved: BrowserChannel) -> Path:
-        if profile_dir is not None:
-            return _prepare_profile_dir(profile_dir)
-        return _prepare_profile_dir(DEFAULT_BROWSER_PROFILE_DIR / resolved.value)
+    created_default_dirs: list[Path] = []
+    if profile_dir is not None:
+        prepared_explicit = _prepare_profile_dir(profile_dir)
+        dir_arg: Path | Any = prepared_explicit
+    else:
+        base_profile_root = _prepare_profile_dir(DEFAULT_BROWSER_PROFILE_DIR)
 
-    ctx, resolved_channel = launch_headed_chromium_persistent_context(
-        pw.chromium,
-        user_data_dir=_dir_for_channel,
-        channel=channel,
-    )
+        def _dir_for_channel(resolved: BrowserChannel) -> Path:
+            candidate_dir = base_profile_root / resolved.value
+            if not candidate_dir.exists():
+                created_default_dirs.append(candidate_dir)
+            return _prepare_profile_dir(candidate_dir)
+
+        dir_arg = _dir_for_channel
+
+    resolved_channel: BrowserChannel | None = None
+    try:
+        ctx, resolved_channel = launch_headed_chromium_persistent_context(
+            pw.chromium,
+            user_data_dir=dir_arg,
+            channel=channel,
+        )
+    finally:
+        active_dir = (
+            DEFAULT_BROWSER_PROFILE_DIR.expanduser() / resolved_channel.value
+            if resolved_channel is not None
+            else None
+        )
+        for created_dir in created_default_dirs:
+            if created_dir != active_dir:
+                with contextlib.suppress(OSError):
+                    created_dir.rmdir()
+
+    stack.callback(_suppress_close, ctx.close)
     _attach_auth_response_diagnostics(
         ctx,
         mode=_BootstrapMode.LAUNCH,
@@ -1023,12 +1061,8 @@ def _is_page_closed(page: Any) -> bool:
     return bool(is_closed_fn()) if callable(is_closed_fn) else False
 
 
-def _is_owned_cdp_tab_abandoned(handle: _BootstrapHandle, live_pages: list[Any]) -> bool:
-    if (
-        handle.mode != _BootstrapMode.CDP
-        or handle.context_ownership != ContextOwnership.BORROWED
-        or handle.page_ownership != ContextOwnership.OWNED
-    ):
+def _is_cdp_tab_abandoned(handle: _BootstrapHandle, live_pages: list[Any]) -> bool:
+    if handle.mode != _BootstrapMode.CDP or handle.context_ownership != ContextOwnership.BORROWED:
         return False
     if not _is_page_closed(handle.initial_page) and handle.initial_page in live_pages:
         return False
@@ -1048,7 +1082,7 @@ def bootstrap_session_via_headed_playwright(
     profile_dir: Path | None = None,
     login_url: str = "https://ira.empower-retirement.com/participant/#/sfd-login?accu=MYERIRA",
     timeout_seconds: float = 300.0,
-    channel: BrowserChannel | None = None,
+    channel: BrowserChannel | str | None = None,
     cdp_url: str | None = None,
 ) -> SessionState:
     """Open a headed browser (or attach via CDP), wait for /dashboard, and capture auth."""
@@ -1063,9 +1097,15 @@ def bootstrap_session_via_headed_playwright(
         )
 
     clean_cdp_url = _validate_cdp_url(cdp_url) if cdp_url is not None else None
-    resolved_requested_channel = (
-        BrowserChannel(channel) if channel is not None else BrowserChannel.AUTO
-    )
+    try:
+        resolved_requested_channel = (
+            BrowserChannel(channel) if channel is not None else BrowserChannel.AUTO
+        )
+    except ValueError as exc:
+        valid = ", ".join(c.value for c in BrowserChannel)
+        raise EmpowerConfigurationError(
+            f"Invalid browser channel {channel!r}; expected one of: {valid}."
+        ) from exc
 
     try:
         sync_api: Any = importlib.import_module("playwright.sync_api")
@@ -1077,25 +1117,19 @@ def bootstrap_session_via_headed_playwright(
     with contextlib.ExitStack() as stack:
         try:
             pw: Any = sync_api.sync_playwright().start()
-            stack.callback(lambda: _suppress_close(pw.stop))
+            stack.callback(_suppress_close, pw.stop)
 
             handle = (
-                _open_cdp_bootstrap(pw, clean_cdp_url=clean_cdp_url, login_url=login_url)
+                _open_cdp_bootstrap(pw, stack, clean_cdp_url=clean_cdp_url, login_url=login_url)
                 if clean_cdp_url is not None
                 else _open_launched_bootstrap(
                     pw,
+                    stack,
                     profile_dir=profile_dir,
                     channel=resolved_requested_channel,
                     login_url=login_url,
                 )
             )
-            if handle.context_ownership == ContextOwnership.OWNED:
-                stack.callback(lambda: _suppress_close(handle.ctx.close))
-            if (
-                handle.page_ownership == ContextOwnership.OWNED
-                and handle.context_ownership == ContextOwnership.BORROWED
-            ):
-                stack.callback(lambda: _suppress_close(handle.initial_page.close))
 
             deadline = time.monotonic() + timeout_seconds
             csrf = ""
@@ -1105,7 +1139,7 @@ def bootstrap_session_via_headed_playwright(
                 live_pages: list[Any] = list(handle.ctx.pages)
                 if not live_pages:
                     raise EmpowerAuthError("Browser window was closed before login completed.")
-                if _is_owned_cdp_tab_abandoned(handle, live_pages):
+                if _is_cdp_tab_abandoned(handle, live_pages):
                     raise EmpowerAuthError("Browser login tab was closed before login completed.")
                 for cand_page in live_pages:
                     current_url = str(getattr(cand_page, "url", "") or "")

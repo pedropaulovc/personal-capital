@@ -82,7 +82,13 @@ def _is_missing_browser_channel_error(exc: Exception) -> bool:
 
 
 def _resolve_channel_candidates(channel: BrowserChannel | str) -> tuple[str | None, ...]:
-    normalized = BrowserChannel(channel)
+    try:
+        normalized = BrowserChannel(channel)
+    except ValueError as exc:
+        valid = ", ".join(c.value for c in BrowserChannel)
+        raise EmpowerConfigurationError(
+            f"Invalid browser channel {channel!r}; expected one of: {valid}."
+        ) from exc
     if normalized == BrowserChannel.AUTO:
         return _AUTO_CHANNEL_CANDIDATES
     if normalized == BrowserChannel.CHROMIUM:
