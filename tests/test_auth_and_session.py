@@ -26,6 +26,7 @@ from personal_capital.cli import main as cli_main
 from personal_capital.enums import (
     AuthFlowKind,
     AuthPhase,
+    BrowserChannel,
     CookieSecurity,
     DeviceBinding,
     PromptPolicy,
@@ -278,6 +279,7 @@ def test_myerira_full_destination_url_and_tty_precheck(
     def responder(req: HttpRequest) -> HttpResponse:
         nonlocal challenge_calls
         if req.url.endswith("/api/auth/multiauth/noauth/authenticate"):
+            assert req.payload.get("requestSrc") == "empower_browser"
             return HttpResponse(
                 status_code=200,
                 headers={"Content-Type": "application/json"},
@@ -852,6 +854,11 @@ def test_headed_playwright_bootstrap_and_cli_subcommands(
         def __init__(self) -> None:
             self.pages = [_FakePage()]
             self.closed = False
+            self.response_listeners: list[Any] = []
+
+        def on(self, event: str, handler: Any) -> None:
+            if event == "response":
+                self.response_listeners.append(handler)
 
         def new_page(self) -> _FakePage:
             return _FakePage()
@@ -871,15 +878,19 @@ def test_headed_playwright_bootstrap_and_cli_subcommands(
         def close(self) -> None:
             self.closed = True
 
+    launch_calls: list[dict[str, Any]] = []
+
     class _FakeChromium:
         def launch_persistent_context(
             self,
-            *,
-            user_data_dir: str,
-            headless: bool,
+            **kwargs: Any,
         ) -> _FakeContext:
-            assert headless is False
-            assert user_data_dir
+            launch_calls.append(dict(kwargs))
+            assert kwargs["headless"] is False
+            assert kwargs["no_viewport"] is True
+            assert kwargs["ignore_default_args"] == ["--enable-automation"]
+            assert kwargs["args"] == ["--disable-blink-features=AutomationControlled"]
+            assert kwargs["user_data_dir"]
             return _FakeContext()
 
     class _FakePlaywrightRuntime:
@@ -903,6 +914,7 @@ def test_headed_playwright_bootstrap_and_cli_subcommands(
     assert bootstrapped.csrf == "headed-csrf-789"
     assert bootstrapped.user_agent == "HeadedChrome/131"
     assert bootstrapped.base_url == "https://pc-api.empower-retirement.com"
+    assert launch_calls[-1]["channel"] == "chrome"
 
     sess_file = tmp_path / "cli_sess.json"
     circuit_file = tmp_path / "cli_circuit.json"
@@ -917,10 +929,29 @@ def test_headed_playwright_bootstrap_and_cli_subcommands(
             "browser",
             "--profile-dir",
             str(tmp_path / "pw-profile-cli"),
+            "--channel",
+            "msedge",
         ]
     )
     assert rc_browser == 0
+    assert launch_calls[-1]["channel"] == "msedge"
     assert json.loads(capsys.readouterr().out)["status"] == "bootstrapped"
+
+    # Combining --cdp-url with --profile-dir or --channel is rejected cleanly
+    rc_conflict = cli_main(
+        [
+            "--session",
+            str(sess_file),
+            "auth",
+            "browser",
+            "--cdp-url",
+            "http://localhost:9222",
+            "--channel",
+            "chrome",
+        ]
+    )
+    assert rc_conflict == 1
+    assert "--cdp-url" in capsys.readouterr().err
 
     rc_status = cli_main(
         ["--session", str(sess_file), "--circuit-file", str(circuit_file), "auth", "status"]
@@ -1453,3 +1484,369 @@ def test_authenticate_username_mismatch_query_920_and_bad_sms_code(tmp_path: Pat
     )
     rotated_co = co_svc.persist_if_rotated()
     assert rotated_co is not None and rotated_co.cookies[0].value == "co-2"
+
+
+def test_headed_playwright_channel_fallback_cdp_attach_and_auth_diagnostics(
+    tmp_path: Path,
+    capsys: CaptureFixture[str],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    class _FakeResp:
+        def __init__(
+            self,
+            url: str,
+            status: int,
+            headers: dict[str, str],
+            body: str,
+        ) -> None:
+            self.url = url
+            self.status = status
+            self.headers = headers
+            self._body = body
+
+        def text(self) -> str:
+            return self._body
+
+    class _FakePage:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.closed = False
+            self.brought_to_front = False
+            self.goto_urls: list[str] = []
+
+        def goto(self, url: str, *, wait_until: str) -> None:
+            assert wait_until == "domcontentloaded"
+            self.goto_urls.append(url)
+            self.url = "https://ira.empower-retirement.com/dashboard/#/user/home"
+
+        def bring_to_front(self) -> None:
+            self.brought_to_front = True
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        def evaluate(self, expr: str) -> str:
+            if "navigator.userAgent" in expr:
+                return "EdgeStealth/159"
+            return "stealth-csrf-999"
+
+        def content(self) -> str:
+            return ""
+
+        def wait_for_timeout(self, ms: int) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeCtx:
+        def __init__(self, pages: list[_FakePage] | None = None) -> None:
+            self.pages = pages if pages is not None else [_FakePage("about:blank")]
+            self.closed = False
+            self.listeners: list[Any] = []
+
+        def on(self, event: str, fn: Any) -> None:
+            if event == "response":
+                self.listeners.append(fn)
+
+        def new_page(self) -> _FakePage:
+            pg = _FakePage("about:blank")
+            self.pages.append(pg)
+            return pg
+
+        def cookies(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "name": "JSESSIONID",
+                    "value": "stealth-sid",
+                    "domain": ".empower-retirement.com",
+                    "path": "/",
+                    "expires": 1950000000,
+                    "secure": True,
+                }
+            ]
+
+        def close(self) -> None:
+            self.closed = True
+
+    attempted_launches: list[tuple[str | None, str]] = []
+    fail_channels: set[str | None] = {"chrome"}
+    custom_error: Exception | None = None
+    last_ctx: list[_FakeCtx] = []
+
+    class _FakeBrowser:
+        def __init__(self, contexts: list[_FakeCtx]) -> None:
+            self.contexts = contexts
+            self.closed = False
+
+        def new_context(self, **kwargs: Any) -> _FakeCtx:
+            assert kwargs.get("no_viewport") is True
+            ctx = _FakeCtx([])
+            self.contexts.append(ctx)
+            return ctx
+
+        def close(self) -> None:
+            self.closed = True
+
+    cdp_browsers: list[_FakeBrowser] = []
+
+    class _FakeChromium:
+        def launch_persistent_context(self, **kwargs: Any) -> _FakeCtx:
+            ch = kwargs.get("channel")
+            attempted_launches.append((ch, str(kwargs.get("user_data_dir", ""))))
+            if custom_error is not None:
+                raise custom_error
+            if ch in fail_channels:
+                if ch is None:
+                    raise RuntimeError("Executable doesn't exist at /opt/chromium")
+                raise RuntimeError(f"Chromium distribution '{ch}' is not found at /opt/{ch}")
+            ctx = _FakeCtx()
+            last_ctx.append(ctx)
+            return ctx
+
+        def connect_over_cdp(self, url: str) -> _FakeBrowser:
+            assert url == "http://localhost:9222"
+            return cdp_browsers[-1]
+
+    class _FakePw:
+        def __init__(self) -> None:
+            self.chromium = _FakeChromium()
+
+        def start(self) -> _FakePw:
+            return self
+
+        def stop(self) -> None:
+            return None
+
+    fake_sync_api = types.ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: _FakePw()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+    monkeypatch.setattr(
+        "personal_capital.auth.importers.DEFAULT_BROWSER_PROFILE_DIR",
+        tmp_path / "default-profiles",
+    )
+
+    # 1) AUTO falls back from missing chrome -> msedge, namespaces default profile per channel,
+    #    and cleans up the empty failed chrome/ directory
+    st1 = bootstrap_session_via_headed_playwright(timeout_seconds=5.0)
+    assert st1.csrf == "stealth-csrf-999"
+    assert [ch for ch, _ in attempted_launches] == ["chrome", "msedge"]
+    assert attempted_launches[0][1].endswith("chrome")
+    assert attempted_launches[1][1].endswith("msedge")
+    assert not (tmp_path / "default-profiles" / "chrome").exists()
+    assert (tmp_path / "default-profiles" / "msedge").exists()
+    assert last_ctx[-1].closed is True
+
+    # Exercise auth response diagnostics on 403 (hint excludes already-used msedge),
+    # 400 JSON (with detail, no hint), 200 rejected, and 200 authenticateToken (no text() IPC)
+    listener = last_ctx[-1].listeners[0]
+    listener(
+        _FakeResp(
+            "https://pc-api.empower-retirement.com/api/auth/multiauth/noauth/authenticate",
+            403,
+            {"cf-mitigated": "challenge", "cf-ray": "ray-123"},
+            "<html>Just a moment</html>",
+        )
+    )
+    listener(
+        _FakeResp(
+            "https://pc-api.empower-retirement.com/api/auth/multiauth/noauth/authenticate",
+            400,
+            {"content-type": "application/json"},
+            '{"success": false, "errorMessage": "Bad passcode"}',
+        )
+    )
+    listener(
+        _FakeResp(
+            "https://pc-api.empower-retirement.com/api/auth/multiauth/noauth/authenticate",
+            200,
+            {"content-type": "application/json"},
+            '{"success": false, "errorMessage": "Invalid credentials"}',
+        )
+    )
+
+    class _NoTextResp(_FakeResp):
+        def text(self) -> str:
+            raise AssertionError("resp.text() should not be called for 200 authenticateToken")
+
+    listener(
+        _NoTextResp(
+            "https://pc-api.empower-retirement.com/api/credential/authenticateToken",
+            200,
+            {"content-type": "application/json"},
+            "{}",
+        )
+    )
+    diag_err = capsys.readouterr().err
+    assert "HTTP 403" in diag_err and "ray-123" in diag_err and "--channel chrome" in diag_err
+    assert "--channel msedge" not in diag_err
+    assert "HTTP 400" in diag_err and "Bad passcode" in diag_err
+    assert "Invalid credentials" in diag_err
+
+    # 2) AUTO falls back through both missing chrome & msedge -> bundled chromium (no channel)
+    attempted_launches.clear()
+    fail_channels.update({"chrome", "msedge"})
+    bootstrap_session_via_headed_playwright(
+        profile_dir=tmp_path / "explicit-prof",
+        timeout_seconds=5.0,
+    )
+    assert [ch for ch, _ in attempted_launches] == ["chrome", "msedge", None]
+    assert all(d == str(tmp_path / "explicit-prof") for _, d in attempted_launches)
+
+    # 3) All candidates failing preserves prior channel attempt failures in error message
+    attempted_launches.clear()
+    fail_channels.add(None)
+    with pytest.raises(EmpowerAuthError, match=r"prior attempts:.*chrome:.*msedge:.*chromium:"):
+        bootstrap_session_via_headed_playwright(
+            profile_dir=tmp_path / "p_all_fail",
+            timeout_seconds=5.0,
+        )
+    fail_channels.discard(None)
+
+    # 4) Explicit BrowserChannel.CHROMIUM passes no channel; explicit CHROME does not fall back
+    attempted_launches.clear()
+    bootstrap_session_via_headed_playwright(
+        profile_dir=tmp_path / "p3",
+        timeout_seconds=5.0,
+        channel=BrowserChannel.CHROMIUM,
+    )
+    assert [ch for ch, _ in attempted_launches] == [None]
+
+    attempted_launches.clear()
+    with pytest.raises(EmpowerAuthError, match="distribution 'chrome'"):
+        bootstrap_session_via_headed_playwright(
+            profile_dir=tmp_path / "p4",
+            timeout_seconds=5.0,
+            channel=BrowserChannel.CHROME,
+        )
+    assert [ch for ch, _ in attempted_launches] == ["chrome"]
+
+    # 5) Shared-library / missing-file launch error on Chrome is NOT swallowed by AUTO fallback
+    attempted_launches.clear()
+    fail_channels.clear()
+    custom_error = RuntimeError("cannot open shared object file: No such file or directory")
+    with pytest.raises(EmpowerAuthError, match="shared object file"):
+        bootstrap_session_via_headed_playwright(
+            profile_dir=tmp_path / "p5",
+            timeout_seconds=5.0,
+        )
+    assert [ch for ch, _ in attempted_launches] == ["chrome"]
+    custom_error = None
+
+    # 6) CDP attach inspects secondary contexts, focuses reused dashboard tab, and logs to stderr
+    unrelated_ctx = _FakeCtx([_FakePage("https://example.com/")])
+    existing_dash = _FakePage("https://ira.empower-retirement.com/dashboard/#/user/home")
+    secondary_ctx = _FakeCtx([existing_dash])
+    cdp_browser = _FakeBrowser([unrelated_ctx, secondary_ctx])
+    cdp_browsers.append(cdp_browser)
+    st_cdp = bootstrap_session_via_headed_playwright(
+        cdp_url="http://localhost:9222",
+        timeout_seconds=5.0,
+    )
+    assert st_cdp.csrf == "stealth-csrf-999"
+    assert existing_dash.goto_urls == []
+    assert existing_dash.brought_to_front is True
+    assert existing_dash.closed is False
+    assert secondary_ctx.closed is False
+    assert cdp_browser.closed is False
+    assert "Attached to existing browser tab via CDP" in capsys.readouterr().err
+
+    # 7) CDP attach does NOT reuse marketing or /login-help /mfa-guide Empower tabs
+    marketing_tab = _FakePage("https://www.empower-retirement.com/login-help")
+    faq_tab = _FakePage("https://ira.empower-retirement.com/security/mfa-guide")
+    marketing_ctx = _FakeCtx([marketing_tab, faq_tab])
+    cdp_browser_2 = _FakeBrowser([marketing_ctx])
+    cdp_browsers.append(cdp_browser_2)
+    bootstrap_session_via_headed_playwright(
+        cdp_url="http://localhost:9222",
+        timeout_seconds=5.0,
+    )
+    assert marketing_tab.closed is False and faq_tab.closed is False
+    assert len(marketing_ctx.pages) == 3
+    assert marketing_ctx.pages[2].goto_urls != []
+    assert marketing_ctx.pages[2].closed is True
+    assert marketing_ctx.closed is False
+    assert cdp_browser_2.closed is False
+
+    # 8) Closing owned OR reused CDP login tab fails fast instead of hanging until timeout
+    class _ClosingLoginPage(_FakePage):
+        def goto(self, url: str, *, wait_until: str) -> None:
+            self.goto_urls.append(url)
+            self.url = url
+            self.closed = True
+
+    class _ClosingTabCtx(_FakeCtx):
+        def new_page(self) -> _FakePage:
+            pg = _ClosingLoginPage("about:blank")
+            self.pages.append(pg)
+            return pg
+
+    bg_tab = _FakePage("https://example.com/")
+    closing_ctx = _ClosingTabCtx([bg_tab])
+    cdp_browsers.append(_FakeBrowser([closing_ctx]))
+    with pytest.raises(EmpowerAuthError, match="login tab was closed"):
+        bootstrap_session_via_headed_playwright(
+            cdp_url="http://localhost:9222",
+            timeout_seconds=5.0,
+        )
+
+    reused_closing_tab = _FakePage("https://ira.empower-retirement.com/participant/#/sfd-login")
+
+    def _close_on_front() -> None:
+        reused_closing_tab.closed = True
+
+    reused_closing_tab.bring_to_front = _close_on_front  # type: ignore[method-assign]
+    cdp_browsers.append(_FakeBrowser([_FakeCtx([bg_tab, reused_closing_tab])]))
+    with pytest.raises(EmpowerAuthError, match="login tab was closed"):
+        bootstrap_session_via_headed_playwright(
+            cdp_url="http://localhost:9222",
+            timeout_seconds=5.0,
+        )
+
+    # 8b) Failed goto() inside CDP open still cleans up owned tab without leaking it
+    class _GotoFailPage(_FakePage):
+        def goto(self, url: str, *, wait_until: str) -> None:
+            raise RuntimeError("Navigation timeout")
+
+    class _GotoFailCtx(_FakeCtx):
+        def new_page(self) -> _FakePage:
+            pg = _GotoFailPage("about:blank")
+            self.pages.append(pg)
+            return pg
+
+    goto_fail_ctx = _GotoFailCtx([bg_tab])
+    cdp_browsers.append(_FakeBrowser([goto_fail_ctx]))
+    with pytest.raises(EmpowerAuthError, match="Navigation timeout"):
+        bootstrap_session_via_headed_playwright(
+            cdp_url="http://localhost:9222",
+            timeout_seconds=5.0,
+        )
+    assert len(goto_fail_ctx.pages) == 2
+    assert goto_fail_ctx.pages[1].closed is True
+    assert goto_fail_ctx.closed is False
+
+    # 9) Invalid cdp_url variants, port 0, invalid channel, & API conflict fail fast
+    for bad_url in (
+        "ftp://localhost:9222",
+        "http://:9222",
+        "http://user@",
+        "http://localhost:abc",
+        "http://localhost:0",
+        "http://localhost:99999",
+    ):
+        with pytest.raises(EmpowerConfigurationError, match="Invalid"):
+            bootstrap_session_via_headed_playwright(cdp_url=bad_url)
+
+    with pytest.raises(EmpowerConfigurationError, match="Invalid browser channel"):
+        bootstrap_session_via_headed_playwright(channel="firefox")
+
+    with pytest.raises(EmpowerConfigurationError, match="cannot be combined"):
+        bootstrap_session_via_headed_playwright(
+            cdp_url="http://localhost:9222",
+            channel=BrowserChannel.CHROME,
+        )
+    with pytest.raises(EmpowerConfigurationError, match="cannot be combined"):
+        bootstrap_session_via_headed_playwright(
+            cdp_url="http://localhost:9222",
+            profile_dir=tmp_path / "p_conflict",
+        )
