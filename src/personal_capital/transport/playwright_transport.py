@@ -28,6 +28,7 @@ from personal_capital.transport.protocol import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 _IN_PAGE_FETCH_JS = """
@@ -68,41 +69,72 @@ STEALTH_CHROMIUM_ARGS: tuple[str, ...] = ("--disable-blink-features=AutomationCo
 STEALTH_IGNORED_DEFAULT_ARGS: tuple[str, ...] = ("--enable-automation",)
 _AUTO_CHANNEL_CANDIDATES: tuple[str | None, ...] = ("chrome", "msedge", None)
 _MISSING_CHANNEL_MARKERS: tuple[str, ...] = (
-    "distribution",
-    "not found at",
+    "chromium distribution",
+    "is not found at",
     "executable doesn't exist",
     "not installed",
-    "no such file",
 )
 
 
 def _is_missing_browser_channel_error(exc: Exception) -> bool:
-    if isinstance(exc, FileNotFoundError):
-        return True
     msg = str(exc).lower()
     return any(marker in msg for marker in _MISSING_CHANNEL_MARKERS)
 
 
-def _resolve_channel_candidates(channel: BrowserChannel) -> tuple[str | None, ...]:
-    if channel == BrowserChannel.AUTO:
+def _resolve_channel_candidates(channel: BrowserChannel | str) -> tuple[str | None, ...]:
+    normalized = BrowserChannel(channel)
+    if normalized == BrowserChannel.AUTO:
         return _AUTO_CHANNEL_CANDIDATES
-    if channel == BrowserChannel.CHROMIUM:
+    if normalized == BrowserChannel.CHROMIUM:
         return (None,)
-    return (channel.value,)
+    return (normalized.value,)
+
+
+def _launch_with_channel_fallback(
+    *,
+    channel: BrowserChannel | str,
+    launcher: Callable[[str | None, BrowserChannel], Any],
+) -> tuple[Any, BrowserChannel]:
+    candidates = _resolve_channel_candidates(channel)
+    prior_failures: list[str] = []
+    for candidate in candidates[:-1]:
+        resolved = BrowserChannel(candidate) if candidate is not None else BrowserChannel.CHROMIUM
+        try:
+            return launcher(candidate, resolved), resolved
+        except Exception as exc:
+            if candidate is not None and _is_missing_browser_channel_error(exc):
+                prior_failures.append(f"{candidate}: {exc}")
+                continue
+            raise
+
+    final_candidate = candidates[-1]
+    final_resolved = (
+        BrowserChannel(final_candidate) if final_candidate is not None else BrowserChannel.CHROMIUM
+    )
+    try:
+        return launcher(final_candidate, final_resolved), final_resolved
+    except Exception as exc:
+        if not prior_failures:
+            raise
+        summary = "; ".join(prior_failures)
+        raise RuntimeError(
+            f"All browser launch candidates failed (prior attempts: {summary}; "
+            f"{final_resolved.value}: {exc})"
+        ) from exc
 
 
 def launch_headed_chromium_persistent_context(
     chromium: Any,
     *,
-    user_data_dir: Path,
-    channel: BrowserChannel = BrowserChannel.AUTO,
+    user_data_dir: Path | Callable[[BrowserChannel], Path],
+    channel: BrowserChannel | str = BrowserChannel.AUTO,
 ) -> tuple[Any, BrowserChannel]:
     """Launch a headed persistent Chromium context with stealth flags and channel fallback."""
-    candidates = _resolve_channel_candidates(channel)
-    last_exc: Exception | None = None
-    for idx, candidate in enumerate(candidates):
+
+    def _launch_one(candidate: str | None, resolved: BrowserChannel) -> Any:
+        target_dir = user_data_dir(resolved) if callable(user_data_dir) else user_data_dir
         launch_kwargs: dict[str, Any] = {
-            "user_data_dir": str(user_data_dir),
+            "user_data_dir": str(target_dir),
             "headless": False,
             "no_viewport": True,
             "ignore_default_args": list(STEALTH_IGNORED_DEFAULT_ARGS),
@@ -110,29 +142,19 @@ def launch_headed_chromium_persistent_context(
         }
         if candidate is not None:
             launch_kwargs["channel"] = candidate
-        try:
-            ctx: Any = chromium.launch_persistent_context(**launch_kwargs)
-        except Exception as exc:
-            has_fallback = idx + 1 < len(candidates)
-            if has_fallback and candidate is not None and _is_missing_browser_channel_error(exc):
-                last_exc = exc
-                continue
-            raise
-        resolved = BrowserChannel(candidate) if candidate is not None else BrowserChannel.CHROMIUM
-        return ctx, resolved
-    assert last_exc is not None  # pragma: no cover
-    raise last_exc  # pragma: no cover
+        return chromium.launch_persistent_context(**launch_kwargs)
+
+    return _launch_with_channel_fallback(channel=channel, launcher=_launch_one)
 
 
 def launch_headed_chromium_browser(
     chromium: Any,
     *,
-    channel: BrowserChannel = BrowserChannel.AUTO,
+    channel: BrowserChannel | str = BrowserChannel.AUTO,
 ) -> tuple[Any, BrowserChannel]:
     """Launch a headed Chromium browser with stealth flags and system channel fallback."""
-    candidates = _resolve_channel_candidates(channel)
-    last_exc: Exception | None = None
-    for idx, candidate in enumerate(candidates):
+
+    def _launch_one(candidate: str | None, _resolved: BrowserChannel) -> Any:
         launch_kwargs: dict[str, Any] = {
             "headless": False,
             "ignore_default_args": list(STEALTH_IGNORED_DEFAULT_ARGS),
@@ -140,18 +162,9 @@ def launch_headed_chromium_browser(
         }
         if candidate is not None:
             launch_kwargs["channel"] = candidate
-        try:
-            browser: Any = chromium.launch(**launch_kwargs)
-        except Exception as exc:
-            has_fallback = idx + 1 < len(candidates)
-            if has_fallback and candidate is not None and _is_missing_browser_channel_error(exc):
-                last_exc = exc
-                continue
-            raise
-        resolved = BrowserChannel(candidate) if candidate is not None else BrowserChannel.CHROMIUM
-        return browser, resolved
-    assert last_exc is not None  # pragma: no cover
-    raise last_exc  # pragma: no cover
+        return chromium.launch(**launch_kwargs)
+
+    return _launch_with_channel_fallback(channel=channel, launcher=_launch_one)
 
 
 def _same_origin(page_url: str, target_url: str) -> bool:
@@ -264,7 +277,7 @@ class PlaywrightFetchTransport:
                     ctx: Any = contexts[0]
                     self._context_ownership = ContextOwnership.BORROWED
                 else:
-                    ctx = browser.new_context()
+                    ctx = browser.new_context(no_viewport=True)
                     self._context_ownership = ContextOwnership.OWNED
                 self._context = ctx
 

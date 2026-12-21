@@ -349,6 +349,7 @@ def test_playwright_fetch_transport_stealth_launch_options(
 
     class _FakeBrowser:
         def __init__(self) -> None:
+            self.contexts: list[_FakeCtx] = []
             self.closed = False
 
         def new_context(self, **kwargs: Any) -> _FakeCtx:
@@ -362,11 +363,15 @@ def test_playwright_fetch_transport_stealth_launch_options(
         def launch_persistent_context(self, **kwargs: Any) -> _FakeCtx:
             recorded_launches.append(("persistent", dict(kwargs)))
             if kwargs.get("channel") == "chrome":
-                raise FileNotFoundError("chrome not installed")
+                raise RuntimeError("Chromium distribution 'chrome' is not found at /opt/chrome")
             return _FakeCtx()
 
         def launch(self, **kwargs: Any) -> _FakeBrowser:
             recorded_launches.append(("ephemeral", dict(kwargs)))
+            return _FakeBrowser()
+
+        def connect_over_cdp(self, url: str) -> _FakeBrowser:
+            recorded_launches.append(("cdp", {"url": url}))
             return _FakeBrowser()
 
     class _FakePw:
@@ -413,4 +418,18 @@ def test_playwright_fetch_transport_stealth_launch_options(
     assert "channel" not in recorded_launches[0][1]
     assert recorded_launches[0][1]["ignore_default_args"] == ["--enable-automation"]
     assert recorded_launches[0][1]["args"] == ["--disable-blink-features=AutomationControlled"]
+    assert recorded_launches[1] == ("new_context", {"no_viewport": True})
+
+    # CDP connect with empty browser.contexts also passes no_viewport=True
+    recorded_launches.clear()
+    cdp_tr = PlaywrightFetchTransport(cdp_url="http://localhost:9222")
+    cdp_tr.send(
+        HttpRequest(
+            method=HttpMethod.GET,
+            url="https://ira.empower-retirement.com/",
+            encoding=PayloadEncoding.EMPTY,
+        )
+    )
+    cdp_tr.close()
+    assert recorded_launches[0] == ("cdp", {"url": "http://localhost:9222"})
     assert recorded_launches[1] == ("new_context", {"no_viewport": True})

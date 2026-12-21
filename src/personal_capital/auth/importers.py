@@ -13,6 +13,7 @@ import re
 import shlex
 import sys
 import time
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
@@ -779,9 +780,70 @@ _DIAGNOSTIC_AUTH_PATHS: tuple[str, ...] = (
     "/api/auth/multiauth/noauth/authenticate",
     "/api/credential/authenticateToken",
 )
+_LOGIN_ROUTE_MARKERS: tuple[str, ...] = (
+    "/sfd-login",
+    "/sfdlogin",
+    "/login",
+    "/redwoodmfa",
+    "/mfa",
+    "/verifycode",
+    "/page/login/",
+)
 
 
-def _attach_auth_response_diagnostics(ctx: Any) -> None:
+class _BootstrapMode(StrEnum):
+    LAUNCH = "launch"
+    CDP = "cdp"
+
+
+@dataclass(frozen=True, slots=True)
+class _BootstrapHandle:
+    ctx: Any
+    initial_page: Any
+    context_ownership: ContextOwnership
+    page_ownership: ContextOwnership
+    mode: _BootstrapMode
+    resolved_channel: BrowserChannel | None = None
+
+
+def _is_empower_login_url(url: str) -> bool:
+    parsed = _safe_urlsplit(url)
+    if parsed is None or not is_trusted_empower_domain(parsed.hostname or ""):
+        return False
+    lower_path = parsed.path.lower()
+    lower_frag = parsed.fragment.split("?", 1)[0].lower()
+    if any(marker in lower_path or marker in lower_frag for marker in _LOGIN_ROUTE_MARKERS):
+        return True
+    return lower_path in ("/participant", "/participant/") and not lower_frag
+
+
+def _extract_auth_error_detail(body_text: str) -> str:
+    if not body_text.lstrip().startswith("{"):
+        return ""
+    try:
+        decoded: object = json.loads(body_text)
+    except json.JSONDecodeError:
+        return ""
+    if not is_str_dict(decoded):
+        return ""
+    raw_detail = decoded.get("errorMessage") or decoded.get("message") or decoded.get("status")
+    return redact_text(str(raw_detail)) if raw_detail else ""
+
+
+def _build_auth_hint(mode: _BootstrapMode, resolved_channel: BrowserChannel | None) -> str:
+    if mode == _BootstrapMode.CDP:
+        return ""
+    if resolved_channel == BrowserChannel.CHROMIUM:
+        return " Try `--channel chrome`, `--channel msedge`, or `--cdp-url`."
+    return " Try `--channel msedge`, `--channel chrome`, or `--cdp-url`."
+
+
+def _attach_auth_response_diagnostics(
+    ctx: Any,
+    *,
+    mode: _BootstrapMode,
+    resolved_channel: BrowserChannel | None = None,
+) -> None:
     on_fn = getattr(ctx, "on", None)
     if not callable(on_fn):
         return
@@ -801,42 +863,47 @@ def _attach_auth_response_diagnostics(ctx: Any) -> None:
                 if is_str_dict(headers_raw)
                 else {}
             )
+            body_text = ""
+            with contextlib.suppress(Exception):
+                body_text = str(resp.text())
             if status >= 400:
                 cf_mitigated = headers.get("cf-mitigated", "")
                 cf_ray = headers.get("cf-ray", "")
+                detail = _extract_auth_error_detail(body_text)
+                detail_suffix = f", detail={detail!r}" if detail else ""
+                hint = (
+                    _build_auth_hint(mode, resolved_channel)
+                    if status in (403, 429) or cf_mitigated
+                    else ""
+                )
                 sys.stderr.write(
                     f"Warning: Empower auth {parsed.path} returned HTTP {status} "
-                    f"(cf-mitigated={cf_mitigated!r}, cf-ray={cf_ray!r}). "
-                    "Try `--channel chrome`, `--channel msedge`, or `--cdp-url`.\n"
+                    f"(cf-mitigated={cf_mitigated!r}, cf-ray={cf_ray!r}{detail_suffix}).{hint}\n"
                 )
                 return
             if parsed.path != "/api/auth/multiauth/noauth/authenticate":
                 return
-            body_text = str(resp.text())
             if not body_text.lstrip().startswith("{"):
                 return
             decoded: object = json.loads(body_text)
             if not is_str_dict(decoded) or decoded.get("success") is True:
                 return
-            detail = redact_text(
-                str(decoded.get("errorMessage") or decoded.get("status") or "rejected")
-            )
+            detail = _extract_auth_error_detail(body_text) or "rejected"
             sys.stderr.write(f"Warning: Empower auth {parsed.path} rejected sign-in ({detail}).\n")
 
     with contextlib.suppress(Exception):
         on_fn("response", _on_response)
 
 
-def _find_reusable_cdp_page(pages: list[Any]) -> Any:
-    for cand in pages:
-        cand_url = str(getattr(cand, "url", "") or "")
-        if is_dashboard_url(cand_url):
-            return cand
-    for cand in pages:
-        cand_url = str(getattr(cand, "url", "") or "")
-        parsed = _safe_urlsplit(cand_url)
-        if parsed is not None and is_trusted_empower_domain(parsed.hostname or ""):
-            return cand
+def _find_reusable_cdp_context_and_page(contexts: list[Any]) -> tuple[Any, Any] | None:
+    for ctx in contexts:
+        for cand in list(ctx.pages):
+            if is_dashboard_url(str(getattr(cand, "url", "") or "")):
+                return ctx, cand
+    for ctx in contexts:
+        for cand in list(ctx.pages):
+            if _is_empower_login_url(str(getattr(cand, "url", "") or "")):
+                return ctx, cand
     return None
 
 
@@ -847,20 +914,141 @@ def _validate_cdp_url(cdp_url: str) -> str:
         not clean
         or parsed is None
         or parsed.scheme.lower() not in ("http", "https", "ws", "wss")
-        or not parsed.netloc
+        or not parsed.hostname
     ):
         raise EmpowerConfigurationError(
             f"Invalid cdp_url {cdp_url!r}; expected an http(s):// or ws(s):// CDP endpoint."
         )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise EmpowerConfigurationError(
+            f"Invalid port in cdp_url {cdp_url!r}; expected an http(s):// or ws(s):// CDP endpoint."
+        ) from exc
     return clean
+
+
+def _prepare_profile_dir(target: Path) -> Path:
+    resolved = target.expanduser()
+    resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if platform.system() != "Windows":
+        os.chmod(resolved, 0o700)
+    return resolved
+
+
+def _open_cdp_bootstrap(
+    pw: Any,
+    *,
+    clean_cdp_url: str,
+    login_url: str,
+) -> _BootstrapHandle:
+    browser: Any = pw.chromium.connect_over_cdp(clean_cdp_url)
+    existing_contexts: list[Any] = list(browser.contexts)
+    reused = _find_reusable_cdp_context_and_page(existing_contexts)
+    if reused is not None:
+        ctx, page = reused
+        _attach_auth_response_diagnostics(ctx, mode=_BootstrapMode.CDP)
+        with contextlib.suppress(Exception):
+            page.bring_to_front()
+        parsed_reused = _safe_urlsplit(str(getattr(page, "url", "") or ""))
+        reused_label = (
+            f"{parsed_reused.hostname}{parsed_reused.path}"
+            if parsed_reused is not None and parsed_reused.hostname
+            else "existing Empower tab"
+        )
+        sys.stderr.write(f"Attached to existing browser tab via CDP ({reused_label}).\n")
+        return _BootstrapHandle(
+            ctx=ctx,
+            initial_page=page,
+            context_ownership=ContextOwnership.BORROWED,
+            page_ownership=ContextOwnership.BORROWED,
+            mode=_BootstrapMode.CDP,
+        )
+
+    if existing_contexts:
+        ctx = existing_contexts[0]
+        ctx_ownership = ContextOwnership.BORROWED
+    else:
+        ctx = browser.new_context(no_viewport=True)
+        ctx_ownership = ContextOwnership.OWNED
+    _attach_auth_response_diagnostics(ctx, mode=_BootstrapMode.CDP)
+    initial_page = ctx.new_page()
+    initial_page.goto(login_url, wait_until="domcontentloaded")
+    return _BootstrapHandle(
+        ctx=ctx,
+        initial_page=initial_page,
+        context_ownership=ctx_ownership,
+        page_ownership=ContextOwnership.OWNED,
+        mode=_BootstrapMode.CDP,
+    )
+
+
+def _open_launched_bootstrap(
+    pw: Any,
+    *,
+    profile_dir: Path | None,
+    channel: BrowserChannel,
+    login_url: str,
+) -> _BootstrapHandle:
+    def _dir_for_channel(resolved: BrowserChannel) -> Path:
+        if profile_dir is not None:
+            return _prepare_profile_dir(profile_dir)
+        return _prepare_profile_dir(DEFAULT_BROWSER_PROFILE_DIR / resolved.value)
+
+    ctx, resolved_channel = launch_headed_chromium_persistent_context(
+        pw.chromium,
+        user_data_dir=_dir_for_channel,
+        channel=channel,
+    )
+    _attach_auth_response_diagnostics(
+        ctx,
+        mode=_BootstrapMode.LAUNCH,
+        resolved_channel=resolved_channel,
+    )
+    pages: list[Any] = list(ctx.pages)
+    initial_page = pages[0] if pages else ctx.new_page()
+    initial_page.goto(login_url, wait_until="domcontentloaded")
+    return _BootstrapHandle(
+        ctx=ctx,
+        initial_page=initial_page,
+        context_ownership=ContextOwnership.OWNED,
+        page_ownership=ContextOwnership.OWNED,
+        mode=_BootstrapMode.LAUNCH,
+        resolved_channel=resolved_channel,
+    )
+
+
+def _is_page_closed(page: Any) -> bool:
+    is_closed_fn = getattr(page, "is_closed", None)
+    return bool(is_closed_fn()) if callable(is_closed_fn) else False
+
+
+def _is_owned_cdp_tab_abandoned(handle: _BootstrapHandle, live_pages: list[Any]) -> bool:
+    if (
+        handle.mode != _BootstrapMode.CDP
+        or handle.context_ownership != ContextOwnership.BORROWED
+        or handle.page_ownership != ContextOwnership.OWNED
+    ):
+        return False
+    if not _is_page_closed(handle.initial_page) and handle.initial_page in live_pages:
+        return False
+    return not any(
+        pg is not handle.initial_page
+        and not _is_page_closed(pg)
+        and (
+            is_dashboard_url(str(getattr(pg, "url", "") or ""))
+            or _is_empower_login_url(str(getattr(pg, "url", "") or ""))
+        )
+        for pg in live_pages
+    )
 
 
 def bootstrap_session_via_headed_playwright(
     *,
-    profile_dir: Path = DEFAULT_BROWSER_PROFILE_DIR,
+    profile_dir: Path | None = None,
     login_url: str = "https://ira.empower-retirement.com/participant/#/sfd-login?accu=MYERIRA",
     timeout_seconds: float = 300.0,
-    channel: BrowserChannel = BrowserChannel.AUTO,
+    channel: BrowserChannel | None = None,
     cdp_url: str | None = None,
 ) -> SessionState:
     """Open a headed browser (or attach via CDP), wait for /dashboard, and capture auth."""
@@ -869,7 +1057,15 @@ def bootstrap_session_via_headed_playwright(
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise EmpowerAuthError("timeout_seconds must be a positive finite number.")
 
+    if cdp_url is not None and (profile_dir is not None or channel is not None):
+        raise EmpowerConfigurationError(
+            "cdp_url cannot be combined with explicit profile_dir or channel."
+        )
+
     clean_cdp_url = _validate_cdp_url(cdp_url) if cdp_url is not None else None
+    resolved_requested_channel = (
+        BrowserChannel(channel) if channel is not None else BrowserChannel.AUTO
+    )
 
     try:
         sync_api: Any = importlib.import_module("playwright.sync_api")
@@ -878,125 +1074,95 @@ def bootstrap_session_via_headed_playwright(
             "Playwright is not installed. Run `uv sync --extra browser` or use cURL import."
         ) from exc
 
-    pw: Any = None
-    ctx: Any = None
-    initial_page: Any = None
-    context_ownership = ContextOwnership.BORROWED
-    page_ownership = ContextOwnership.BORROWED
-    try:
-        pw = sync_api.sync_playwright().start()
-        if clean_cdp_url is not None:
-            browser: Any = pw.chromium.connect_over_cdp(clean_cdp_url)
-            existing_contexts: list[Any] = list(browser.contexts)
-            if existing_contexts:
-                ctx = existing_contexts[0]
-                context_ownership = ContextOwnership.BORROWED
-            else:
-                ctx = browser.new_context(no_viewport=True)
-                context_ownership = ContextOwnership.OWNED
-            _attach_auth_response_diagnostics(ctx)
-            reused = _find_reusable_cdp_page(list(ctx.pages))
-            if reused is not None:
-                initial_page = reused
-                page_ownership = ContextOwnership.BORROWED
-            else:
-                initial_page = ctx.new_page()
-                page_ownership = ContextOwnership.OWNED
-                initial_page.goto(login_url, wait_until="domcontentloaded")
-        else:
-            resolved_profile_dir = profile_dir.expanduser()
-            resolved_profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if platform.system() != "Windows":
-                os.chmod(resolved_profile_dir, 0o700)
-            ctx, _resolved_channel = launch_headed_chromium_persistent_context(
-                pw.chromium,
-                user_data_dir=resolved_profile_dir,
-                channel=channel,
-            )
-            context_ownership = ContextOwnership.OWNED
-            _attach_auth_response_diagnostics(ctx)
-            pages: list[Any] = list(ctx.pages)
-            initial_page = pages[0] if pages else ctx.new_page()
-            page_ownership = ContextOwnership.OWNED
-            initial_page.goto(login_url, wait_until="domcontentloaded")
-
-        deadline = time.monotonic() + timeout_seconds
-        csrf = ""
-        final_url = ""
-        matched_page: Any = None
-        while time.monotonic() < deadline:
-            live_pages: list[Any] = list(ctx.pages)
-            if not live_pages:
-                raise EmpowerAuthError("Browser window was closed before login completed.")
-            for cand_page in live_pages:
-                current_url = str(getattr(cand_page, "url", "") or "")
-                if not is_dashboard_url(current_url):
-                    continue
-                with contextlib.suppress(Exception):
-                    evaluated: Any = cand_page.evaluate(
-                        "() => (typeof window.csrf === 'string' && window.csrf) || "
-                        "(window.globals && typeof window.globals.csrf === 'string' "
-                        "&& window.globals.csrf) || ''"
-                    )
-                    csrf = str(evaluated or "").strip()
-                    if not csrf:
-                        csrf = extract_csrf_from_html(str(cand_page.content())) or ""
-                if csrf:
-                    final_url = current_url
-                    matched_page = cand_page
-                    break
-            if csrf:
-                break
-            wait_s = min(1.0, max(0.0, deadline - time.monotonic()))
-            if wait_s > 0.0:
-                try:
-                    live_pages[-1].wait_for_timeout(int(wait_s * 1000))
-                except Exception:
-                    time.sleep(wait_s)
-
-        if not csrf:
-            raise EmpowerAuthError(
-                "Timed out waiting for interactive login on /dashboard with active window.csrf."
-            )
-
-        ua = DEFAULT_USER_AGENT
-        target_ua_page = matched_page if matched_page is not None else initial_page
-        with contextlib.suppress(Exception):
-            eval_ua = target_ua_page.evaluate("() => navigator.userAgent")
-            if isinstance(eval_ua, str) and eval_ua.strip():
-                ua = eval_ua.strip()
-
-        raw_cookies: list[Any] = list(ctx.cookies())
-        records = _filter_playwright_cookies(raw_cookies)
-        if not records:
-            raise EmpowerAuthError("No Empower session cookies captured from headed browser.")
-
-        return SessionState(
-            csrf=csrf,
-            cookies=records,
-            base_url=_derive_base_url_from_cookies(records, current_url=final_url),
-            user_agent=ua,
-            saved_at_epoch=time.time(),
-        )
-    except (EmpowerAuthError, EmpowerConfigurationError):
-        raise
-    except Exception as exc:
-        raise EmpowerAuthError(f"Headed Playwright session bootstrap failed: {exc}") from exc
-    finally:
+    with contextlib.ExitStack() as stack:
         try:
+            pw: Any = sync_api.sync_playwright().start()
+            stack.callback(lambda: _suppress_close(pw.stop))
+
+            handle = (
+                _open_cdp_bootstrap(pw, clean_cdp_url=clean_cdp_url, login_url=login_url)
+                if clean_cdp_url is not None
+                else _open_launched_bootstrap(
+                    pw,
+                    profile_dir=profile_dir,
+                    channel=resolved_requested_channel,
+                    login_url=login_url,
+                )
+            )
+            if handle.context_ownership == ContextOwnership.OWNED:
+                stack.callback(lambda: _suppress_close(handle.ctx.close))
             if (
-                page_ownership == ContextOwnership.OWNED
-                and context_ownership == ContextOwnership.BORROWED
-                and initial_page is not None
+                handle.page_ownership == ContextOwnership.OWNED
+                and handle.context_ownership == ContextOwnership.BORROWED
             ):
-                with contextlib.suppress(Exception):
-                    initial_page.close()
-        finally:
-            try:
-                if context_ownership == ContextOwnership.OWNED and ctx is not None:
+                stack.callback(lambda: _suppress_close(handle.initial_page.close))
+
+            deadline = time.monotonic() + timeout_seconds
+            csrf = ""
+            final_url = ""
+            matched_page: Any = None
+            while time.monotonic() < deadline:
+                live_pages: list[Any] = list(handle.ctx.pages)
+                if not live_pages:
+                    raise EmpowerAuthError("Browser window was closed before login completed.")
+                if _is_owned_cdp_tab_abandoned(handle, live_pages):
+                    raise EmpowerAuthError("Browser login tab was closed before login completed.")
+                for cand_page in live_pages:
+                    current_url = str(getattr(cand_page, "url", "") or "")
+                    if not is_dashboard_url(current_url):
+                        continue
                     with contextlib.suppress(Exception):
-                        ctx.close()
-            finally:
-                if pw is not None:
-                    with contextlib.suppress(Exception):
-                        pw.stop()
+                        evaluated: Any = cand_page.evaluate(
+                            "() => (typeof window.csrf === 'string' && window.csrf) || "
+                            "(window.globals && typeof window.globals.csrf === 'string' "
+                            "&& window.globals.csrf) || ''"
+                        )
+                        csrf = str(evaluated or "").strip()
+                        if not csrf:
+                            csrf = extract_csrf_from_html(str(cand_page.content())) or ""
+                    if csrf:
+                        final_url = current_url
+                        matched_page = cand_page
+                        break
+                if csrf:
+                    break
+                wait_s = min(1.0, max(0.0, deadline - time.monotonic()))
+                if wait_s > 0.0:
+                    try:
+                        live_pages[-1].wait_for_timeout(int(wait_s * 1000))
+                    except Exception:
+                        time.sleep(wait_s)
+
+            if not csrf:
+                raise EmpowerAuthError(
+                    "Timed out waiting for interactive login on /dashboard with active window.csrf."
+                )
+
+            ua = DEFAULT_USER_AGENT
+            target_ua_page = matched_page if matched_page is not None else handle.initial_page
+            with contextlib.suppress(Exception):
+                eval_ua = target_ua_page.evaluate("() => navigator.userAgent")
+                if isinstance(eval_ua, str) and eval_ua.strip():
+                    ua = eval_ua.strip()
+
+            raw_cookies: list[Any] = list(handle.ctx.cookies())
+            records = _filter_playwright_cookies(raw_cookies)
+            if not records:
+                raise EmpowerAuthError("No Empower session cookies captured from headed browser.")
+
+            return SessionState(
+                csrf=csrf,
+                cookies=records,
+                base_url=_derive_base_url_from_cookies(records, current_url=final_url),
+                user_agent=ua,
+                saved_at_epoch=time.time(),
+            )
+        except (EmpowerAuthError, EmpowerConfigurationError):
+            raise
+        except Exception as exc:
+            raise EmpowerAuthError(f"Headed Playwright session bootstrap failed: {exc}") from exc
+
+
+def _suppress_close(fn: Any) -> None:
+    with contextlib.suppress(Exception):
+        fn()

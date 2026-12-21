@@ -53,7 +53,6 @@ from personal_capital.rpc import RpcClient
 from personal_capital.scrubber import CassetteStore
 from personal_capital.serialization import serialize_model
 from personal_capital.session import (
-    DEFAULT_BROWSER_PROFILE_DIR,
     DEFAULT_CIRCUIT_PATH,
     SessionStore,
     resolve_default_session_path,
@@ -268,7 +267,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile-dir",
         type=Path,
         default=None,
-        help="Persistent Chromium profile directory (default: ~/.personal-capital/browser-profile)",
+        help=(
+            "Persistent Chromium profile directory "
+            "(default: ~/.personal-capital/browser-profile/<channel>)"
+        ),
     )
     browser_cmd.add_argument(
         "--channel",
@@ -879,14 +881,8 @@ def _handle_auth(
             raise EmpowerConfigurationError(
                 "`--cdp-url` cannot be combined with `--profile-dir` or `--channel`."
             )
-        profile_dir = (
-            args.profile_dir.expanduser()
-            if args.profile_dir is not None
-            else DEFAULT_BROWSER_PROFILE_DIR
-        )
-        channel = (
-            BrowserChannel(str(args.channel)) if args.channel is not None else BrowserChannel.AUTO
-        )
+        profile_dir = args.profile_dir.expanduser() if args.profile_dir is not None else None
+        channel = BrowserChannel(str(args.channel)) if args.channel is not None else None
         captured = bootstrap_session_via_headed_playwright(
             profile_dir=profile_dir,
             timeout_seconds=float(args.timeout),
