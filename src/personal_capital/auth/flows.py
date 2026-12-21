@@ -641,6 +641,7 @@ class AuthService:
             "password": credentials.password,
             "flowName": "mfa",
             "accu": "MYERIRA",
+            "requestSrc": "empower_browser",
         }
         auth_resp = self._rpc.call_raw_json(
             "/auth/multiauth/noauth/authenticate",

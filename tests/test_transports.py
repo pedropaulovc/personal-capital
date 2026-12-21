@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from personal_capital.enums import (
+    BrowserChannel,
     CassetteMode,
     CookieIsolation,
     CookieSecurity,
@@ -25,6 +28,11 @@ from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
 from personal_capital.transport.playwright_transport import PlaywrightFetchTransport
 from personal_capital.transport.protocol import CookieRecord, HttpRequest, HttpResponse
 from personal_capital.transport.replay_transport import ReplayTransport
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from _pytest.monkeypatch import MonkeyPatch
 
 
 class _LocalTestHandler(BaseHTTPRequestHandler):
@@ -304,3 +312,105 @@ def test_playwright_fetch_transport_and_raw_json_rpc() -> None:
         curl_tr.clear_cookies()
     finally:
         curl_tr.close()
+
+
+def test_playwright_fetch_transport_stealth_launch_options(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    recorded_launches: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakePage:
+        def __init__(self, ctx: Any) -> None:
+            self.context = ctx
+            self.url = "https://ira.empower-retirement.com/"
+
+        def goto(self, url: str, *, wait_until: str) -> None:
+            assert wait_until == "domcontentloaded"
+
+        def evaluate(self, script: str, args: dict[str, Any]) -> dict[str, Any]:
+            return {"statusCode": 200, "headers": {}, "text": "{}", "url": args["url"]}
+
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.pages = [_FakePage(self)]
+            self.closed = False
+
+        def new_page(self) -> _FakePage:
+            pg = _FakePage(self)
+            self.pages.append(pg)
+            return pg
+
+        def cookies(self) -> list[dict[str, Any]]:
+            return []
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeBrowser:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def new_context(self, **kwargs: Any) -> _FakeCtx:
+            recorded_launches.append(("new_context", dict(kwargs)))
+            return _FakeCtx()
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeChromium:
+        def launch_persistent_context(self, **kwargs: Any) -> _FakeCtx:
+            recorded_launches.append(("persistent", dict(kwargs)))
+            if kwargs.get("channel") == "chrome":
+                raise FileNotFoundError("chrome not installed")
+            return _FakeCtx()
+
+        def launch(self, **kwargs: Any) -> _FakeBrowser:
+            recorded_launches.append(("ephemeral", dict(kwargs)))
+            return _FakeBrowser()
+
+    class _FakePw:
+        def __init__(self) -> None:
+            self.chromium = _FakeChromium()
+
+        def start(self) -> _FakePw:
+            return self
+
+        def stop(self) -> None:
+            return None
+
+    fake_sync_api = types.ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: _FakePw()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    # Persistent profile falls back from missing chrome -> msedge with stealth flags
+    persistent_tr = PlaywrightFetchTransport(user_data_dir=tmp_path / "prof")
+    persistent_tr.send(
+        HttpRequest(
+            method=HttpMethod.GET,
+            url="https://ira.empower-retirement.com/",
+            encoding=PayloadEncoding.EMPTY,
+        )
+    )
+    persistent_tr.close()
+    assert [entry[1].get("channel") for entry in recorded_launches] == ["chrome", "msedge"]
+    assert recorded_launches[-1][1]["no_viewport"] is True
+    assert recorded_launches[-1][1]["ignore_default_args"] == ["--enable-automation"]
+    assert recorded_launches[-1][1]["args"] == ["--disable-blink-features=AutomationControlled"]
+
+    # Ephemeral launch with explicit CHROMIUM channel passes stealth flags + no_viewport=True
+    recorded_launches.clear()
+    ephemeral_tr = PlaywrightFetchTransport(channel=BrowserChannel.CHROMIUM)
+    ephemeral_tr.send(
+        HttpRequest(
+            method=HttpMethod.GET,
+            url="https://ira.empower-retirement.com/",
+            encoding=PayloadEncoding.EMPTY,
+        )
+    )
+    ephemeral_tr.close()
+    assert recorded_launches[0][0] == "ephemeral"
+    assert "channel" not in recorded_launches[0][1]
+    assert recorded_launches[0][1]["ignore_default_args"] == ["--enable-automation"]
+    assert recorded_launches[0][1]["args"] == ["--disable-blink-features=AutomationControlled"]
+    assert recorded_launches[1] == ("new_context", {"no_viewport": True})

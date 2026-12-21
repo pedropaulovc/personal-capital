@@ -6,10 +6,12 @@ Sessions are stored at `~/.personal-capital/session.json` with `0600` file permi
 
 Pick whichever flow fits your setup:
 
-1. Headed Chromium login (recommended): opens a visible browser so you complete login and MFA yourself, then persists the resulting session. Requires the `[browser]` extra (`uv pip install "personal-capital-py[browser]"`) and Playwright's Chromium binary (`playwright install chromium`).
+1. Headed browser login (recommended): opens a visible browser so you complete login and MFA yourself, then persists the resulting session. Requires the `[browser]` extra (`uv pip install "personal-capital-py[browser]"`). By default (`--channel auto`), it prefers an installed system Chrome or Edge browser with Playwright automation flags suppressed (falling back to Playwright's bundled Chromium only if neither is installed). You can also attach to an already-running Chrome/Edge instance via `--cdp-url`.
 
    ```powershell
    pc auth browser
+   pc auth browser --channel msedge
+   pc auth browser --cdp-url http://localhost:9222
    ```
 
 2. Import a DevTools "Copy as cURL" snippet from `/dashboard/`.

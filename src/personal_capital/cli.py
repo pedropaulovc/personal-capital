@@ -30,6 +30,7 @@ from personal_capital.domain._validation import (
 from personal_capital.enums import (
     AuthFlowKind,
     BalanceNature,
+    BrowserChannel,
     CashflowDirection,
     CassetteMode,
     CategoryKind,
@@ -266,8 +267,22 @@ def build_parser() -> argparse.ArgumentParser:
     browser_cmd.add_argument(
         "--profile-dir",
         type=Path,
-        default=DEFAULT_BROWSER_PROFILE_DIR,
-        help="Persistent Chromium profile directory",
+        default=None,
+        help="Persistent Chromium profile directory (default: ~/.personal-capital/browser-profile)",
+    )
+    browser_cmd.add_argument(
+        "--channel",
+        choices=[c.value for c in BrowserChannel],
+        default=None,
+        help=(
+            "Browser channel to launch: auto (default: Chrome -> Edge -> Chromium), "
+            "chrome, msedge, or chromium"
+        ),
+    )
+    browser_cmd.add_argument(
+        "--cdp-url",
+        default=None,
+        help="Attach to an already-running Chrome/Edge browser via CDP (e.g. http://localhost:9222)",
     )
     browser_cmd.add_argument(
         "--timeout",
@@ -860,9 +875,23 @@ def _handle_auth(
                 "Interactive `auth browser` cannot be combined with "
                 "--replay-cassettes or --record-cassettes."
             )
+        if args.cdp_url is not None and (args.profile_dir is not None or args.channel is not None):
+            raise EmpowerConfigurationError(
+                "`--cdp-url` cannot be combined with `--profile-dir` or `--channel`."
+            )
+        profile_dir = (
+            args.profile_dir.expanduser()
+            if args.profile_dir is not None
+            else DEFAULT_BROWSER_PROFILE_DIR
+        )
+        channel = (
+            BrowserChannel(str(args.channel)) if args.channel is not None else BrowserChannel.AUTO
+        )
         captured = bootstrap_session_via_headed_playwright(
-            profile_dir=args.profile_dir.expanduser(),
+            profile_dir=profile_dir,
             timeout_seconds=float(args.timeout),
+            channel=channel,
+            cdp_url=args.cdp_url,
         )
         saved = store.save(captured)
         _emit_json(

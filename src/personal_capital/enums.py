@@ -28,6 +28,15 @@ class TransportKind(StrEnum):
     REPLAY = "replay"
 
 
+class BrowserChannel(StrEnum):
+    """Chromium browser channel used when launching headed Playwright sessions."""
+
+    AUTO = "auto"
+    CHROME = "chrome"
+    MSEDGE = "msedge"
+    CHROMIUM = "chromium"
+
+
 class HttpMethod(StrEnum):
     """HTTP verb supported by the transport and RPC layers."""
 
