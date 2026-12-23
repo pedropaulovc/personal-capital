@@ -221,12 +221,17 @@ def test_cookies_set_by_a_login_redirect_do_not_lift_the_refusal(tmp_path: Path)
 def test_server_reported_name_does_not_replace_the_login_id(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "session.json")
     store.save(SessionState(csrf="fresh", cookies=(), username_hint="login-id"))
-    client = _client(FakeEmpower(), store)
+    server = FakeEmpower()
+    client = _client(server, store)
     client.raw_call("/newaccount/getAccounts2")
+    client.auth.query_session()
     client.auth.persist_if_rotated()
     saved = store.load()
     assert saved is not None
     assert saved.username_hint == "login-id"
+
+    client.auth.authenticate(Credentials(username="login-id", password="hunter2"))
+    assert server.count("/auth/multiauth/noauth/authenticate") == 0
 
 
 def test_network_failure_during_sign_in_stays_retryable(tmp_path: Path) -> None:

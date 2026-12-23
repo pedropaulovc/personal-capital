@@ -391,7 +391,7 @@ class AuthService:
             )
 
         is_record_hit = self._rpc.last_response_origin == ResponseOrigin.RECORD_CACHE_HIT
-        if env.header.username and not is_record_hit:
+        if env.header.username and not is_record_hit and not self._username_hint:
             self._username_hint = env.header.username
         if self._state.phase == AuthPhase.REJECTED:
             self._state.reset()
@@ -534,8 +534,9 @@ class AuthService:
             self.apply_session_state(cached)
             health = self.query_session()
             server_user = (health.username or "").strip().lower()
+            # The server may report an email for an account that signs in with a login ID.
             if health.phase == AuthPhase.SESSION_AUTHENTICATED and (
-                not server_user or server_user == target_user
+                not server_user or target_user in (server_user, cached_hint)
             ):
                 return (
                     self._last_persisted_session
