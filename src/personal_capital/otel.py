@@ -6,6 +6,7 @@ entrypoints, so importing `personal_capital` never installs global providers.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import socket
@@ -26,13 +27,29 @@ class CollectorProbe(StrEnum):
 
 
 def _is_listening(endpoint: str) -> bool:
-    parts = urlsplit(endpoint)
-    port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
+        parts = urlsplit(endpoint)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
         with socket.create_connection((parts.hostname or "", port), timeout=_PROBE_TIMEOUT_S):
             return True
-    except OSError:
+    except (OSError, ValueError):  # ValueError: malformed endpoint
         return False
+
+
+class FirstExportFailureOnly(logging.Filter):
+    """Pass one record per OpenTelemetry logger, so an absent collector is reported only once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._reported: set[str] = set()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not record.name.startswith("opentelemetry."):
+            return True
+        if record.name in self._reported:
+            return False
+        self._reported.add(record.name)
+        return True
 
 
 def configure_otlp_export(service_name: str, *, probe: CollectorProbe) -> None:
@@ -42,6 +59,8 @@ def configure_otlp_export(service_name: str, *, probe: CollectorProbe) -> None:
     variables override the endpoint and service name. The SDK flushes at interpreter exit.
     """
     if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
+        return
+    if importlib.util.find_spec("opentelemetry.sdk") is None:
         return
     # Short-lived commands must not pay connection retries at exit when no collector is running.
     endpoint = os.environ.get(_ENDPOINT_ENV) or DEFAULT_OTLP_ENDPOINT

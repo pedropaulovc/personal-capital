@@ -578,6 +578,9 @@ class RpcClient:
 
         try:
             response_inspector(endpoint_label, response)
+        except SessionExpiredError as exc:
+            self._record_failure(span, span_attrs, "login_redirect", exc)
+            raise
         except Exception as exc:
             self._record_failure(span, span_attrs, "circuit_tripped", exc)
             raise

@@ -39,7 +39,7 @@ When Empower reports an expired session, `pc` and `personal-capital-mcp` sign in
 
 - If Empower asks for an SMS code, `pc` prompts for it in a terminal. The MCP server and non-interactive commands never send an SMS; they report the error instead.
 - If Empower refuses the sign-in, it is not attempted again for that session. Run `pc auth browser` or `pc auth login` to save a new one.
-- Credentials for a different account than the saved session are not used.
+- Credentials for a different account than the saved session are not used. An imported session must succeed once before it can be refreshed, because that is when its account becomes known.
 - It is off while recording or replaying cassettes, and off by default in the Python library. Enable it there with `client.auth.enable_session_refresh(credentials)`.
 
 ## Inspecting and managing session state

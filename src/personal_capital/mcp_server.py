@@ -54,7 +54,11 @@ from personal_capital.exceptions import (
     MutationBlockedError,
 )
 from personal_capital.mcp_tailscale import run_over_tailscale
-from personal_capital.otel import CollectorProbe, configure_otlp_export
+from personal_capital.otel import (
+    CollectorProbe,
+    FirstExportFailureOnly,
+    configure_otlp_export,
+)
 from personal_capital.pacing import PacingController
 from personal_capital.routes import RouteSpec, lookup_route, normalize_rpc_path, serialize_routes
 from personal_capital.serialization import serialize_model
@@ -273,6 +277,7 @@ def create_mcp_server(
         telemetry=shared_telemetry,
     )
     client_lock = threading.RLock()
+    credentials = resolve_credentials(dotenv_path=Path(".env"))
 
     def _register_tool[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
         signature = inspect.signature(fn)
@@ -342,7 +347,7 @@ def create_mcp_server(
                 pacing=shared_pacing,
                 telemetry=shared_telemetry,
             )
-            client.auth.enable_session_refresh(resolve_credentials(dotenv_path=Path(".env")))
+            client.auth.enable_session_refresh(credentials)
             with client:
                 try:
                     yield client
@@ -1178,10 +1183,12 @@ def main(argv: Sequence[str] | None = None) -> None:
 def run() -> None:
     """Process entrypoint: console logging and OTLP export around `main`."""
     # stdout carries the stdio protocol, so the console log is stderr.
+    console = logging.StreamHandler(sys.stderr)
+    console.addFilter(FirstExportFailureOnly())
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        stream=sys.stderr,
+        handlers=[console],
     )
     configure_otlp_export("personal-capital-mcp", probe=CollectorProbe.ASSUME_REACHABLE)
     main()

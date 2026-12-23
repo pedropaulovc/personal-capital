@@ -1340,6 +1340,10 @@ def main(
             logger.error("%s failed: [%s] %s", name, type(exc).__name__, message)
             sys.stderr.write(f"Error: [{type(exc).__name__}] {message}\n")
             exit_code = 1
+        except BaseException as exc:
+            record_span_error(span, exc)
+            logger.error("%s crashed: [%s]", name, type(exc).__name__)
+            raise
         span.set_attribute("process.exit.code", exit_code)
         logger.info("%s exited with code %d", name, exit_code)
         return exit_code

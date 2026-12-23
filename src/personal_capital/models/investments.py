@@ -369,7 +369,7 @@ def parse_holding(raw: dict[str, Any]) -> Holding:
 
 
 def parse_holdings_snapshot(sp_data: dict[str, Any]) -> HoldingsSnapshot:
-    """Parse spData from `/invest/getHoldings` or `/invest/getClassifiedHoldings`."""
+    """Parse spData from `/invest/getHoldings`."""
     holdings = tuple(parse_holding(item) for item in as_dict_list(sp_data.get("holdings")))
     slices: list[AssetClassificationSlice] = []
     for cls_row in as_dict_list(sp_data.get("classifications")):

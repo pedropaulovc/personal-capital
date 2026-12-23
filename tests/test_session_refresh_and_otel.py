@@ -17,7 +17,7 @@ import pytest
 import personal_capital.mcp_server as mcp_mod
 from personal_capital import EmpowerClient
 from personal_capital.auth import Credentials
-from personal_capital.enums import MutationPolicy, SessionRefreshStatus
+from personal_capital.enums import MutationPolicy, PromptPolicy, SessionRefreshStatus
 from personal_capital.exceptions import EmpowerNetworkError, SessionExpiredError
 from personal_capital.session import SessionState, SessionStore
 from personal_capital.transport.protocol import CookieRecord, HttpRequest, HttpResponse
@@ -123,6 +123,33 @@ def test_keepalive_refreshes_expired_session(tmp_path: Path) -> None:
     assert server.count("/auth/multiauth/noauth/authenticate") == 1
 
 
+def test_redirect_to_sign_in_page_does_not_block_other_requests(tmp_path: Path) -> None:
+    server = FakeEmpower()
+    store = _saved_store(tmp_path)
+    store.save(SessionState(csrf="fresh", cookies=(), username_hint=USER))
+    answer = server.respond
+
+    def _redirecting(req: HttpRequest) -> HttpResponse:
+        response = answer(req)
+        if "getClassifiedHoldings" not in req.url:
+            return response
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "text/html;charset=UTF-8"},
+            text="<!doctype html><html></html>",
+            url="https://pc-api.empower-retirement.com/page/login/goHome",
+        )
+
+    server.transport = ReplayTransport(stub_handler=_redirecting)
+    client = _client(server, store)
+
+    with pytest.raises(SessionExpiredError, match="sign-in page"):
+        client.raw_call("/invest/getClassifiedHoldings")
+
+    assert server.count("/auth/multiauth/noauth/authenticate") == 0
+    assert client.raw_call("/newaccount/getAccounts2").data["echo"]["csrf"] == "fresh"
+
+
 def test_session_saved_by_another_process_is_reused_without_sign_in(tmp_path: Path) -> None:
     server = FakeEmpower()
     store = _saved_store(tmp_path)
@@ -171,10 +198,46 @@ def test_network_failure_during_sign_in_stays_retryable(tmp_path: Path) -> None:
     assert client.raw_call("/newaccount/getAccounts2").data["echo"]["csrf"] == "fresh"
 
 
+def test_ctrl_c_at_sms_prompt_keeps_the_saved_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _interrupt() -> str:
+        raise KeyboardInterrupt
+
+    server = FakeEmpower(sign_in="sms")
+    store = _saved_store(tmp_path)
+    client = _client(server, store)
+    client.auth.enable_session_refresh(CREDENTIALS, prompt_policy=PromptPolicy.INTERACTIVE)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("personal_capital.auth.flows._prompt_sms_code_stderr", _interrupt)
+    before = store.load()
+
+    with pytest.raises(KeyboardInterrupt):
+        client.raw_call("/newaccount/getAccounts2")
+    client.auth.persist_if_rotated()
+
+    assert server.count("/credential/challengeSmsFreemium") == 1
+    assert store.load() == before
+
+
+@pytest.mark.parametrize("endpoint", ["http://host:99999", "http://host:abc", "http://[::1"])
+def test_malformed_otlp_endpoint_does_not_break_pc(endpoint: str) -> None:
+    done = subprocess.run(
+        [sys.executable, "-m", "personal_capital.cli", "routes", "--domain", "tags"],
+        env={**os.environ, "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+
+
 @pytest.mark.parametrize(
     ("username_hint", "credentials", "reason"),
     [
         ("someone.else@example.com", CREDENTIALS, "not the account"),
+        ("", CREDENTIALS, "is unknown"),
         (USER, None, "are not set"),
     ],
 )

@@ -153,10 +153,12 @@ class SessionHealth:
 
 
 def _is_sign_in_refusal(exc: Exception) -> bool:
-    """Whether the server answered and refused, as opposed to an outage or bot challenge."""
+    """Whether repeating the sign-in unattended would only be refused or need an SMS again."""
     if isinstance(exc, EmpowerRpcError):
         return isinstance(exc.code, int) and 400 <= exc.code < 500
-    return isinstance(exc, EmpowerAuthError)
+    return isinstance(
+        exc, (LoginRejectedError, InteractivePromptRequiredError, SessionExpiredError)
+    )
 
 
 class _SessionDelta(StrEnum):
@@ -479,15 +481,18 @@ class AuthService:
         if cached.refresh_status == SessionRefreshStatus.BLOCKED:
             raise _failure("an earlier attempt for this session was refused.")
         saved_user = cached.username_hint.strip().lower()
-        if saved_user and saved_user != credentials.username.strip().lower():
+        if not saved_user:
+            raise _failure("the account of the saved session is unknown.")
+        if saved_user != credentials.username.strip().lower():
             raise _failure("EMPOWER_USERNAME is not the account of the saved session.")
 
         try:
             self.authenticate(credentials, prompt_policy=prompt_policy)
-        except Exception as exc:
-            # A half-finished sign-in must not be persisted over the saved session.
+        except BaseException as exc:
+            # A half-finished sign-in must not be persisted over the saved session, not even
+            # after Ctrl-C at the SMS prompt.
             self._clear_runtime_auth_artifacts()
-            if not _is_sign_in_refusal(exc):
+            if not isinstance(exc, Exception) or not _is_sign_in_refusal(exc):
                 raise
             # Another process may have saved a working session meanwhile.
             if self._store.load_or_none_on_invalid() == cached:

@@ -201,7 +201,7 @@ def _build_full_read_stub() -> ReplayTransport:
                 url=req.url,
             )
 
-        if path in ("/invest/getHoldings", "/invest/getClassifiedHoldings"):
+        if path == "/invest/getHoldings":
             return HttpResponse(
                 status_code=200,
                 headers={"Content-Type": "application/json"},
