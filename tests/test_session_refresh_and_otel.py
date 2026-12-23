@@ -187,6 +187,48 @@ def test_refused_sign_in_is_not_repeated_until_a_new_session_is_saved(
     assert server.count("/auth/multiauth/noauth/authenticate") == 2
 
 
+def test_cookies_set_by_a_login_redirect_do_not_lift_the_refusal(tmp_path: Path) -> None:
+    server = FakeEmpower(sign_in="refused")
+    store = _saved_store(tmp_path)
+    answer = server.respond
+
+    def _redirecting(req: HttpRequest) -> HttpResponse:
+        response = answer(req)
+        if "/invest/getHoldings" not in req.url:
+            return response
+        cookie = CookieRecord(
+            name="AWSALB", value=str(len(server.paths)), domain=".empower-retirement.com"
+        )
+        server.transport.import_cookies((cookie,))
+        return HttpResponse(
+            status_code=200,
+            headers={"Content-Type": "text/html"},
+            text="<html></html>",
+            url="https://pc-api.empower-retirement.com/page/login/goHome",
+        )
+
+    server.transport = ReplayTransport(stub_handler=_redirecting)
+
+    for _ in range(4):
+        client = _client(server, store)
+        with pytest.raises(SessionExpiredError):
+            client.raw_call("/invest/getHoldings")
+        client.auth.persist_if_rotated()
+
+    assert server.count("/auth/multiauth/noauth/authenticate") == 1
+
+
+def test_server_reported_name_does_not_replace_the_login_id(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "session.json")
+    store.save(SessionState(csrf="fresh", cookies=(), username_hint="login-id"))
+    client = _client(FakeEmpower(), store)
+    client.raw_call("/newaccount/getAccounts2")
+    client.auth.persist_if_rotated()
+    saved = store.load()
+    assert saved is not None
+    assert saved.username_hint == "login-id"
+
+
 def test_network_failure_during_sign_in_stays_retryable(tmp_path: Path) -> None:
     server = FakeEmpower(sign_in="offline")
     client = _client(server, _saved_store(tmp_path))
@@ -291,7 +333,11 @@ def test_mcp_tool_call_refreshes_session_and_logs_redacted_arguments(
             "call_cataloged_rpc",
             {
                 "endpoint": "/newaccount/getAccounts2",
-                "payload": {"note": "a@b.com\nforged line", "password": "s3cret", "pad": "x" * 900},
+                "payload": {
+                    "note": "a@b.com\nforged line",
+                    "newPassword": "s3cret",
+                    "pad": "x" * 900,
+                },
             },
         )
 

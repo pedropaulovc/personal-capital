@@ -155,7 +155,9 @@ class SessionHealth:
 def _is_sign_in_refusal(exc: Exception) -> bool:
     """Whether repeating the sign-in unattended would only be refused or need an SMS again."""
     if isinstance(exc, EmpowerRpcError):
-        return isinstance(exc.code, int) and 400 <= exc.code < 500
+        # The session check runs before any credentials are sent.
+        is_sign_in_step = exc.endpoint != "/login/querySession"
+        return is_sign_in_step and isinstance(exc.code, int) and 400 <= exc.code < 500
     return isinstance(
         exc, (LoginRejectedError, InteractivePromptRequiredError, SessionExpiredError)
     )
@@ -329,9 +331,18 @@ class AuthService:
 
     def persist_if_rotated(self) -> SessionState | None:
         """Persist runtime session state only if live traffic rotated CSRF, cookies, or version."""
+        baseline = self._last_persisted_session
+        if (
+            baseline is not None
+            and baseline.refresh_status == SessionRefreshStatus.BLOCKED
+            and not self._rpc.session_username
+        ):
+            # Saving would lift the block without proof that the session works again, and the
+            # next call would submit refused credentials once more.
+            return None
         # Imported sessions start without a username. Refreshing needs it to keep the
         # remembered-device cookies and to refuse credentials of a different account.
-        if self._rpc.session_username:
+        if not self._username_hint:
             self._username_hint = self._rpc.session_username
         delta = self._compare_session_baseline()
         if delta in (_SessionDelta.WIPED_OR_EMPTY, _SessionDelta.UNCHANGED):
@@ -496,7 +507,9 @@ class AuthService:
                 raise
             # Another process may have saved a working session meanwhile.
             if self._store.load_or_none_on_invalid() == cached:
-                self._store.save(replace(cached, refresh_status=SessionRefreshStatus.BLOCKED))
+                self._last_persisted_session = self._store.save(
+                    replace(cached, refresh_status=SessionRefreshStatus.BLOCKED)
+                )
             raise _failure(redact_text(str(exc))) from exc
 
     def authenticate(

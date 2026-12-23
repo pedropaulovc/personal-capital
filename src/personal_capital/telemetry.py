@@ -46,6 +46,9 @@ _SSN_PATTERN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _PHONE_PATTERN = re.compile(r"(?<!\d)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}(?!\d)")
 _BEARER_PATTERN = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+")
 
+# Catches compound keys such as `newPassword` and `accessToken`.
+_SENSITIVE_KEY_SUFFIXES = ("password", "passwd", "secret", "token")
+
 REDACTED_PLACEHOLDER = "***REDACTED***"
 
 
@@ -90,9 +93,10 @@ def redact_sensitive(payload: Any, *, _parent_key: str = "") -> Any:
         for raw_key, raw_val in raw_mapping.items():
             key_str = str(raw_key)
             norm = normalize_field_key(key_str)
-            if norm in NORMALIZED_SENSITIVE_KEYS and not (
-                norm == "code" and _parent_key == "errors"
-            ):
+            is_sensitive = norm in NORMALIZED_SENSITIVE_KEYS or norm.endswith(
+                _SENSITIVE_KEY_SUFFIXES
+            )
+            if is_sensitive and not (norm == "code" and _parent_key == "errors"):
                 result[raw_key] = REDACTED_PLACEHOLDER
                 continue
             result[raw_key] = redact_sensitive(raw_val, _parent_key=norm)
