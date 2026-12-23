@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from opentelemetry import trace
+
 from personal_capital._typing import is_obj_list, is_str_dict
 from personal_capital.auth.flows import resolve_credentials
 from personal_capital.circuit_breaker import CircuitBreaker
@@ -57,7 +59,12 @@ from personal_capital.pacing import PacingController
 from personal_capital.routes import RouteSpec, lookup_route, normalize_rpc_path, serialize_routes
 from personal_capital.serialization import serialize_model
 from personal_capital.session import DEFAULT_CIRCUIT_PATH, SessionStore
-from personal_capital.telemetry import build_telemetry, redact_sensitive, redact_text
+from personal_capital.telemetry import (
+    build_telemetry,
+    record_span_error,
+    redact_sensitive,
+    redact_text,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -301,6 +308,8 @@ def create_mcp_server(
                 result = fn(*args, **kwargs)
             except Exception as exc:
                 message = redact_text(str(exc))
+                # The MCP SDK marks its span failed but leaves out the reason.
+                record_span_error(trace.get_current_span(), exc)
                 _finish(logging.ERROR, "failed", f": [{type(exc).__name__}] {message}")
                 if isinstance(exc, (EmpowerError, OSError, UnicodeDecodeError)):
                     raise tool_error_cls(message) from exc
