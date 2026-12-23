@@ -837,6 +837,33 @@ def test_mcp_server_tools_and_mutation_policy_gating(tmp_path: Path) -> None:
 
     anyio.run(_check_corrupt_status)
 
+    # Clients use these hints to skip approval, so a write tool must never look read-only
+    async def _check_tool_annotations() -> None:
+        hints = {t.name: t.annotations for t in await corrupt_srv.list_tools()}
+        assert all(h is not None for h in hints.values())
+        writable = {n for n, h in hints.items() if h is not None and not h.read_only_hint}
+        assert writable == {n for n, h in hints.items() if h is not None and h.destructive_hint}
+        assert writable == {
+            "bulk_update_transactions",
+            "call_cataloged_rpc",
+            "create_manual_transaction",
+            "delete_recurring_transaction",
+            "manage_category",
+            "manage_category_budget",
+            "manage_manual_account",
+            "manage_manual_holding",
+            "manage_tag",
+            "manage_user_budget",
+            "mark_messages_read_status",
+            "refresh_accounts",
+            "save_emergency_fund",
+            "set_budget_or_savings_target",
+            "split_transaction",
+            "update_transaction",
+        }
+
+    anyio.run(_check_tool_annotations)
+
     # EMPOWER_MCP_MUTATION_POLICY validation (case-insensitive valid, SystemExit on invalid)
     mcp_parser = build_mcp_arg_parser()
     old_env = os.environ.get("EMPOWER_MCP_MUTATION_POLICY")

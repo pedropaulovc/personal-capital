@@ -34,4 +34,6 @@ This needs the [Tailscale](https://tailscale.com/download) CLI connected to a ta
 
 The server registers 34 tools covering accounts, holdings, quotes, performance, histories, transactions (including splits and recurring entries), categories, tags, cashflow, budgets, planners, profile, and route catalog inspection.
 
+Each tool is annotated as read-only or destructive, so clients can group them and set approvals separately. Every tool that accepts `execution_mode` counts as destructive, including `call_cataloged_rpc`.
+
 Credential-bearing authentication routes are excluded from MCP tool dispatch.
