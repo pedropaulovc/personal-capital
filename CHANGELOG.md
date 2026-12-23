@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `personal-capital-mcp --transport tailscale` publishes the MCP server over bearer-token-protected HTTPS with Tailscale Funnel, with `live_write` as its default mutation policy.
+- MCP tools carry `readOnlyHint` and `destructiveHint` annotations, so clients can group read and write tools.
 - The MCP server reports its title ("Personal Capital"), description, website, and package version to clients.
 
 ## [1.0.0] - 2026-12-20

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import inspect
 import os
 import sys
 import threading
@@ -212,6 +213,8 @@ def create_mcp_server(
     from personal_capital import __version__
 
     mcp_cls, tool_error_cls = _load_mcp_classes()
+    from mcp.types import ToolAnnotations
+
     server: MCPServer[Any] = mcp_cls(
         "personal-capital",
         title="Personal Capital",
@@ -246,7 +249,9 @@ def create_mcp_server(
             except (EmpowerError, OSError, UnicodeDecodeError) as exc:
                 raise tool_error_cls(redact_text(str(exc))) from exc
 
-        server.tool()(_wrapped)
+        can_write = "execution_mode" in inspect.signature(fn).parameters
+        annotations = ToolAnnotations(read_only_hint=not can_write, destructive_hint=can_write)
+        server.tool(annotations=annotations)(_wrapped)
         return _wrapped
 
     @contextlib.contextmanager
