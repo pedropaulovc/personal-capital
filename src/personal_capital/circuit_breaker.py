@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from personal_capital._typing import is_str_dict
 from personal_capital.enums import CircuitState, CircuitTripReason
@@ -22,6 +23,7 @@ from personal_capital.exceptions import (
     CloudflareChallengeError,
     EmpowerRpcError,
     RateLimitError,
+    SessionExpiredError,
 )
 
 if TYPE_CHECKING:
@@ -111,6 +113,11 @@ def is_unexpected_html_response(response: HttpResponse) -> bool:
     if response.status_code < 200 or response.status_code >= 300:
         return False
     return is_html_payload_without_json_header(response)
+
+
+def _is_login_redirect(response: HttpResponse) -> bool:
+    """Return True when the transport followed a redirect to Empower's sign-in page."""
+    return urlsplit(response.url).path.startswith("/page/login/")
 
 
 def is_recordable_response(response: HttpResponse, *, url: str) -> bool:
@@ -207,6 +214,14 @@ class CircuitBreaker:
         """Inspect an RPC HTTP response and trip the circuit on bot challenges, 403, or 429."""
         self._inspect_edge_signals(endpoint, response)
         ray_id = response.header("cf-ray")
+        # Not a bot challenge: Empower does this for expired sessions, and for some endpoints
+        # (such as /invest/getClassifiedHoldings) even while the session is valid.
+        if _is_login_redirect(response):
+            raise SessionExpiredError(
+                f"Empower redirected {endpoint} to its sign-in page. The session expired, "
+                "or this endpoint is not available to the account.",
+                endpoint=endpoint,
+            )
         if is_unexpected_html_response(response):
             self.trip(
                 reason=CircuitTripReason.UNEXPECTED_HTML_CHALLENGE,

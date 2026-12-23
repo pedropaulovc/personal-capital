@@ -4,6 +4,19 @@ All notable changes to `personal-capital` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- With the `[otel]` extra, `pc` and `personal-capital-mcp` send traces, metrics, and logs to an OpenTelemetry collector, by default `http://127.0.0.1:18890`.
+- `personal-capital-mcp` logs each tool call to stderr: name, redacted arguments, outcome, duration, and result counts.
+- `pc` and `personal-capital-mcp` sign in again and retry once when the session has expired, using `EMPOWER_USERNAME` and `EMPOWER_PASSWORD`. Library users opt in with `client.auth.enable_session_refresh(credentials)`.
+
+### Fixed
+
+- `pc holdings classified` returns the asset-class breakdown again instead of failing on Empower's sign-in page.
+- An Empower redirect to its sign-in page no longer opens the circuit breaker, which blocked all requests for 15 minutes.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

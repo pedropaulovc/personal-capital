@@ -30,6 +30,17 @@ This needs the [Tailscale](https://tailscale.com/download) CLI connected to a ta
 - The URL works only while the command is running.
 - The server identifies itself as "Personal Capital", but claude.ai names custom connectors after the URL. Set the name yourself when you add the connector.
 
+## Logs and telemetry
+
+The server logs every tool call to stderr, with its arguments redacted and shortened:
+
+```text
+2026-12-23 09:14:02,120 INFO personal_capital.mcp_server: tool list_accounts started args={}
+2026-12-23 09:14:06,481 INFO personal_capital.mcp_server: tool list_accounts ok in 4361 ms accounts=12
+```
+
+See [Telemetry](telemetry.md) to export traces, metrics, and logs.
+
 ## What it exposes
 
 The server registers 34 tools covering accounts, holdings, quotes, performance, histories, transactions (including splits and recurring entries), categories, tags, cashflow, budgets, planners, profile, and route catalog inspection.

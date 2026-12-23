@@ -89,11 +89,16 @@ class InvestmentsService:
         *,
         account_ids: Sequence[int] | None = None,
     ) -> HoldingsSnapshot:
-        """Fetch holdings with asset-class breakdown (`/invest/getClassifiedHoldings`)."""
+        """Fetch holdings with asset-class breakdown.
+
+        Uses the dashboard's own request. Empower answers `/invest/getClassifiedHoldings` with a
+        redirect to its sign-in page.
+        """
         env = self._rpc.call(
-            "/invest/getClassifiedHoldings",
+            "/invest/getHoldings",
             {
                 "userAccountIds": encode_account_ids(account_ids),
+                "classificationStyles": '["allocation"]',
             },
         )
         return parse_holdings_snapshot(env.data)

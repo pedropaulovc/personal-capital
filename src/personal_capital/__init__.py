@@ -1,5 +1,6 @@
 """personal_capital — Anti-bot-aware Python client for Empower Personal Dashboard."""
 
+import logging
 from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
@@ -95,6 +96,7 @@ from personal_capital.enums import (
     RouteCatalogMatch,
     ScrubScope,
     SessionPersistence,
+    SessionRefreshStatus,
     SortOrder,
     SpendingInterval,
     TransactionAccountingFlag,
@@ -222,6 +224,9 @@ try:
     __version__ = _pkg_version("personal-capital-py")
 except _PackageNotFoundError:  # pragma: no cover
     __version__ = "1.1.0"
+
+# Applications decide where library logs go; without this, warnings reach stderr by default.
+logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 __all__ = [
     "DEFAULT_BROWSER_PROFILE_DIR",
@@ -362,6 +367,7 @@ __all__ = [
     "SessionExpiredError",
     "SessionHealth",
     "SessionPersistence",
+    "SessionRefreshStatus",
     "SessionState",
     "SessionStore",
     "SortOrder",

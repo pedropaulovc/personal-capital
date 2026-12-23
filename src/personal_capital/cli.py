@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -47,6 +48,7 @@ from personal_capital.enums import (
 )
 from personal_capital.exceptions import EmpowerConfigurationError, EmpowerError
 from personal_capital.models.mutations import TransactionSplitSpec
+from personal_capital.otel import CollectorProbe, configure_otlp_export
 from personal_capital.pacing import PacingController
 from personal_capital.routes import serialize_routes
 from personal_capital.rpc import RpcClient
@@ -57,12 +59,19 @@ from personal_capital.session import (
     SessionStore,
     resolve_default_session_path,
 )
-from personal_capital.telemetry import TelemetryInstruments, build_telemetry, redact_text
+from personal_capital.telemetry import (
+    TelemetryInstruments,
+    build_telemetry,
+    record_span_error,
+    redact_text,
+)
 from personal_capital.transport.curl_cffi_transport import CurlCffiTransport
 from personal_capital.transport.replay_transport import ReplayTransport
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
+
+logger = logging.getLogger(__name__)
 
 
 def _emit_json(
@@ -720,6 +729,12 @@ def _build_auth_service(
         raise
 
 
+def _terminal_prompt_policy() -> PromptPolicy:
+    if sys.stdin and sys.stdin.isatty():
+        return PromptPolicy.INTERACTIVE
+    return PromptPolicy.NON_INTERACTIVE
+
+
 def _open_cli_client(
     args: argparse.Namespace,
     *,
@@ -739,7 +754,7 @@ def _open_cli_client(
 
     record_dir: Path | None = args.record_cassettes
     cassette_mode = CassetteMode.RECORD_ONCE if record_dir is not None else None
-    return EmpowerClient.from_cached_session(
+    client = EmpowerClient.from_cached_session(
         session_path=args.session,
         circuit_state_path=args.circuit_file,
         mutation_policy=policy,
@@ -747,6 +762,13 @@ def _open_cli_client(
         cassette_mode=cassette_mode,
         cassette_dir=record_dir,
     )
+    # Recording must not capture a sign-in the user did not ask to record.
+    if record_dir is None:
+        client.auth.enable_session_refresh(
+            resolve_credentials(dotenv_path=Path(".env")),
+            prompt_policy=_terminal_prompt_policy(),
+        )
+    return client
 
 
 @contextlib.contextmanager
@@ -907,17 +929,12 @@ def _handle_auth(
                 "Missing EMPOWER_USERNAME/EMPOWER_EMAIL or EMPOWER_PASSWORD in env or .env.\n"
             )
             return 2
-        prompt_policy = (
-            PromptPolicy.INTERACTIVE
-            if sys.stdin and sys.stdin.isatty()
-            else PromptPolicy.NON_INTERACTIVE
-        )
         svc = _build_auth_service(args, store)
         try:
             saved = svc.authenticate(
                 creds,
                 flow=AuthFlowKind(str(args.flow)),
-                prompt_policy=prompt_policy,
+                prompt_policy=_terminal_prompt_policy(),
             )
         finally:
             svc.close()
@@ -1307,28 +1324,59 @@ def main(
         parser.print_help(sys.stderr)
         return 1
 
-    try:
-        if args.command == "routes":
-            items = serialize_routes(args.domain)
-            _emit_json({"count": len(items), "routes": items})
-            return 0
+    subcmd: str = getattr(args, "auth_command", None) or getattr(args, "subcommand", None) or ""
+    name = f"pc {args.command} {subcmd}".rstrip()
+    with build_telemetry().tracer.start_as_current_span(
+        name,
+        attributes={"pc.command": name},
+        record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        try:
+            exit_code = _run_command(args, client_factory=client_factory)
+        except (EmpowerError, OSError, UnicodeDecodeError) as exc:
+            record_span_error(span, exc)
+            message = redact_text(str(exc))
+            logger.error("%s failed: [%s] %s", name, type(exc).__name__, message)
+            sys.stderr.write(f"Error: [{type(exc).__name__}] {message}\n")
+            exit_code = 1
+        except BaseException as exc:
+            record_span_error(span, exc)
+            logger.error("%s crashed: [%s]", name, type(exc).__name__)
+            raise
+        span.set_attribute("process.exit.code", exit_code)
+        logger.info("%s exited with code %d", name, exit_code)
+        return exit_code
 
-        if args.command == "discover-routes":
-            report = scan_bundle_paths(list(args.paths))
-            _emit_json(report.to_dict())
-            return 0
 
-        if args.command == "auth":
-            return _handle_auth(args, client_factory=client_factory)
+def _run_command(
+    args: argparse.Namespace,
+    *,
+    client_factory: Callable[[MutationPolicy], EmpowerClient] | None,
+) -> int:
+    if args.command == "routes":
+        items = serialize_routes(args.domain)
+        _emit_json({"count": len(items), "routes": items})
+        return 0
 
-        return _dispatch_domain_command(
-            args,
-            client_factory=client_factory,
-        )
-    except (EmpowerError, OSError, UnicodeDecodeError) as exc:
-        sys.stderr.write(f"Error: [{type(exc).__name__}] {redact_text(str(exc))}\n")
-        return 1
+    if args.command == "discover-routes":
+        report = scan_bundle_paths(list(args.paths))
+        _emit_json(report.to_dict())
+        return 0
+
+    if args.command == "auth":
+        return _handle_auth(args, client_factory=client_factory)
+
+    return _dispatch_domain_command(args, client_factory=client_factory)
+
+
+def run() -> int:
+    """Process entrypoint: OTLP export around `main`."""
+    # stderr stays reserved for the command's own messages; telemetry must not add to it.
+    logging.basicConfig(handlers=[logging.NullHandler()])
+    configure_otlp_export("pc", probe=CollectorProbe.REQUIRE_LISTENING)
+    return main()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run())

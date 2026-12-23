@@ -6,13 +6,19 @@ import argparse
 import contextlib
 import functools
 import inspect
+import json
+import logging
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from personal_capital._typing import is_str_dict
+from opentelemetry import trace
+
+from personal_capital._typing import is_obj_list, is_str_dict
+from personal_capital.auth.flows import resolve_credentials
 from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.client import EmpowerClient
 from personal_capital.discovery import scan_bundle_paths
@@ -48,11 +54,21 @@ from personal_capital.exceptions import (
     MutationBlockedError,
 )
 from personal_capital.mcp_tailscale import run_over_tailscale
+from personal_capital.otel import (
+    CollectorProbe,
+    FirstExportFailureOnly,
+    configure_otlp_export,
+)
 from personal_capital.pacing import PacingController
 from personal_capital.routes import RouteSpec, lookup_route, normalize_rpc_path, serialize_routes
 from personal_capital.serialization import serialize_model
 from personal_capital.session import DEFAULT_CIRCUIT_PATH, SessionStore
-from personal_capital.telemetry import build_telemetry, redact_text
+from personal_capital.telemetry import (
+    build_telemetry,
+    record_span_error,
+    redact_sensitive,
+    redact_text,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -61,6 +77,10 @@ if TYPE_CHECKING:
     from mcp.server import MCPServer
 
     from personal_capital.models.mutations import TransactionSplitSpec
+
+logger = logging.getLogger(__name__)
+
+_MAX_LOGGED_ARGS_CHARS = 500
 
 _POLICY_RANK: dict[MutationPolicy, int] = {
     MutationPolicy.READ_ONLY: 0,
@@ -197,6 +217,23 @@ def _serialize_dict(value: Any) -> dict[str, Any]:
     return {"items": converted}
 
 
+def _describe_tool_args(args: dict[str, Any]) -> str:
+    """Render tool arguments as redacted single-line JSON of bounded length."""
+    text = json.dumps(redact_sensitive(args), default=str, ensure_ascii=False)
+    if len(text) <= _MAX_LOGGED_ARGS_CHARS:
+        return text
+    return f"{text[:_MAX_LOGGED_ARGS_CHARS]}... ({len(text)} chars)"
+
+
+def _describe_tool_result(result: object) -> str:
+    """Summarize a tool result by its list sizes, without logging financial data."""
+    if is_obj_list(result):
+        return f" items={len(result)}"
+    if not is_str_dict(result):
+        return ""
+    return "".join(f" {key}={len(val)}" for key, val in result.items() if is_obj_list(val))
+
+
 def create_mcp_server(
     *,
     client_factory: Callable[[MutationPolicy], EmpowerClient] | None = None,
@@ -240,16 +277,52 @@ def create_mcp_server(
         telemetry=shared_telemetry,
     )
     client_lock = threading.RLock()
+    credentials = resolve_credentials(dotenv_path=Path(".env"))
 
     def _register_tool[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+        signature = inspect.signature(fn)
+
         @functools.wraps(fn)
         def _wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
-            try:
-                return fn(*args, **kwargs)
-            except (EmpowerError, OSError, UnicodeDecodeError) as exc:
-                raise tool_error_cls(redact_text(str(exc))) from exc
+            tool = fn.__name__
+            described_args = _describe_tool_args(signature.bind(*args, **kwargs).arguments)
+            logger.info(
+                "tool %s started args=%s",
+                tool,
+                described_args,
+                extra={"gen_ai.tool.name": tool, "pc.tool.arguments": described_args},
+            )
+            started = time.perf_counter()
 
-        can_write = "execution_mode" in inspect.signature(fn).parameters
+            def _finish(level: int, outcome: str, detail: str) -> None:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                attributes = {"gen_ai.tool.name": tool, "pc.outcome": outcome}
+                shared_telemetry.tool_calls.add(1, attributes=attributes)
+                shared_telemetry.tool_duration_ms.record(elapsed_ms, attributes=attributes)
+                logger.log(
+                    level,
+                    "tool %s %s in %.0f ms%s",
+                    tool,
+                    outcome,
+                    elapsed_ms,
+                    detail,
+                    extra={**attributes, "pc.duration_ms": elapsed_ms},
+                )
+
+            try:
+                result = fn(*args, **kwargs)
+            except Exception as exc:
+                message = redact_text(str(exc))
+                # The MCP SDK marks its span failed but leaves out the reason.
+                record_span_error(trace.get_current_span(), exc)
+                _finish(logging.ERROR, "failed", f": [{type(exc).__name__}] {message}")
+                if isinstance(exc, (EmpowerError, OSError, UnicodeDecodeError)):
+                    raise tool_error_cls(message) from exc
+                raise
+            _finish(logging.INFO, "ok", _describe_tool_result(result))
+            return result
+
+        can_write = "execution_mode" in signature.parameters
         annotations = ToolAnnotations(read_only_hint=not can_write, destructive_hint=can_write)
         server.tool(annotations=annotations)(_wrapped)
         return _wrapped
@@ -274,6 +347,7 @@ def create_mcp_server(
                 pacing=shared_pacing,
                 telemetry=shared_telemetry,
             )
+            client.auth.enable_session_refresh(credentials)
             with client:
                 try:
                     yield client
@@ -1106,5 +1180,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
 
-if __name__ == "__main__":
+def run() -> None:
+    """Process entrypoint: console logging and OTLP export around `main`."""
+    # stdout carries the stdio protocol, so the console log is stderr.
+    console = logging.StreamHandler(sys.stderr)
+    console.addFilter(FirstExportFailureOnly())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[console],
+    )
+    configure_otlp_export("personal-capital-mcp", probe=CollectorProbe.ASSUME_REACHABLE)
     main()
+
+
+if __name__ == "__main__":
+    run()
