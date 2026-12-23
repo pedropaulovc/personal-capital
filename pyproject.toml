@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "personal-capital-py"
-version = "1.0.0"
+version = "1.1.0"
 description = "Anti-bot-aware read/write Python client, CLI, and MCP server for Empower Personal Dashboard (ira.empower-retirement.com)"
 readme = "README.md"
 license = "MIT"

@@ -4,13 +4,23 @@ All notable changes to `personal-capital` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-22
 
 ### Added
 
 - `personal-capital-mcp --transport tailscale` publishes the MCP server over bearer-token-protected HTTPS with Tailscale Funnel, with `live_write` as its default mutation policy.
 - MCP tools carry `readOnlyHint` and `destructiveHint` annotations, so clients can group read and write tools.
 - The MCP server reports its title ("Personal Capital"), description, website, and package version to clients.
+- `pc auth browser --channel` selects the browser (`auto`, `chrome`, `msedge`, or `chromium`), and `--cdp-url` attaches to one that is already running.
+
+### Changed
+
+- `pc auth browser` uses installed Chrome, then Edge, and falls back to bundled Chromium only when neither is available.
+
+### Fixed
+
+- Browser sign-in no longer fails with correct credentials because Empower rejected the bundled Chromium.
+- Sign-in failures during `pc auth browser` now print redacted diagnostics.
 
 ## [1.0.0] - 2026-12-20
 

@@ -221,7 +221,7 @@ from personal_capital.transport import (
 try:
     __version__ = _pkg_version("personal-capital-py")
 except _PackageNotFoundError:  # pragma: no cover
-    __version__ = "1.0.0"
+    __version__ = "1.1.0"
 
 __all__ = [
     "DEFAULT_BROWSER_PROFILE_DIR",
