@@ -30,6 +30,7 @@ from personal_capital.enums import (
     ConsolidationMode,
     EmptyMappingPolicy,
     EndpointSafety,
+    McpTransport,
     MessageReadStatus,
     MutationPolicy,
     PacingProfile,
@@ -45,6 +46,7 @@ from personal_capital.exceptions import (
     EmpowerError,
     MutationBlockedError,
 )
+from personal_capital.mcp_tailscale import run_over_tailscale
 from personal_capital.pacing import PacingController
 from personal_capital.routes import RouteSpec, lookup_route, normalize_rpc_path, serialize_routes
 from personal_capital.serialization import serialize_model
@@ -1004,10 +1006,22 @@ def build_mcp_arg_parser() -> argparse.ArgumentParser:
         description="Policy-gated MCP server for Empower Personal Dashboard",
     )
     parser.add_argument(
+        "--transport",
+        choices=[t.value for t in McpTransport],
+        default=McpTransport.STDIO.value,
+        help=(
+            "stdio for local clients, or tailscale to publish token-protected HTTPS "
+            "on the public internet with Tailscale Funnel (default: stdio)"
+        ),
+    )
+    parser.add_argument(
         "--mutation-policy",
         choices=[p.value for p in MutationPolicy],
         default=None,
-        help="Maximum mutation policy permitted by MCP write tools (default: dry_run)",
+        help=(
+            "Maximum mutation policy permitted by MCP write tools "
+            "(default: dry_run over stdio, read_only over tailscale)"
+        ),
     )
     parser.add_argument(
         "--session",
@@ -1033,11 +1047,14 @@ def build_mcp_arg_parser() -> argparse.ArgumentParser:
 def resolve_mcp_cli_policy(
     parser: argparse.ArgumentParser,
     cli_policy: str | None,
+    transport: McpTransport = McpTransport.STDIO,
 ) -> MutationPolicy:
     """Resolve and validate `--mutation-policy` or `EMPOWER_MCP_MUTATION_POLICY`."""
     if cli_policy is not None:
         return parse_enum_string(cli_policy, MutationPolicy, field_name="--mutation-policy")
     raw_env = os.environ.get("EMPOWER_MCP_MUTATION_POLICY", "").strip()
+    if not raw_env and transport == McpTransport.TAILSCALE:
+        return MutationPolicy.READ_ONLY
     if not raw_env:
         return MutationPolicy.DRY_RUN
     try:
@@ -1054,14 +1071,23 @@ def main(argv: Sequence[str] | None = None) -> None:
     """CLI entrypoint for `personal-capital-mcp`."""
     parser = build_mcp_arg_parser()
     args = parser.parse_args(argv)
-    resolved_policy = resolve_mcp_cli_policy(parser, args.mutation_policy)
+    transport = McpTransport(str(args.transport))
+    resolved_policy = resolve_mcp_cli_policy(parser, args.mutation_policy, transport)
     server = create_mcp_server(
         max_mutation_policy=resolved_policy,
         session_path=args.session,
         circuit_state_path=args.circuit_file,
         pacing_profile=PacingProfile(str(args.pacing)),
     )
-    server.run()
+    if transport == McpTransport.STDIO:
+        server.run()
+        return
+    try:
+        run_over_tailscale(server)
+    except EmpowerConfigurationError as exc:
+        parser.exit(1, f"{parser.prog}: error: {exc}\n")
+    except KeyboardInterrupt:
+        return
 
 
 if __name__ == "__main__":

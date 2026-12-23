@@ -55,6 +55,6 @@ with EmpowerClient.from_cached_session() as client:
 
 - `EmpowerClient` with typed read and dashboard-write services for accounts, holdings, histories, transactions (including splits and recurring entries), categories, tags, cashflow, budgets, planners, and profile data.
 - `pc` CLI emitting deterministic JSON with exact `Decimal` strings.
-- `personal-capital-mcp` stdio server capped at `dry_run` by default.
+- `personal-capital-mcp` server over stdio (capped at `dry_run` by default) or Tailscale Funnel (`read_only` by default).
 - Offline static SPA route discovery (`pc discover-routes`) over a 311-route catalog (`ROUTE_CATALOG`).
 - PII-scrubbed cassette recording and offline replay (`CassetteStore` and `ReplayTransport`).

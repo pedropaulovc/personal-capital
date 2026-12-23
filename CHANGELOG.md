@@ -4,6 +4,12 @@ All notable changes to `personal-capital` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `personal-capital-mcp --transport tailscale` publishes the MCP server over bearer-token-protected HTTPS with Tailscale Funnel, capped at `read_only` by default.
+
 ## [1.0.0] - 2026-12-20
 
 First stable release of `personal-capital`, packaging the Python library, `pc` CLI, `personal-capital-mcp` server, and offline SPA route scanner.

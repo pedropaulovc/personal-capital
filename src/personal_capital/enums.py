@@ -87,6 +87,13 @@ class UnknownRoutePolicy(StrEnum):
     BLOCK_UNCATALOGED = "block_uncataloged"
 
 
+class McpTransport(StrEnum):
+    """How `personal-capital-mcp` is exposed to MCP clients."""
+
+    STDIO = "stdio"
+    TAILSCALE = "tailscale"
+
+
 class MutationPolicy(StrEnum):
     """Caller-configured write policy enforced by RpcClient."""
 
