@@ -1,6 +1,6 @@
 # MCP server
 
-`personal-capital-mcp` exposes Empower Personal Dashboard operations over stdio using the Model Context Protocol.
+`personal-capital-mcp` exposes Empower Personal Dashboard operations using the Model Context Protocol, over stdio or a Tailscale Funnel URL.
 
 ## Install and run
 
@@ -9,7 +9,25 @@ uv pip install "personal-capital-py[mcp]"
 personal-capital-mcp --mutation-policy dry_run
 ```
 
-The server caps mutations at `dry_run` by default. Pass `--mutation-policy live_write` explicitly to allow dashboard writes. `FORBIDDEN_MONEY_MOVEMENT` routes remain blocked regardless of the configured policy.
+Over stdio, the server caps mutations at `dry_run` by default. Pass `--mutation-policy live_write` explicitly to allow dashboard writes. `FORBIDDEN_MONEY_MOVEMENT` routes remain blocked regardless of the configured policy.
+
+## Remote clients over Tailscale
+
+Clients that connect from the cloud, such as claude.ai custom connectors, cannot launch a stdio server. Publish it over HTTPS instead:
+
+```powershell
+personal-capital-mcp --transport tailscale
+```
+
+This needs the [Tailscale](https://tailscale.com/download) CLI connected to a tailnet with MagicDNS, HTTPS certificates, and [Funnel](https://tailscale.com/kb/1223/funnel) enabled. The command prints the connector URL (`https://<machine>.<tailnet>.ts.net/mcp`) and the path of the token file. Configure the client to send that token as `Authorization: Bearer <token>`.
+
+!!! warning
+    Funnel makes the server reachable from the public internet. Anyone with the token can read your financial data and change your dashboard while the command is running.
+
+- Dashboard writes are live (`live_write`) by default. Pass `--mutation-policy read_only` or `dry_run` to restrict them. Money movement stays blocked.
+- The token is generated on first run in `~/.personal-capital/mcp_token` and reused. To rotate it, delete the file and restart.
+- `discover_spa_routes` is not available, because it reads local file paths chosen by the client.
+- The URL works only while the command is running.
 
 ## What it exposes
 
