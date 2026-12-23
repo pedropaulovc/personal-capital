@@ -191,7 +191,7 @@ class SessionState:
     saved_at_epoch: float = 0.0
 
 
-def _has_insecure_posix_permissions(path: Path) -> bool:
+def has_insecure_posix_permissions(path: Path) -> bool:
     if platform.system() == "Windows":
         return False
     mode = path.stat().st_mode
@@ -249,7 +249,7 @@ class SessionStore:
         try:
             if not self._path.exists():
                 return None
-            if _has_insecure_posix_permissions(self._path):
+            if has_insecure_posix_permissions(self._path):
                 raise EmpowerConfigurationError(
                     f"Refusing to load world/group-readable session file {self._path}. "
                     f"Run `chmod 600 {self._path}`."

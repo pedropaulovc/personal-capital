@@ -613,9 +613,7 @@ def test_session_store_edge_cases_and_recovery_over_bad_file(
     def _always_insecure(_path: Path) -> bool:
         return True
 
-    monkeypatch.setattr(
-        "personal_capital.session._has_insecure_posix_permissions", _always_insecure
-    )
+    monkeypatch.setattr("personal_capital.session.has_insecure_posix_permissions", _always_insecure)
     with pytest.raises(EmpowerConfigurationError, match="world/group-readable"):
         store.load()
     recovered = store.save(SessionState(csrf="recovered-csrf", cookies=()))
