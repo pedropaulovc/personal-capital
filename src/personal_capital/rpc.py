@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
-
-from opentelemetry.trace import Status, StatusCode
 
 from personal_capital._typing import empty_any_dict, is_obj_list, is_str_dict
 from personal_capital.circuit_breaker import CircuitBreaker
@@ -38,6 +37,7 @@ from personal_capital.routes import RouteSpec, lookup_route, normalize_rpc_path
 from personal_capital.telemetry import (
     TelemetryInstruments,
     build_telemetry,
+    record_span_error,
     redact_sensitive,
     redact_text,
 )
@@ -52,6 +52,8 @@ from personal_capital.transport.replay_transport import ReplayTransport
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 _SESSION_ERROR_CODES: frozenset[str] = frozenset({"201", "202", "203"})
 _MIGRATION_ERROR_CODE = "920"
@@ -183,6 +185,8 @@ class RpcClient:
         self._csrf = initial_csrf
         self._last_server_change_id = initial_server_change_id
         self._last_response_origin: ResponseOrigin = ResponseOrigin.LIVE_NETWORK
+        self._session_username = ""
+        self._session_refresher: Callable[[SessionExpiredError], None] | None = None
 
         if pacing is not None:
             self._pacing = pacing
@@ -205,6 +209,41 @@ class RpcClient:
     @property
     def transport(self) -> HttpTransport:
         return self._transport
+
+    @property
+    def telemetry(self) -> TelemetryInstruments:
+        return self._telemetry
+
+    @property
+    def session_username(self) -> str:
+        """Username the server last reported for the authenticated session, if any."""
+        return self._session_username
+
+    def set_session_username(self, username: str) -> None:
+        self._session_username = username
+
+    def set_session_refresher(self, refresher: Callable[[SessionExpiredError], None]) -> None:
+        """Install the hook that signs in again (or raises) when the session has expired."""
+        self._session_refresher = refresher
+
+    def with_session_refresh[T](self, operation: Callable[[], T]) -> T:
+        """Run `operation`, refreshing the session and retrying once if it has expired.
+
+        The retry is safe for mutations: an expired session means the server rejected the call.
+        The hook is detached meanwhile, so nested calls and the sign-in itself cannot recurse.
+        """
+        refresher = self._session_refresher
+        if refresher is None:
+            return operation()
+        self._session_refresher = None
+        try:
+            try:
+                return operation()
+            except SessionExpiredError as exc:
+                refresher(exc)
+            return operation()
+        finally:
+            self._session_refresher = refresher
 
     @property
     def last_response_origin(self) -> ResponseOrigin:
@@ -285,6 +324,22 @@ class RpcClient:
     ) -> RpcEnvelope:
         """Execute an Empower `/api/<service>/<action>` RPC request."""
         route = self.resolve_route(endpoint)
+
+        def _call() -> RpcEnvelope:
+            return self._call_route(route, payload, encoding=encoding, check_mode=check_mode)
+
+        if route.safety == EndpointSafety.AUTH_FLOW:
+            return _call()
+        return self.with_session_refresh(_call)
+
+    def _call_route(
+        self,
+        route: RouteSpec,
+        payload: dict[str, Any] | None,
+        *,
+        encoding: PayloadEncoding,
+        check_mode: EnvelopeCheckMode,
+    ) -> RpcEnvelope:
         wire_payload = self._build_wire_payload(route, payload, encoding=encoding)
         redacted_raw = redact_sensitive(wire_payload)
         redacted_payload: dict[str, Any] = dict(redacted_raw) if is_str_dict(redacted_raw) else {}
@@ -306,6 +361,8 @@ class RpcClient:
         with self._telemetry.tracer.start_as_current_span(
             "pc.rpc.call",
             attributes=span_attrs,
+            record_exception=False,
+            set_status_on_exception=False,
         ) as span:
             response = self._dispatch_post(
                 route=route,
@@ -329,11 +386,7 @@ class RpcClient:
                 ):
                     self._raise_for_failed_header(route, envelope.header)
             except Exception as exc:
-                span.set_status(Status(StatusCode.ERROR, str(exc)))
-                self._telemetry.rpc_requests.add(
-                    1,
-                    attributes={**span_attrs, "pc.outcome": "rpc_error"},
-                )
+                self._record_failure(span, span_attrs, "rpc_error", exc)
                 raise
 
             self._telemetry.rpc_requests.add(1, attributes={**span_attrs, "pc.outcome": "ok"})
@@ -360,6 +413,8 @@ class RpcClient:
         with self._telemetry.tracer.start_as_current_span(
             "pc.rpc.call_raw_json",
             attributes=span_attrs,
+            record_exception=False,
+            set_status_on_exception=False,
         ) as span:
             response = self._dispatch_post(
                 route=route,
@@ -372,11 +427,7 @@ class RpcClient:
             try:
                 decoded = self._decode_raw_json_response(route, response)
             except Exception as exc:
-                span.set_status(Status(StatusCode.ERROR, str(exc)))
-                self._telemetry.rpc_requests.add(
-                    1,
-                    attributes={**span_attrs, "pc.outcome": "rpc_error"},
-                )
+                self._record_failure(span, span_attrs, "rpc_error", exc)
                 raise
 
             self._telemetry.rpc_requests.add(1, attributes={**span_attrs, "pc.outcome": "ok"})
@@ -407,6 +458,8 @@ class RpcClient:
         with self._telemetry.tracer.start_as_current_span(
             "pc.rpc.fetch_landing_page",
             attributes=span_attrs,
+            record_exception=False,
+            set_status_on_exception=False,
         ) as span:
             response = self._dispatch_request(
                 endpoint_label=clean_path,
@@ -417,6 +470,24 @@ class RpcClient:
             )
             self._telemetry.rpc_requests.add(1, attributes={**span_attrs, "pc.outcome": "ok"})
         return response
+
+    def _record_failure(
+        self,
+        span: Any,
+        span_attrs: dict[str, str],
+        outcome: str,
+        exc: Exception,
+    ) -> None:
+        record_span_error(span, exc)
+        attributes = {**span_attrs, "pc.outcome": outcome}
+        self._telemetry.rpc_requests.add(1, attributes=attributes)
+        logger.warning(
+            "rpc %s %s: %s",
+            span_attrs["pc.endpoint"],
+            outcome,
+            redact_text(str(exc)),
+            extra=attributes,
+        )
 
     def _span_attrs(self, route: RouteSpec) -> dict[str, str]:
         return {
@@ -481,39 +552,34 @@ class RpcClient:
                 _live_gate()
                 response = self._transport.send(request)
         except CircuitOpenError as exc:
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
-            self._telemetry.rpc_requests.add(
-                1,
-                attributes={**span_attrs, "pc.outcome": "circuit_open"},
-            )
+            self._record_failure(span, span_attrs, "circuit_open", exc)
             raise
         except CassetteMissError as exc:
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
-            self._telemetry.rpc_requests.add(
-                1,
-                attributes={**span_attrs, "pc.outcome": "cassette_miss"},
-            )
+            self._record_failure(span, span_attrs, "cassette_miss", exc)
             raise
         except Exception as exc:
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
-            self._telemetry.rpc_requests.add(
-                1,
-                attributes={**span_attrs, "pc.outcome": "network_error"},
-            )
+            self._record_failure(span, span_attrs, "network_error", exc)
             raise
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self._telemetry.rpc_duration_ms.record(elapsed_ms, attributes=span_attrs)
         span.set_attribute("http.status_code", response.status_code)
+        logger.info(
+            "rpc %s HTTP %d in %.0f ms",
+            endpoint_label,
+            response.status_code,
+            elapsed_ms,
+            extra={
+                **span_attrs,
+                "http.status_code": response.status_code,
+                "pc.duration_ms": elapsed_ms,
+            },
+        )
 
         try:
             response_inspector(endpoint_label, response)
         except Exception as exc:
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
-            self._telemetry.rpc_requests.add(
-                1,
-                attributes={**span_attrs, "pc.outcome": "circuit_tripped"},
-            )
+            self._record_failure(span, span_attrs, "circuit_tripped", exc)
             raise
 
         self._last_response_origin = response.origin
@@ -644,6 +710,8 @@ class RpcClient:
         header = parse_sp_header(header_dict)
 
         if response_origin != ResponseOrigin.RECORD_CACHE_HIT:
+            if header.username and header.auth_level == "SESSION_AUTHENTICATED":
+                self._session_username = header.username
             if header.csrf and header.csrf != self._csrf:
                 self._csrf = header.csrf
                 self._telemetry.csrf_rotations.add(1, attributes={"pc.endpoint": route.path})

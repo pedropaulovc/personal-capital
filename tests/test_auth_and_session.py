@@ -257,7 +257,11 @@ def test_import_har_params_and_strict_domain_filtering(tmp_path: Path) -> None:
     assert pw_state.cookies[0].value == "pw-sess-123"
 
 
-def test_dotenv_credential_resolution_redacts_repr(tmp_path: Path) -> None:
+def test_dotenv_credential_resolution_redacts_repr(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    for name in ("EMPOWER_USERNAME", "EMPOWER_EMAIL", "EMPOWER_PASSWORD"):
+        monkeypatch.delenv(name, raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text(
         "# comment\nEMPOWER_USERNAME='pedro@example.test'\nEMPOWER_PASSWORD=\"s3cr3t!\"\n",

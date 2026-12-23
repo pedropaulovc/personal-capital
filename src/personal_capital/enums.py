@@ -195,6 +195,13 @@ class SessionPersistence(StrEnum):
     MEMORY = "memory"
 
 
+class SessionRefreshStatus(StrEnum):
+    """Whether an expired saved session may be replaced by an automatic sign-in."""
+
+    ALLOWED = "allowed"
+    BLOCKED = "blocked"
+
+
 class BalanceNature(StrEnum):
     """Financial sign classification of an account."""
 

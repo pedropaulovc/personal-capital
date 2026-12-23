@@ -44,6 +44,7 @@ nav:
   - Python client: python-api.md
   - CLI reference: cli.md
   - MCP server: mcp.md
+  - Telemetry: telemetry.md
   - Safety and cassettes: safety.md
   - API reference: reference.md
   - Changelog: changelog.md

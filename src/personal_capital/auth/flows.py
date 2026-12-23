@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -25,12 +26,14 @@ from personal_capital.enums import (
     PromptPolicy,
     ResponseOrigin,
     SessionPersistence,
+    SessionRefreshStatus,
     UnknownRoutePolicy,
 )
 from personal_capital.exceptions import (
     AccountMigratedError,
     EmpowerAuthError,
     EmpowerConfigurationError,
+    EmpowerRpcError,
     InteractivePromptRequiredError,
     LoginRejectedError,
     SessionExpiredError,
@@ -46,7 +49,7 @@ from personal_capital.session import (
     parse_dotenv_file,
     sanitize_session_cookies,
 )
-from personal_capital.telemetry import redact_sensitive, redact_text
+from personal_capital.telemetry import record_span_error, redact_sensitive, redact_text
 from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_API_BASE_URL,
     DEFAULT_USER_AGENT,
@@ -60,6 +63,8 @@ if TYPE_CHECKING:
 
     from personal_capital.rpc import RpcClient, RpcEnvelope, SpHeader
     from personal_capital.transport.protocol import CookieRecord, HttpTransport
+
+logger = logging.getLogger(__name__)
 
 _AUTHENTICATED_LEVELS: frozenset[str] = frozenset({"SESSION_AUTHENTICATED"})
 _REMEMBERED_LEVELS: frozenset[str] = frozenset({"USER_REMEMBERED", "DEVICE_AUTHORIZED"})
@@ -147,6 +152,13 @@ class SessionHealth:
     username: str | None = None
 
 
+def _is_sign_in_refusal(exc: Exception) -> bool:
+    """Whether the server answered and refused, as opposed to an outage or bot challenge."""
+    if isinstance(exc, EmpowerRpcError):
+        return isinstance(exc.code, int) and 400 <= exc.code < 500
+    return isinstance(exc, EmpowerAuthError)
+
+
 class _SessionDelta(StrEnum):
     WIPED_OR_EMPTY = "wiped_or_empty"
     UNCHANGED = "unchanged"
@@ -226,6 +238,7 @@ class AuthService:
         self._rpc.set_last_server_change_id(state.last_server_change_id)
         self._device_fingerprint = state.device_fingerprint
         self._username_hint = state.username_hint
+        self._rpc.set_session_username("")
         self._last_persisted_session = state
         if self._state.phase == AuthPhase.REJECTED:
             self._state.reset()
@@ -314,6 +327,10 @@ class AuthService:
 
     def persist_if_rotated(self) -> SessionState | None:
         """Persist runtime session state only if live traffic rotated CSRF, cookies, or version."""
+        # Imported sessions start without a username. Refreshing needs it to keep the
+        # remembered-device cookies and to refuse credentials of a different account.
+        if self._rpc.session_username:
+            self._username_hint = self._rpc.session_username
         delta = self._compare_session_baseline()
         if delta in (_SessionDelta.WIPED_OR_EMPTY, _SessionDelta.UNCHANGED):
             return None
@@ -379,24 +396,103 @@ class AuthService:
     def keepalive(self) -> RpcEnvelope:
         """Extend the server-side session inactivity timer via `/login/keepalive`."""
         try:
-            env = self._rpc.call("/login/keepalive")
+            env = self._rpc.with_session_refresh(self._send_keepalive)
         except (SessionExpiredError, AccountMigratedError):
             self._rpc.set_csrf("")
             self._expire_or_reset_state()
             raise
-        if env.header.auth_level not in _AUTHENTICATED_LEVELS:
-            self._rpc.set_csrf("")
-            self._expire_or_reset_state()
-            raise SessionExpiredError(
-                f"/login/keepalive returned non-authenticated authLevel={env.header.auth_level!r}.",
-                endpoint="/login/keepalive",
-            )
         if self._state.phase == AuthPhase.REJECTED:
             self._state.reset()
         if self._state.phase != AuthPhase.SESSION_AUTHENTICATED:
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
         self.persist_current_session()
         return env
+
+    def _send_keepalive(self) -> RpcEnvelope:
+        env = self._rpc.call("/login/keepalive")
+        if env.header.auth_level not in _AUTHENTICATED_LEVELS:
+            raise SessionExpiredError(
+                f"/login/keepalive returned non-authenticated authLevel={env.header.auth_level!r}.",
+                endpoint="/login/keepalive",
+            )
+        return env
+
+    def enable_session_refresh(
+        self,
+        credentials: Credentials | None,
+        *,
+        prompt_policy: PromptPolicy = PromptPolicy.NON_INTERACTIVE,
+    ) -> None:
+        """Sign in again with `credentials` when a call fails because the session expired.
+
+        A refused sign-in is recorded in the session store and not repeated until a new session
+        is saved, so repeated calls cannot lock the account.
+        """
+
+        def _refresh(expired: SessionExpiredError) -> None:
+            self._refresh_session(credentials, prompt_policy, expired)
+
+        self._rpc.set_session_refresher(_refresh)
+
+    def _refresh_session(
+        self,
+        credentials: Credentials | None,
+        prompt_policy: PromptPolicy,
+        expired: SessionExpiredError,
+    ) -> None:
+        telemetry = self._rpc.telemetry
+        with telemetry.tracer.start_as_current_span(
+            "pc.session.refresh",
+            attributes={"pc.endpoint": expired.endpoint},
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                self._sign_in_again(credentials, prompt_policy, expired)
+            except Exception as exc:
+                record_span_error(span, exc)
+                telemetry.session_refreshes.add(1, attributes={"pc.outcome": "failed"})
+                logger.warning("session refresh failed: %s", redact_text(str(exc)))
+                raise
+            telemetry.session_refreshes.add(1, attributes={"pc.outcome": "ok"})
+            logger.info("session refreshed after it expired on %s", expired.endpoint)
+
+    def _sign_in_again(
+        self,
+        credentials: Credentials | None,
+        prompt_policy: PromptPolicy,
+        expired: SessionExpiredError,
+    ) -> None:
+        def _failure(reason: str) -> SessionExpiredError:
+            return SessionExpiredError(
+                f"{expired} Automatic sign-in failed: {reason} "
+                "Run `pc auth browser` or `pc auth login`.",
+                endpoint=expired.endpoint,
+                code=expired.code,
+            )
+
+        if credentials is None:
+            raise _failure("EMPOWER_USERNAME and EMPOWER_PASSWORD are not set.")
+        cached = self._store.load_or_none_on_invalid()
+        if cached is None:
+            raise _failure("the saved session was removed.")
+        if cached.refresh_status == SessionRefreshStatus.BLOCKED:
+            raise _failure("an earlier attempt for this session was refused.")
+        saved_user = cached.username_hint.strip().lower()
+        if saved_user and saved_user != credentials.username.strip().lower():
+            raise _failure("EMPOWER_USERNAME is not the account of the saved session.")
+
+        try:
+            self.authenticate(credentials, prompt_policy=prompt_policy)
+        except Exception as exc:
+            # A half-finished sign-in must not be persisted over the saved session.
+            self._clear_runtime_auth_artifacts()
+            if not _is_sign_in_refusal(exc):
+                raise
+            # Another process may have saved a working session meanwhile.
+            if self._store.load_or_none_on_invalid() == cached:
+                self._store.save(replace(cached, refresh_status=SessionRefreshStatus.BLOCKED))
+            raise _failure(redact_text(str(exc))) from exc
 
     def authenticate(
         self,
@@ -474,6 +570,7 @@ class AuthService:
     def _clear_runtime_auth_artifacts(self) -> None:
         self._rpc.transport.clear_cookies()
         self._rpc.set_csrf("")
+        self._rpc.set_session_username("")
         self._rpc.set_last_server_change_id(-1)
 
     def _import_persistent_cookies(

@@ -110,6 +110,20 @@ def redact_sensitive(payload: Any, *, _parent_key: str = "") -> Any:
     return payload
 
 
+def record_span_error(span: trace.Span, exc: BaseException) -> None:
+    """Mark `span` failed with a redacted message.
+
+    Open spans with `record_exception=False, set_status_on_exception=False`: the OpenTelemetry
+    defaults would attach the raw exception text and chained traceback.
+    """
+    message = redact_text(str(exc))
+    span.add_event(
+        "exception",
+        {"exception.type": type(exc).__qualname__, "exception.message": message},
+    )
+    span.set_status(trace.Status(trace.StatusCode.ERROR, message))
+
+
 @dataclass(frozen=True, slots=True)
 class TelemetryInstruments:
     """OpenTelemetry tracer and metric instruments for personal_capital."""
@@ -120,6 +134,9 @@ class TelemetryInstruments:
     pacing_wait_ms: metrics.Histogram
     circuit_trips: metrics.Counter
     csrf_rotations: metrics.Counter
+    session_refreshes: metrics.Counter
+    tool_calls: metrics.Counter
+    tool_duration_ms: metrics.Histogram
 
 
 def build_telemetry(
@@ -156,5 +173,20 @@ def build_telemetry(
             "pc.csrf.rotations",
             unit="{rotation}",
             description="Count of server-initiated spHeader CSRF rotations",
+        ),
+        session_refreshes=meter.create_counter(
+            "pc.session.refreshes",
+            unit="{refresh}",
+            description="Count of automatic sign-ins after an expired session",
+        ),
+        tool_calls=meter.create_counter(
+            "pc.mcp.tool_calls",
+            unit="{call}",
+            description="Count of MCP tool calls",
+        ),
+        tool_duration_ms=meter.create_histogram(
+            "pc.mcp.tool_duration_ms",
+            unit="ms",
+            description="Duration of MCP tool calls, including pacing delays",
         ),
     )

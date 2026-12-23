@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import is_obj_list, is_str_dict
 from personal_capital.circuit_breaker import write_private_atomic
-from personal_capital.enums import CookieSecurity, SessionPersistence
+from personal_capital.enums import CookieSecurity, SessionPersistence, SessionRefreshStatus
 from personal_capital.exceptions import EmpowerConfigurationError
 from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_API_BASE_URL,
@@ -189,6 +189,7 @@ class SessionState:
     user_agent: str = DEFAULT_USER_AGENT
     username_hint: str = ""
     saved_at_epoch: float = 0.0
+    refresh_status: SessionRefreshStatus = SessionRefreshStatus.ALLOWED
 
 
 def has_insecure_posix_permissions(path: Path) -> bool:
@@ -336,6 +337,11 @@ class SessionStore:
             user_agent=user_agent or DEFAULT_USER_AGENT,
             username_hint=_opt_str(decoded.get("username_hint")),
             saved_at_epoch=saved_at,
+            refresh_status=(
+                SessionRefreshStatus.BLOCKED
+                if decoded.get("refresh_status") == SessionRefreshStatus.BLOCKED.value
+                else SessionRefreshStatus.ALLOWED
+            ),
         )
 
     def load_or_none_on_invalid(self) -> SessionState | None:
@@ -379,6 +385,7 @@ class SessionStore:
             user_agent=state.user_agent or DEFAULT_USER_AGENT,
             username_hint=state.username_hint,
             saved_at_epoch=saved_at,
+            refresh_status=state.refresh_status,
         )
         if self._persistence == SessionPersistence.MEMORY:
             self._memory_state = normalized
@@ -393,6 +400,7 @@ class SessionStore:
             "user_agent": normalized.user_agent,
             "username_hint": normalized.username_hint,
             "saved_at_epoch": normalized.saved_at_epoch,
+            "refresh_status": normalized.refresh_status.value,
             "cookies": [
                 {
                     "name": c.name,
