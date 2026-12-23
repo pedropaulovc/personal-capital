@@ -49,6 +49,7 @@ def test_remote_app_requires_token_and_host_and_hides_local_tools(tmp_path: Path
         assert _post(client, {}).status_code == 401
         assert _post(client, {"Authorization": f"Bearer {TOKEN}x"}).status_code == 401
         assert _post(client, good | {"Host": "evil.example"}).status_code == 421
+        assert _post(client, good | {"Host": f"{HOST}:443"}).status_code == 200
         listed = _post(client, good)
         lowercase = _post(client, {"Authorization": f"bearer {TOKEN}"})
     assert lowercase.status_code == 200

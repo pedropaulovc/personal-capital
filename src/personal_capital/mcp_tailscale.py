@@ -70,7 +70,7 @@ def build_remote_app(server: MCPServer[Any], *, hostname: str, token: str) -> As
     inner: Any = server.streamable_http_app(
         streamable_http_path=MCP_PATH,
         stateless_http=True,
-        transport_security=TransportSecuritySettings(allowed_hosts=[hostname]),
+        transport_security=TransportSecuritySettings(allowed_hosts=[hostname, f"{hostname}:443"]),
     )
     expected = token.encode()
 
