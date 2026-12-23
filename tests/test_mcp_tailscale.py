@@ -68,8 +68,8 @@ def test_default_policy_depends_on_transport(monkeypatch: pytest.MonkeyPatch) ->
     assert parser.parse_args([]).transport == "stdio"
     assert resolve_mcp_cli_policy(parser, None) == MutationPolicy.DRY_RUN
     remote = McpTransport.TAILSCALE
-    assert resolve_mcp_cli_policy(parser, None, remote) == MutationPolicy.READ_ONLY
-    assert resolve_mcp_cli_policy(parser, "live_write", remote) == MutationPolicy.LIVE_WRITE
+    assert resolve_mcp_cli_policy(parser, None, remote) == MutationPolicy.LIVE_WRITE
+    assert resolve_mcp_cli_policy(parser, "read_only", remote) == MutationPolicy.READ_ONLY
 
 
 @pytest.mark.parametrize(

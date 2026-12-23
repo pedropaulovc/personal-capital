@@ -1020,7 +1020,7 @@ def build_mcp_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Maximum mutation policy permitted by MCP write tools "
-            "(default: dry_run over stdio, read_only over tailscale)"
+            "(default: dry_run over stdio, live_write over tailscale)"
         ),
     )
     parser.add_argument(
@@ -1054,7 +1054,7 @@ def resolve_mcp_cli_policy(
         return parse_enum_string(cli_policy, MutationPolicy, field_name="--mutation-policy")
     raw_env = os.environ.get("EMPOWER_MCP_MUTATION_POLICY", "").strip()
     if not raw_env and transport == McpTransport.TAILSCALE:
-        return MutationPolicy.READ_ONLY
+        return MutationPolicy.LIVE_WRITE
     if not raw_env:
         return MutationPolicy.DRY_RUN
     try:

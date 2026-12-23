@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `personal-capital-mcp --transport tailscale` publishes the MCP server over bearer-token-protected HTTPS with Tailscale Funnel, capped at `read_only` by default.
+- `personal-capital-mcp --transport tailscale` publishes the MCP server over bearer-token-protected HTTPS with Tailscale Funnel, with `live_write` as its default mutation policy.
 
 ## [1.0.0] - 2026-12-20
 
