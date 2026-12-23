@@ -28,6 +28,7 @@ This needs the [Tailscale](https://tailscale.com/download) CLI connected to a ta
 - The token is generated on first run in `~/.personal-capital/mcp_token` and reused. To rotate it, delete the file and restart.
 - `discover_spa_routes` is not available, because it reads local file paths chosen by the client.
 - The URL works only while the command is running.
+- The server identifies itself as "Personal Capital", but claude.ai names custom connectors after the URL. Set the name yourself when you add the connector.
 
 ## What it exposes
 

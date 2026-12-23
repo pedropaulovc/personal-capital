@@ -209,8 +209,19 @@ def create_mcp_server(
         raise EmpowerConfigurationError(
             "PacingProfile.OFF is forbidden for live Empower MCP sessions."
         )
+    from personal_capital import __version__
+
     mcp_cls, tool_error_cls = _load_mcp_classes()
-    server: MCPServer[Any] = mcp_cls("personal-capital")
+    server: MCPServer[Any] = mcp_cls(
+        "personal-capital",
+        title="Personal Capital",
+        description=(
+            "Accounts, holdings, transactions, budgets, and planning data "
+            "from Empower Personal Dashboard."
+        ),
+        website_url="https://github.com/pedropaulovc/personal-capital",
+        version=__version__,
+    )
 
     shared_telemetry = build_telemetry()
     effective_profile = (
