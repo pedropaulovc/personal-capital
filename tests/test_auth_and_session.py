@@ -836,9 +836,33 @@ def _query_session_reply(auth_level: str, **header: Any) -> dict[str, Any]:
     return {"statusCode": 200, "headers": {}, "text": json.dumps(body), "url": ""}
 
 
+class _FakeCdpSession:
+    """Delivers Chrome's network events for the session check to its handlers."""
+
+    def __init__(self) -> None:
+        self._handlers: dict[str, Any] = {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self._handlers[event] = handler
+
+    def send(self, method: str) -> None:
+        return None
+
+    def detach(self) -> None:
+        self._handlers.clear()
+
+    def deliver(self, url: str, status: int, headers: dict[str, str]) -> None:
+        reply_event = self._handlers["Network.responseReceivedExtraInfo"]
+        # Chrome also reports replies to requests made before the session was attached.
+        reply_event({"requestId": "other", "statusCode": 403, "headers": {}})
+        self._handlers["Network.requestWillBeSent"]({"requestId": "1", "request": {"url": url}})
+        reply_event({"requestId": "1", "statusCode": status, "headers": headers})
+
+
 def _install_dashboard_browser(monkeypatch: MonkeyPatch, replies: list[Any]) -> list[Any]:
     """Fake a browser on /dashboard answering querySession with `replies`, last one repeating."""
     requests: list[Any] = []
+    sessions: list[_FakeCdpSession] = []
 
     class _Page:
         url = "https://ira.empower-retirement.com/dashboard/"
@@ -853,6 +877,9 @@ def _install_dashboard_browser(monkeypatch: MonkeyPatch, replies: list[Any]) -> 
             reply = replies.pop(0) if len(replies) > 1 else replies[0]
             if isinstance(reply, Exception):
                 raise reply
+            sessions[-1].deliver(args["url"], reply["statusCode"], reply["headers"])
+            if reply["statusCode"] != 200:  # a block page has no CORS headers
+                raise RuntimeError("TypeError: Failed to fetch")
             return reply
 
         def wait_for_timeout(self, ms: int) -> None:
@@ -860,6 +887,13 @@ def _install_dashboard_browser(monkeypatch: MonkeyPatch, replies: list[Any]) -> 
 
     class _Ctx:
         pages: ClassVar[list[_Page]] = [_Page()]
+
+        def on(self, event: str, handler: Any) -> None:
+            return None
+
+        def new_cdp_session(self, page: Any) -> _FakeCdpSession:
+            sessions.append(_FakeCdpSession())
+            return sessions[-1]
 
         def cookies(self) -> list[dict[str, Any]]:
             return [
@@ -898,7 +932,7 @@ def test_browser_bootstrap_waits_until_empower_reports_signed_in(
         [
             _query_session_reply("NONE"),
             RuntimeError("Execution context was destroyed by a navigation"),
-            _query_session_reply("USER_REMEMBERED"),
+            _query_session_reply("USER_REMEMBERED", csrf="rotated-csrf"),
             _query_session_reply(
                 "SESSION_AUTHENTICATED", csrf="signed-in-csrf", username="me@example.com"
             ),
@@ -910,88 +944,85 @@ def test_browser_bootstrap_waits_until_empower_reports_signed_in(
     assert len(requests) == 4
     assert requests[0]["url"] == "https://pc-api.empower-retirement.com/api/login/querySession"
     assert "csrf=pre-login-csrf" in requests[0]["body"]
+    assert "csrf=rotated-csrf" in requests[3]["body"]
 
 
-@pytest.mark.parametrize(
-    ("reply", "message", "timeout", "max_requests"),
-    [
-        (_query_session_reply("NONE"), "authLevel=NONE", "0.1", 100),
-        ({"statusCode": 403, "headers": {}, "text": "<html>"}, "HTTP 403", "5", 1),
-    ],
-)
-def test_browser_sign_in_failure_keeps_saved_session_and_open_circuit(
-    tmp_path: Path,
-    capsys: CaptureFixture[str],
-    monkeypatch: MonkeyPatch,
-    reply: dict[str, Any],
-    message: str,
-    timeout: str,
-    max_requests: int,
+def _run_browser_sign_in(tmp_path: Path, *extra: str) -> int:
+    return cli_main(
+        [
+            "--session",
+            str(tmp_path / "session.json"),
+            "--circuit-file",
+            str(tmp_path / "circuit.json"),
+            "auth",
+            "browser",
+            "--profile-dir",
+            str(tmp_path / "profile"),
+            *extra,
+        ]
+    )
+
+
+def test_browser_sign_in_timeout_keeps_saved_session(
+    tmp_path: Path, capsys: CaptureFixture[str], monkeypatch: MonkeyPatch
 ) -> None:
-    requests = _install_dashboard_browser(monkeypatch, [reply])
+    _install_dashboard_browser(monkeypatch, [_query_session_reply("NONE")])
     session = tmp_path / "session.json"
     session.write_text("previous session", encoding="utf-8")
-    circuit = tmp_path / "circuit.json"
-    CircuitBreaker(state_path=circuit).trip(
-        reason=CircuitTripReason.CLOUDFLARE_CHALLENGE,
-        endpoint="/login/querySession",
-        cooldown_seconds=900,
-    )
-    rc = cli_main(
-        [
-            "--session",
-            str(session),
-            "--circuit-file",
-            str(circuit),
-            "auth",
-            "browser",
-            "--profile-dir",
-            str(tmp_path / "p"),
-            "--timeout",
-            timeout,
-        ]
-    )
-    assert rc != 0
-    assert message in capsys.readouterr().err
+    assert _run_browser_sign_in(tmp_path, "--timeout", "0.1") != 0
+    assert "authLevel=NONE" in capsys.readouterr().err
     assert session.read_text(encoding="utf-8") == "previous session"
-    assert CircuitBreaker(state_path=circuit).snapshot().state == CircuitState.OPEN
-    assert 1 <= len(requests) <= max_requests
 
 
 @pytest.mark.parametrize(
-    ("reason", "expected"),
+    ("status", "headers", "reason"),
     [
-        (CircuitTripReason.CLOUDFLARE_CHALLENGE, CircuitState.CLOSED),
-        (CircuitTripReason.HTTP_RATE_LIMITED, CircuitState.OPEN),
+        (403, {}, CircuitTripReason.HTTP_FORBIDDEN),
+        (403, {"cf-mitigated": "challenge"}, CircuitTripReason.CLOUDFLARE_CHALLENGE),
+        (429, {"retry-after": "600"}, CircuitTripReason.HTTP_RATE_LIMITED),
     ],
 )
-def test_browser_sign_in_clears_challenge_but_not_rate_limit(
+def test_blocked_browser_session_check_stops_and_opens_circuit(
     tmp_path: Path,
-    capsys: CaptureFixture[str],
+    monkeypatch: MonkeyPatch,
+    status: int,
+    headers: dict[str, str],
+    reason: CircuitTripReason,
+) -> None:
+    blocked = {"statusCode": status, "headers": headers}
+    requests = _install_dashboard_browser(monkeypatch, [blocked])
+    assert _run_browser_sign_in(tmp_path, "--timeout", "5") != 0
+    snapshot = CircuitBreaker(state_path=tmp_path / "circuit.json").snapshot()
+    assert (snapshot.state, snapshot.reason) == (CircuitState.OPEN, reason)
+    assert len(requests) == 1
+    assert not (tmp_path / "session.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_requests", "expected_state"),
+    [
+        (CircuitTripReason.CLOUDFLARE_CHALLENGE, 1, CircuitState.CLOSED),
+        (CircuitTripReason.HTTP_RATE_LIMITED, 0, CircuitState.OPEN),
+    ],
+)
+def test_browser_sign_in_ends_a_challenge_but_waits_out_a_rate_limit(
+    tmp_path: Path,
     monkeypatch: MonkeyPatch,
     reason: CircuitTripReason,
-    expected: CircuitState,
+    expected_requests: int,
+    expected_state: CircuitState,
 ) -> None:
-    _install_dashboard_browser(monkeypatch, [_query_session_reply("SESSION_AUTHENTICATED")])
+    requests = _install_dashboard_browser(
+        monkeypatch, [_query_session_reply("SESSION_AUTHENTICATED")]
+    )
     circuit = tmp_path / "circuit.json"
     CircuitBreaker(state_path=circuit).trip(
-        reason=reason, endpoint="/login/querySession", cooldown_seconds=900
+        reason=reason, endpoint="/accounts", cooldown_seconds=900
     )
-    rc = cli_main(
-        [
-            "--session",
-            str(tmp_path / "s.json"),
-            "--circuit-file",
-            str(circuit),
-            "auth",
-            "browser",
-            "--profile-dir",
-            str(tmp_path / "p"),
-        ]
-    )
-    assert rc == 0
-    assert json.loads(capsys.readouterr().out)["circuit_state"] == expected.value
-    assert CircuitBreaker(state_path=circuit).snapshot().state == expected
+    rc = _run_browser_sign_in(tmp_path)
+    assert (rc == 0) == (expected_state == CircuitState.CLOSED)
+    assert len(requests) == expected_requests
+    assert CircuitBreaker(state_path=circuit).snapshot().state == expected_state
 
 
 def test_headed_playwright_bootstrap_and_cli_subcommands(
@@ -1024,6 +1055,9 @@ def test_headed_playwright_bootstrap_and_cli_subcommands(
             self.pages = [_FakePage()]
             self.closed = False
             self.response_listeners: list[Any] = []
+
+        def new_cdp_session(self, page: Any) -> _FakeCdpSession:
+            return _FakeCdpSession()
 
         def on(self, event: str, handler: Any) -> None:
             if event == "response":
@@ -1715,6 +1749,9 @@ def test_headed_playwright_channel_fallback_cdp_attach_and_auth_diagnostics(
             self.pages = pages if pages is not None else [_FakePage("about:blank")]
             self.closed = False
             self.listeners: list[Any] = []
+
+        def new_cdp_session(self, page: Any) -> _FakeCdpSession:
+            return _FakeCdpSession()
 
         def on(self, event: str, fn: Any) -> None:
             if event == "response":

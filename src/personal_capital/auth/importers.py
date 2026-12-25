@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from personal_capital._typing import is_obj_list, is_str_dict
+from personal_capital.circuit_breaker import CircuitBreaker
 from personal_capital.enums import (
     BrowserChannel,
     ContextOwnership,
@@ -27,7 +28,7 @@ from personal_capital.enums import (
     HeaderStatus,
     UnknownRoutePolicy,
 )
-from personal_capital.exceptions import EmpowerAuthError, EmpowerConfigurationError
+from personal_capital.exceptions import EmpowerAuthError, EmpowerConfigurationError, EmpowerError
 from personal_capital.routes import lookup_route, normalize_rpc_path
 from personal_capital.rpc import AUTHENTICATED_LEVELS, SpHeader, parse_sp_header
 from personal_capital.session import (
@@ -46,11 +47,12 @@ from personal_capital.transport.playwright_transport import (
     IN_PAGE_FETCH_JS,
     launch_headed_chromium_persistent_context,
 )
-from personal_capital.transport.protocol import CookieRecord, encode_form_urlencoded
+from personal_capital.transport.protocol import CookieRecord, HttpResponse, encode_form_urlencoded
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+_SESSION_CHECK_ENDPOINT = "/login/querySession"
 # Spaced out because Empower's bot detection counts requests made while sign-in is pending.
 _SESSION_CHECK_INTERVAL_S = 5.0
 _SESSION_CHECK_TIMEOUT_MS = 10_000
@@ -1094,34 +1096,60 @@ def _read_page_csrf(page: Any) -> str:
     return ""
 
 
-def _query_session_in_page(page: Any, *, csrf: str, base_url: str) -> SpHeader | None:
+def _query_session_in_page(
+    ctx: Any,
+    page: Any,
+    *,
+    csrf: str,
+    base_url: str,
+    breaker: CircuitBreaker,
+) -> SpHeader | None:
     """Ask Empower from inside the page whether its session is signed in.
 
-    Returns None when the page navigated away or the reply is not an RPC envelope. Raises when
-    Empower blocks the request, because repeating a blocked request makes the block worse.
+    Returns None when the page navigated away or could not read an RPC envelope. Trips `breaker`
+    and raises when Empower blocks the request.
     """
-    try:
-        result: Any = page.evaluate(
-            IN_PAGE_FETCH_JS,
-            {
-                "url": f"{base_url}/api/login/querySession",
-                "method": "POST",
-                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
-                "body": encode_form_urlencoded(
-                    {"csrf": csrf, "apiClient": "WEB", "lastServerChangeId": "-1"}
-                ),
-                "credentialsMode": "include",
-                "timeoutMs": _SESSION_CHECK_TIMEOUT_MS,
-            },
-        )
-    except Exception:
+    url = f"{base_url}/api{_SESSION_CHECK_ENDPOINT}"
+    request_ids: set[str] = set()
+    replies: list[HttpResponse] = []
+
+    def _on_request(event: dict[str, Any]) -> None:
+        if event["request"]["url"] == url:
+            request_ids.add(event["requestId"])
+
+    def _on_reply(event: dict[str, Any]) -> None:
+        if event["requestId"] in request_ids:
+            replies.append(HttpResponse(event["statusCode"], event["headers"], text="", url=url))
+
+    # The API is on another origin and a block page has no CORS headers, so `fetch` and
+    # Playwright's own events report only a network error. This CDP event has the real status.
+    result: Any = None
+    with contextlib.suppress(Exception):
+        cdp: Any = ctx.new_cdp_session(page)
+        try:
+            cdp.on("Network.requestWillBeSent", _on_request)
+            cdp.on("Network.responseReceivedExtraInfo", _on_reply)
+            cdp.send("Network.enable")
+            result = page.evaluate(
+                IN_PAGE_FETCH_JS,
+                {
+                    "url": url,
+                    "method": "POST",
+                    "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                    "body": encode_form_urlencoded(
+                        {"csrf": csrf, "apiClient": "WEB", "lastServerChangeId": "-1"}
+                    ),
+                    "credentialsMode": "include",
+                    "timeoutMs": _SESSION_CHECK_TIMEOUT_MS,
+                },
+            )
+        finally:
+            cdp.detach()
+
+    for reply in replies:
+        breaker.inspect_html_response(_SESSION_CHECK_ENDPOINT, reply)
+    if result is None:
         return None
-    status = int(result["statusCode"])
-    if status in (403, 429) or result["headers"].get("cf-mitigated"):
-        raise EmpowerAuthError(
-            f"Empower blocked the browser session check (HTTP {status}). "
-            "Wait before signing in again."
-        )
     decoded = _parse_json_object(str(result["text"]))
     raw_header = decoded.get("spHeader") if decoded is not None else None
     return parse_sp_header(raw_header) if is_str_dict(raw_header) else None
@@ -1134,11 +1162,12 @@ def bootstrap_session_via_headed_playwright(
     timeout_seconds: float = 300.0,
     channel: BrowserChannel | str | None = None,
     cdp_url: str | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
 ) -> SessionState:
     """Open a headed browser (or attach via CDP), wait for sign-in, and capture the session.
 
     `/dashboard` serves a CSRF token before sign-in completes, so the session is captured only
-    after Empower reports it as authenticated.
+    after Empower reports it as authenticated. A blocked check trips `circuit_breaker` and stops.
     """
     import importlib
 
@@ -1185,9 +1214,11 @@ def bootstrap_session_via_headed_playwright(
                 )
             )
 
+            breaker = circuit_breaker or CircuitBreaker()
             deadline = time.monotonic() + timeout_seconds
             next_check = 0.0
-            last_auth_level = ""
+            last_reply = ""
+            rotated_csrf: dict[str, str] = {}
             signed_in: SpHeader | None = None
             csrf = ""
             final_url = ""
@@ -1203,12 +1234,15 @@ def bootstrap_session_via_headed_playwright(
                     current_url = str(getattr(cand_page, "url", "") or "")
                     if not is_dashboard_url(current_url):
                         continue
-                    csrf = _read_page_csrf(cand_page)
-                    if not csrf:
+                    page_csrf = _read_page_csrf(cand_page)
+                    if not page_csrf:
                         continue
+                    csrf = rotated_csrf.get(page_csrf, page_csrf)
                     next_check = time.monotonic() + _SESSION_CHECK_INTERVAL_S
                     header = _query_session_in_page(
+                        handle.ctx,
                         cand_page,
+                        breaker=breaker,
                         csrf=csrf,
                         base_url=_derive_base_url_from_cookies(
                             _filter_playwright_cookies(list(handle.ctx.cookies())),
@@ -1217,7 +1251,8 @@ def bootstrap_session_via_headed_playwright(
                     )
                     if header is None:
                         continue
-                    last_auth_level = header.auth_level or "NONE"
+                    rotated_csrf[page_csrf] = header.csrf or csrf
+                    last_reply = f"{header.status.value}, authLevel={header.auth_level or 'NONE'}"
                     if (
                         header.status == HeaderStatus.SUCCESS
                         and header.auth_level in AUTHENTICATED_LEVELS
@@ -1236,9 +1271,9 @@ def bootstrap_session_via_headed_playwright(
                         time.sleep(wait_s)
 
             if signed_in is None:
-                level_note = f" (last authLevel={last_auth_level})" if last_auth_level else ""
+                reply_note = f" (last reply: {last_reply})" if last_reply else ""
                 raise EmpowerAuthError(
-                    f"Timed out waiting for Empower to confirm the browser sign-in{level_note}. "
+                    f"Timed out waiting for Empower to confirm the browser sign-in{reply_note}. "
                     "No session was saved."
                 )
 
@@ -1262,7 +1297,7 @@ def bootstrap_session_via_headed_playwright(
                 username_hint=signed_in.username or "",
                 saved_at_epoch=time.time(),
             )
-        except (EmpowerAuthError, EmpowerConfigurationError):
+        except EmpowerError:
             raise
         except Exception as exc:
             raise EmpowerAuthError(f"Headed Playwright session bootstrap failed: {exc}") from exc
