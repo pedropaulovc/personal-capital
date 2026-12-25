@@ -74,6 +74,9 @@ class SpError:
     raw: dict[str, Any] = field(default_factory=empty_any_dict)
 
 
+AUTHENTICATED_LEVELS: frozenset[str] = frozenset({"SESSION_AUTHENTICATED"})
+
+
 @dataclass(frozen=True, slots=True)
 class SpHeader:
     """Parsed Empower RPC response header envelope."""

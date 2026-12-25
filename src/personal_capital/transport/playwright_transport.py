@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-_IN_PAGE_FETCH_JS = """
+IN_PAGE_FETCH_JS = """
 async (args) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), args.timeoutMs);
@@ -344,7 +344,7 @@ class PlaywrightFetchTransport:
         try:
             credentials_mode = _resolve_fetch_credentials_mode(page.context, request)
             result: Any = page.evaluate(
-                _IN_PAGE_FETCH_JS,
+                IN_PAGE_FETCH_JS,
                 {
                     "url": request.url,
                     "method": request.method.value,

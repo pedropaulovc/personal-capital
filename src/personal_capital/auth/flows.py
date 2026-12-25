@@ -40,6 +40,7 @@ from personal_capital.exceptions import (
     TwoFactorRequiredError,
 )
 from personal_capital.routes import lookup_route
+from personal_capital.rpc import AUTHENTICATED_LEVELS
 from personal_capital.session import (
     ALLOWED_BASE_URLS,
     SessionState,
@@ -66,7 +67,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_AUTHENTICATED_LEVELS: frozenset[str] = frozenset({"SESSION_AUTHENTICATED"})
 _REMEMBERED_LEVELS: frozenset[str] = frozenset({"USER_REMEMBERED", "DEVICE_AUTHORIZED"})
 
 
@@ -379,7 +379,7 @@ class AuthService:
 
         if (
             env.header.status != HeaderStatus.SUCCESS
-            or env.header.auth_level not in _AUTHENTICATED_LEVELS
+            or env.header.auth_level not in AUTHENTICATED_LEVELS
         ):
             self._rpc.set_csrf("")
             self._expire_or_reset_state()
@@ -423,7 +423,7 @@ class AuthService:
 
     def _send_keepalive(self) -> RpcEnvelope:
         env = self._rpc.call("/login/keepalive")
-        if env.header.auth_level not in _AUTHENTICATED_LEVELS:
+        if env.header.auth_level not in AUTHENTICATED_LEVELS:
             raise SessionExpiredError(
                 f"/login/keepalive returned non-authenticated authLevel={env.header.auth_level!r}.",
                 endpoint="/login/keepalive",
@@ -711,7 +711,7 @@ class AuthService:
             )
             if (
                 sms_env.header.status != HeaderStatus.SUCCESS
-                or sms_env.header.auth_level not in _AUTHENTICATED_LEVELS
+                or sms_env.header.auth_level not in AUTHENTICATED_LEVELS
             ):
                 self._state.transition(AuthPhase.REJECTED)
                 msg = redact_text(
@@ -781,7 +781,7 @@ class AuthService:
             check_mode=EnvelopeCheckMode.RETURN_ENVELOPE,
         )
         if token_env.header.status == HeaderStatus.SUCCESS:
-            if token_env.header.auth_level in _AUTHENTICATED_LEVELS:
+            if token_env.header.auth_level in AUTHENTICATED_LEVELS:
                 self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
                 return
             if token_env.header.auth_level not in (None, "NONE") and self._rpc.csrf:
@@ -857,7 +857,7 @@ class AuthService:
             self._raise_legacy_rejection(id_env.header)
 
         self._state.transition(AuthPhase.USER_IDENTIFIED)
-        if id_env.header.auth_level in _AUTHENTICATED_LEVELS:
+        if id_env.header.auth_level in AUTHENTICATED_LEVELS:
             self._state.transition(AuthPhase.SESSION_AUTHENTICATED)
             return
 
@@ -886,7 +886,7 @@ class AuthService:
             self._state.transition(AuthPhase.REJECTED)
             self._raise_legacy_rejection(pw_env.header)
 
-        if pw_env.header.auth_level not in _AUTHENTICATED_LEVELS:
+        if pw_env.header.auth_level not in AUTHENTICATED_LEVELS:
             if (
                 self._state.phase == AuthPhase.MFA_VERIFIED
                 or pw_env.header.auth_level in (None, "NONE")

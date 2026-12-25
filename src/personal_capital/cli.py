@@ -35,6 +35,7 @@ from personal_capital.enums import (
     CashflowDirection,
     CassetteMode,
     CategoryKind,
+    CircuitTripReason,
     ConsolidationMode,
     MessageReadStatus,
     MutationPolicy,
@@ -905,19 +906,27 @@ def _handle_auth(
             )
         profile_dir = args.profile_dir.expanduser() if args.profile_dir is not None else None
         channel = BrowserChannel(str(args.channel)) if args.channel is not None else None
+        breaker = CircuitBreaker(state_path=circuit_path, telemetry=build_telemetry())
+        # Signing in by hand is how a challenge gets solved, but it does not lift a rate limit.
+        if breaker.snapshot().reason == CircuitTripReason.HTTP_RATE_LIMITED:
+            breaker.before_request("/login/querySession")
         captured = bootstrap_session_via_headed_playwright(
             profile_dir=profile_dir,
             timeout_seconds=float(args.timeout),
             channel=channel,
             cdp_url=args.cdp_url,
+            circuit_breaker=breaker,
         )
         saved = store.save(captured)
+        # Empower just accepted a request from this browser, so an earlier challenge is over.
+        breaker.reset()
         _emit_json(
             {
                 "status": "bootstrapped",
                 "source": "headed_playwright",
                 "session_path": str(store.path),
                 "cookie_count": len(saved.cookies),
+                "circuit_state": breaker.snapshot().state.value,
             }
         )
         return 0

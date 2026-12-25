@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import types
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
@@ -21,12 +21,14 @@ from personal_capital.auth import (
     resolve_credentials,
 )
 from personal_capital.auth.importers import is_dashboard_url
-from personal_capital.circuit_breaker import write_private_atomic
+from personal_capital.circuit_breaker import CircuitBreaker, write_private_atomic
 from personal_capital.cli import main as cli_main
 from personal_capital.enums import (
     AuthFlowKind,
     AuthPhase,
     BrowserChannel,
+    CircuitState,
+    CircuitTripReason,
     CookieSecurity,
     DeviceBinding,
     PromptPolicy,
@@ -829,6 +831,200 @@ def test_apply_session_state_synchronizes_base_url_and_user_agent(tmp_path: Path
         curl_tr.close()
 
 
+def _query_session_reply(auth_level: str, **header: Any) -> dict[str, Any]:
+    body = {"spHeader": {"success": True, "authLevel": auth_level, **header}}
+    return {"statusCode": 200, "headers": {}, "text": json.dumps(body), "url": ""}
+
+
+class _FakeCdpSession:
+    """Delivers Chrome's network events for the session check to its handlers."""
+
+    def __init__(self) -> None:
+        self._handlers: dict[str, Any] = {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self._handlers[event] = handler
+
+    def send(self, method: str) -> None:
+        return None
+
+    def detach(self) -> None:
+        self._handlers.clear()
+
+    def deliver(self, url: str, status: int, headers: dict[str, str]) -> None:
+        reply_event = self._handlers["Network.responseReceivedExtraInfo"]
+        # Chrome also reports replies to requests made before the session was attached.
+        reply_event({"requestId": "other", "statusCode": 403, "headers": {}})
+        self._handlers["Network.requestWillBeSent"]({"requestId": "1", "request": {"url": url}})
+        reply_event({"requestId": "1", "statusCode": status, "headers": headers})
+
+
+def _install_dashboard_browser(monkeypatch: MonkeyPatch, replies: list[Any]) -> list[Any]:
+    """Fake a browser on /dashboard answering querySession with `replies`, last one repeating."""
+    requests: list[Any] = []
+    sessions: list[_FakeCdpSession] = []
+
+    class _Page:
+        url = "https://ira.empower-retirement.com/dashboard/"
+
+        def goto(self, url: str, *, wait_until: str) -> None:
+            return None
+
+        def evaluate(self, expr: str, args: dict[str, Any] | None = None) -> Any:
+            if args is None:
+                return "UA/1" if "navigator.userAgent" in expr else "pre-login-csrf"
+            requests.append(args)
+            reply = replies.pop(0) if len(replies) > 1 else replies[0]
+            if isinstance(reply, Exception):
+                raise reply
+            sessions[-1].deliver(args["url"], reply["statusCode"], reply["headers"])
+            if reply["statusCode"] != 200:  # a block page has no CORS headers
+                raise RuntimeError("TypeError: Failed to fetch")
+            return reply
+
+        def wait_for_timeout(self, ms: int) -> None:
+            return None
+
+    class _Ctx:
+        pages: ClassVar[list[_Page]] = [_Page()]
+
+        def on(self, event: str, handler: Any) -> None:
+            return None
+
+        def new_cdp_session(self, page: Any) -> _FakeCdpSession:
+            sessions.append(_FakeCdpSession())
+            return sessions[-1]
+
+        def cookies(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "name": "JSESSIONID",
+                    "value": "j",
+                    "domain": "pc-api.empower-retirement.com",
+                    "path": "/",
+                }
+            ]
+
+        def close(self) -> None:
+            return None
+
+    def _launch(**_kwargs: Any) -> _Ctx:
+        return _Ctx()
+
+    runtime = types.SimpleNamespace(
+        chromium=types.SimpleNamespace(launch_persistent_context=_launch),
+        stop=lambda: None,
+    )
+    fake_sync_api = types.ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: types.SimpleNamespace(  # type: ignore[attr-defined]
+        start=lambda: runtime
+    )
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+    monkeypatch.setattr("personal_capital.auth.importers._SESSION_CHECK_INTERVAL_S", 0.01)
+    return requests
+
+
+def test_browser_bootstrap_waits_until_empower_reports_signed_in(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    requests = _install_dashboard_browser(
+        monkeypatch,
+        [
+            _query_session_reply("NONE"),
+            RuntimeError("Execution context was destroyed by a navigation"),
+            _query_session_reply("USER_REMEMBERED", csrf="rotated-csrf"),
+            _query_session_reply(
+                "SESSION_AUTHENTICATED", csrf="signed-in-csrf", username="me@example.com"
+            ),
+        ],
+    )
+    state = bootstrap_session_via_headed_playwright(profile_dir=tmp_path / "p", timeout_seconds=5.0)
+    assert state.csrf == "signed-in-csrf"
+    assert state.username_hint == "me@example.com"
+    assert len(requests) == 4
+    assert requests[0]["url"] == "https://pc-api.empower-retirement.com/api/login/querySession"
+    assert "csrf=pre-login-csrf" in requests[0]["body"]
+    assert "csrf=rotated-csrf" in requests[3]["body"]
+
+
+def _run_browser_sign_in(tmp_path: Path, *extra: str) -> int:
+    return cli_main(
+        [
+            "--session",
+            str(tmp_path / "session.json"),
+            "--circuit-file",
+            str(tmp_path / "circuit.json"),
+            "auth",
+            "browser",
+            "--profile-dir",
+            str(tmp_path / "profile"),
+            *extra,
+        ]
+    )
+
+
+def test_browser_sign_in_timeout_keeps_saved_session(
+    tmp_path: Path, capsys: CaptureFixture[str], monkeypatch: MonkeyPatch
+) -> None:
+    _install_dashboard_browser(monkeypatch, [_query_session_reply("NONE")])
+    session = tmp_path / "session.json"
+    session.write_text("previous session", encoding="utf-8")
+    assert _run_browser_sign_in(tmp_path, "--timeout", "0.1") != 0
+    assert "authLevel=NONE" in capsys.readouterr().err
+    assert session.read_text(encoding="utf-8") == "previous session"
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "reason"),
+    [
+        (403, {}, CircuitTripReason.HTTP_FORBIDDEN),
+        (403, {"cf-mitigated": "challenge"}, CircuitTripReason.CLOUDFLARE_CHALLENGE),
+        (429, {"retry-after": "600"}, CircuitTripReason.HTTP_RATE_LIMITED),
+    ],
+)
+def test_blocked_browser_session_check_stops_and_opens_circuit(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    status: int,
+    headers: dict[str, str],
+    reason: CircuitTripReason,
+) -> None:
+    blocked = {"statusCode": status, "headers": headers}
+    requests = _install_dashboard_browser(monkeypatch, [blocked])
+    assert _run_browser_sign_in(tmp_path, "--timeout", "5") != 0
+    snapshot = CircuitBreaker(state_path=tmp_path / "circuit.json").snapshot()
+    assert (snapshot.state, snapshot.reason) == (CircuitState.OPEN, reason)
+    assert len(requests) == 1
+    assert not (tmp_path / "session.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_requests", "expected_state"),
+    [
+        (CircuitTripReason.CLOUDFLARE_CHALLENGE, 1, CircuitState.CLOSED),
+        (CircuitTripReason.HTTP_RATE_LIMITED, 0, CircuitState.OPEN),
+    ],
+)
+def test_browser_sign_in_ends_a_challenge_but_waits_out_a_rate_limit(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    reason: CircuitTripReason,
+    expected_requests: int,
+    expected_state: CircuitState,
+) -> None:
+    requests = _install_dashboard_browser(
+        monkeypatch, [_query_session_reply("SESSION_AUTHENTICATED")]
+    )
+    circuit = tmp_path / "circuit.json"
+    CircuitBreaker(state_path=circuit).trip(
+        reason=reason, endpoint="/accounts", cooldown_seconds=900
+    )
+    rc = _run_browser_sign_in(tmp_path)
+    assert (rc == 0) == (expected_state == CircuitState.CLOSED)
+    assert len(requests) == expected_requests
+    assert CircuitBreaker(state_path=circuit).snapshot().state == expected_state
+
+
 def test_headed_playwright_bootstrap_and_cli_subcommands(
     tmp_path: Path,
     capsys: CaptureFixture[str],
@@ -841,7 +1037,9 @@ def test_headed_playwright_bootstrap_and_cli_subcommands(
         def goto(self, url: str, *, wait_until: str) -> None:
             assert wait_until == "domcontentloaded"
 
-        def evaluate(self, expr: str) -> str:
+        def evaluate(self, expr: str, args: dict[str, Any] | None = None) -> Any:
+            if args is not None:
+                return _query_session_reply("SESSION_AUTHENTICATED")
             if "navigator.userAgent" in expr:
                 return "HeadedChrome/131"
             return "headed-csrf-789"
@@ -857,6 +1055,9 @@ def test_headed_playwright_bootstrap_and_cli_subcommands(
             self.pages = [_FakePage()]
             self.closed = False
             self.response_listeners: list[Any] = []
+
+        def new_cdp_session(self, page: Any) -> _FakeCdpSession:
+            return _FakeCdpSession()
 
         def on(self, event: str, handler: Any) -> None:
             if event == "response":
@@ -1527,7 +1728,9 @@ def test_headed_playwright_channel_fallback_cdp_attach_and_auth_diagnostics(
         def is_closed(self) -> bool:
             return self.closed
 
-        def evaluate(self, expr: str) -> str:
+        def evaluate(self, expr: str, args: dict[str, Any] | None = None) -> Any:
+            if args is not None:
+                return _query_session_reply("SESSION_AUTHENTICATED")
             if "navigator.userAgent" in expr:
                 return "EdgeStealth/159"
             return "stealth-csrf-999"
@@ -1546,6 +1749,9 @@ def test_headed_playwright_channel_fallback_cdp_attach_and_auth_diagnostics(
             self.pages = pages if pages is not None else [_FakePage("about:blank")]
             self.closed = False
             self.listeners: list[Any] = []
+
+        def new_cdp_session(self, page: Any) -> _FakeCdpSession:
+            return _FakeCdpSession()
 
         def on(self, event: str, fn: Any) -> None:
             if event == "response":
