@@ -35,6 +35,7 @@ from personal_capital.enums import (
     CashflowDirection,
     CassetteMode,
     CategoryKind,
+    CircuitTripReason,
     ConsolidationMode,
     MessageReadStatus,
     MutationPolicy,
@@ -912,12 +913,18 @@ def _handle_auth(
             cdp_url=args.cdp_url,
         )
         saved = store.save(captured)
+        # Empower just accepted a request from this session, so an earlier challenge no longer
+        # applies. A rate limit does: signing in does not lower the request count.
+        breaker = CircuitBreaker(state_path=circuit_path, telemetry=build_telemetry())
+        if breaker.snapshot().reason != CircuitTripReason.HTTP_RATE_LIMITED:
+            breaker.reset()
         _emit_json(
             {
                 "status": "bootstrapped",
                 "source": "headed_playwright",
                 "session_path": str(store.path),
                 "cookie_count": len(saved.cookies),
+                "circuit_state": breaker.snapshot().state.value,
             }
         )
         return 0

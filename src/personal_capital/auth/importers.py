@@ -29,7 +29,7 @@ from personal_capital.enums import (
 )
 from personal_capital.exceptions import EmpowerAuthError, EmpowerConfigurationError
 from personal_capital.routes import lookup_route, normalize_rpc_path
-from personal_capital.rpc import parse_sp_header
+from personal_capital.rpc import AUTHENTICATED_LEVELS, SpHeader, parse_sp_header
 from personal_capital.session import (
     CLOUDFLARE_COOKIE_PREFIXES,
     DEFAULT_BROWSER_PROFILE_DIR,
@@ -43,12 +43,17 @@ from personal_capital.transport.curl_cffi_transport import (
     DEFAULT_USER_AGENT,
 )
 from personal_capital.transport.playwright_transport import (
+    IN_PAGE_FETCH_JS,
     launch_headed_chromium_persistent_context,
 )
-from personal_capital.transport.protocol import CookieRecord
+from personal_capital.transport.protocol import CookieRecord, encode_form_urlencoded
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+# Spaced out because Empower's bot detection counts requests made while sign-in is pending.
+_SESSION_CHECK_INTERVAL_S = 5.0
+_SESSION_CHECK_TIMEOUT_MS = 10_000
 
 _CSRF_JS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"""window\.csrf\s*=\s*['"]([A-Za-z0-9-]+)['"]"""),
@@ -1077,6 +1082,51 @@ def _is_cdp_tab_abandoned(handle: _BootstrapHandle, live_pages: list[Any]) -> bo
     )
 
 
+def _read_page_csrf(page: Any) -> str:
+    with contextlib.suppress(Exception):
+        evaluated: Any = page.evaluate(
+            "() => (typeof window.csrf === 'string' && window.csrf) || "
+            "(window.globals && typeof window.globals.csrf === 'string' "
+            "&& window.globals.csrf) || ''"
+        )
+        csrf = str(evaluated or "").strip()
+        return csrf or extract_csrf_from_html(str(page.content())) or ""
+    return ""
+
+
+def _query_session_in_page(page: Any, *, csrf: str, base_url: str) -> SpHeader | None:
+    """Ask Empower from inside the page whether its session is signed in.
+
+    Returns None when the page navigated away or the reply is not an RPC envelope. Raises when
+    Empower blocks the request, because repeating a blocked request makes the block worse.
+    """
+    try:
+        result: Any = page.evaluate(
+            IN_PAGE_FETCH_JS,
+            {
+                "url": f"{base_url}/api/login/querySession",
+                "method": "POST",
+                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                "body": encode_form_urlencoded(
+                    {"csrf": csrf, "apiClient": "WEB", "lastServerChangeId": "-1"}
+                ),
+                "credentialsMode": "include",
+                "timeoutMs": _SESSION_CHECK_TIMEOUT_MS,
+            },
+        )
+    except Exception:
+        return None
+    status = int(result["statusCode"])
+    if status in (403, 429) or result["headers"].get("cf-mitigated"):
+        raise EmpowerAuthError(
+            f"Empower blocked the browser session check (HTTP {status}). "
+            "Wait before signing in again."
+        )
+    decoded = _parse_json_object(str(result["text"]))
+    raw_header = decoded.get("spHeader") if decoded is not None else None
+    return parse_sp_header(raw_header) if is_str_dict(raw_header) else None
+
+
 def bootstrap_session_via_headed_playwright(
     *,
     profile_dir: Path | None = None,
@@ -1085,7 +1135,11 @@ def bootstrap_session_via_headed_playwright(
     channel: BrowserChannel | str | None = None,
     cdp_url: str | None = None,
 ) -> SessionState:
-    """Open a headed browser (or attach via CDP), wait for /dashboard, and capture auth."""
+    """Open a headed browser (or attach via CDP), wait for sign-in, and capture the session.
+
+    `/dashboard` serves a CSRF token before sign-in completes, so the session is captured only
+    after Empower reports it as authenticated.
+    """
     import importlib
 
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -1132,6 +1186,9 @@ def bootstrap_session_via_headed_playwright(
             )
 
             deadline = time.monotonic() + timeout_seconds
+            next_check = 0.0
+            last_auth_level = ""
+            signed_in: SpHeader | None = None
             csrf = ""
             final_url = ""
             matched_page: Any = None
@@ -1141,24 +1198,35 @@ def bootstrap_session_via_headed_playwright(
                     raise EmpowerAuthError("Browser window was closed before login completed.")
                 if _is_cdp_tab_abandoned(handle, live_pages):
                     raise EmpowerAuthError("Browser login tab was closed before login completed.")
-                for cand_page in live_pages:
+                check_due = time.monotonic() >= next_check
+                for cand_page in live_pages if check_due else ():
                     current_url = str(getattr(cand_page, "url", "") or "")
                     if not is_dashboard_url(current_url):
                         continue
-                    with contextlib.suppress(Exception):
-                        evaluated: Any = cand_page.evaluate(
-                            "() => (typeof window.csrf === 'string' && window.csrf) || "
-                            "(window.globals && typeof window.globals.csrf === 'string' "
-                            "&& window.globals.csrf) || ''"
-                        )
-                        csrf = str(evaluated or "").strip()
-                        if not csrf:
-                            csrf = extract_csrf_from_html(str(cand_page.content())) or ""
-                    if csrf:
+                    csrf = _read_page_csrf(cand_page)
+                    if not csrf:
+                        continue
+                    next_check = time.monotonic() + _SESSION_CHECK_INTERVAL_S
+                    header = _query_session_in_page(
+                        cand_page,
+                        csrf=csrf,
+                        base_url=_derive_base_url_from_cookies(
+                            _filter_playwright_cookies(list(handle.ctx.cookies())),
+                            current_url=current_url,
+                        ),
+                    )
+                    if header is None:
+                        continue
+                    last_auth_level = header.auth_level or "NONE"
+                    if (
+                        header.status == HeaderStatus.SUCCESS
+                        and header.auth_level in AUTHENTICATED_LEVELS
+                    ):
+                        signed_in = header
                         final_url = current_url
                         matched_page = cand_page
                         break
-                if csrf:
+                if signed_in is not None:
                     break
                 wait_s = min(1.0, max(0.0, deadline - time.monotonic()))
                 if wait_s > 0.0:
@@ -1167,9 +1235,11 @@ def bootstrap_session_via_headed_playwright(
                     except Exception:
                         time.sleep(wait_s)
 
-            if not csrf:
+            if signed_in is None:
+                level_note = f" (last authLevel={last_auth_level})" if last_auth_level else ""
                 raise EmpowerAuthError(
-                    "Timed out waiting for interactive login on /dashboard with active window.csrf."
+                    f"Timed out waiting for Empower to confirm the browser sign-in{level_note}. "
+                    "No session was saved."
                 )
 
             ua = DEFAULT_USER_AGENT
@@ -1185,10 +1255,11 @@ def bootstrap_session_via_headed_playwright(
                 raise EmpowerAuthError("No Empower session cookies captured from headed browser.")
 
             return SessionState(
-                csrf=csrf,
+                csrf=signed_in.csrf or csrf,
                 cookies=records,
                 base_url=_derive_base_url_from_cookies(records, current_url=final_url),
                 user_agent=ua,
+                username_hint=signed_in.username or "",
                 saved_at_epoch=time.time(),
             )
         except (EmpowerAuthError, EmpowerConfigurationError):

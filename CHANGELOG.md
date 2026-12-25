@@ -14,6 +14,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `pc auth browser` no longer saves a session before sign-in completes, which made every later call fail with "Session not authenticated". It also records the account, which automatic sign-in needs.
+- `pc auth browser` closes the circuit breaker after a successful sign-in, so `pc auth reset-circuit` is no longer needed after a Cloudflare challenge.
 - `pc holdings classified` returns the asset-class breakdown again instead of failing on Empower's sign-in page.
 - An Empower redirect to its sign-in page no longer opens the circuit breaker, which blocked all requests for 15 minutes.
 
