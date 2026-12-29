@@ -1257,7 +1257,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-logging", marker = "extra == 'otel'", specifier = ">=0.67b0" },
     { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.46.2" },
     { name = "playwright", marker = "extra == 'browser'", specifier = ">=1.48.0" },
-    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'mcp'", specifier = ">=2.10.0" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'mcp'", specifier = ">=2.15.1" },
 ]
 provides-extras = ["browser", "mcp", "otel", "docs"]
 
@@ -1267,7 +1267,7 @@ dev = [
     { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.46.2" },
     { name = "opentelemetry-instrumentation-logging", specifier = ">=0.67b0" },
     { name = "opentelemetry-sdk", specifier = ">=1.46.2" },
-    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10.0" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1" },
     { name = "pyright", specifier = ">=1.1.389" },
     { name = "pytest", specifier = ">=8.3.0" },
     { name = "pytest-cov", specifier = ">=5.0.0" },

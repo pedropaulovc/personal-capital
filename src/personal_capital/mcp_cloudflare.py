@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import socket
@@ -12,11 +13,12 @@ import sys
 import threading
 from dataclasses import dataclass, fields
 from http import HTTPStatus
+from http.client import HTTPException
 from typing import TYPE_CHECKING, Any
 
 from personal_capital._typing import is_str_dict
 from personal_capital.exceptions import EmpowerConfigurationError
-from personal_capital.session import DEFAULT_STATE_DIR
+from personal_capital.session import DEFAULT_STATE_DIR, has_insecure_posix_permissions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, MutableMapping
@@ -63,9 +65,16 @@ class CloudflareConfig:
 def load_cloudflare_config(path: Path) -> CloudflareConfig:
     """Read and validate the JSON file that describes the tunnel and Access application."""
     try:
+        insecure = has_insecure_posix_permissions(path)
         raw: object = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise EmpowerConfigurationError(f"Cannot read Cloudflare config {path}: {exc}") from exc
+    # Whoever can edit this file decides who may sign in.
+    if insecure:
+        raise EmpowerConfigurationError(
+            f"Refusing to load group- or world-accessible Cloudflare config {path}. "
+            f"Run `chmod 600 {path}`."
+        )
     if not is_str_dict(raw):
         raise EmpowerConfigurationError(f"Cloudflare config {path} must be a JSON object.")
     values: dict[str, str] = {}
@@ -93,17 +102,29 @@ def build_access_check(config: CloudflareConfig) -> Callable[[str], HTTPStatus]:
 
     def check(token: str) -> HTTPStatus:
         try:
+            key = keys.get_signing_key_from_jwt(token).key
+        # PyJWKClient lets malformed and truncated responses escape unwrapped.
+        except (
+            jwt.PyJWKClientConnectionError,
+            jwt.PyJWKSetError,
+            HTTPException,
+            OSError,
+            ValueError,
+        ) as exc:
+            logger.error("cannot fetch Cloudflare Access signing keys: %s", exc)
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        except jwt.PyJWTError as exc:
+            logger.warning("rejected Access token: %s", type(exc).__name__)
+            return HTTPStatus.UNAUTHORIZED
+        try:
             claims = jwt.decode(
                 token,
-                keys.get_signing_key_from_jwt(token).key,
+                key,
                 algorithms=["RS256"],
                 audience=config.audience,
                 issuer=issuer,
                 options={"require": ["exp", "aud", "iss"]},
             )
-        except jwt.PyJWKClientConnectionError as exc:
-            logger.error("cannot fetch Cloudflare Access signing keys: %s", exc)
-            return HTTPStatus.SERVICE_UNAVAILABLE
         except jwt.PyJWTError as exc:
             logger.warning("rejected Access token: %s", type(exc).__name__)
             return HTTPStatus.UNAUTHORIZED
@@ -139,18 +160,19 @@ def build_remote_app(server: MCPServer[Any], config: CloudflareConfig) -> AsgiAp
         if scope["type"] != "http":
             await send({"type": "websocket.close", "code": 1008})
             return
-        assertion: bytes = dict(scope["headers"]).get(_ACCESS_JWT_HEADER, b"")
-        # Fetching rotated signing keys blocks, so keep it off the event loop.
-        status = await anyio.to_thread.run_sync(check, assertion.decode("latin-1"))
+        tokens: list[bytes] = [v for k, v in scope["headers"] if k == _ACCESS_JWT_HEADER]
+        status = HTTPStatus.UNAUTHORIZED
+        if len(tokens) == 1:
+            # Fetching rotated signing keys blocks, so keep it off the event loop.
+            status = await anyio.to_thread.run_sync(check, tokens[0].decode("latin-1"))
         if status == HTTPStatus.OK:
             await inner(scope, receive, send)
             return
+        headers = [(b"content-length", b"0")]
+        if status == HTTPStatus.UNAUTHORIZED:
+            headers.append((b"www-authenticate", b"Bearer"))
         await send(
-            {
-                "type": "http.response.start",
-                "status": status.value,
-                "headers": [(b"content-length", b"0")],
-            }
+            {"type": "http.response.start", "status": status.value, "headers": headers},
         )
         await send({"type": "http.response.body", "body": b""})
 
@@ -184,6 +206,7 @@ def run_over_cloudflare(
 
     Blocks until interrupted. The tunnel and the HTTP server stop together.
     """
+    import anyio.to_thread
     import uvicorn
 
     executable = find_cloudflared()
@@ -200,14 +223,19 @@ def run_over_cloudflare(
         tunnel: subprocess.Popen[bytes] | None = None
         tunnel_exit: int | None = None
 
-        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-            await super().startup(sockets)
-            # An auto-update would exit cloudflared, and the server with it.
+        async def main_loop(self) -> None:
+            # uvicorn gets here only after startup succeeds, and always calls `shutdown` after.
             self.tunnel = subprocess.Popen(
                 [
                     executable,
                     "tunnel",
+                    # The user's config.yml may describe another tunnel, and overrides --url.
+                    "--config",
+                    os.devnull,
+                    # An auto-update would exit cloudflared, and the server with it.
                     "--no-autoupdate",
+                    "--grace-period",
+                    f"{_STOP_TIMEOUT_S - 1}s",
                     "run",
                     "--url",
                     f"http://127.0.0.1:{port}",
@@ -217,13 +245,15 @@ def run_over_cloudflare(
             threading.Thread(
                 target=self._exit_with_tunnel, args=(self.tunnel,), daemon=True
             ).start()
+            await super().main_loop()
 
         def _exit_with_tunnel(self, tunnel: subprocess.Popen[bytes]) -> None:
             tunnel.wait()
             self.should_exit = True
 
         async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-            self.stop_tunnel()
+            # cloudflared drains open requests first, which needs the event loop running.
+            await anyio.to_thread.run_sync(self.stop_tunnel)
             await super().shutdown(sockets)
 
         def stop_tunnel(self) -> None:

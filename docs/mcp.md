@@ -38,7 +38,7 @@ You need a domain on Cloudflare, a Zero Trust organization, and [`cloudflared`](
 
 2. In Zero Trust, add a self-hosted Access application for the whole hostname, with no path, and a policy that allows only your email. Make sure an enabled login method signs you in as that email. One-time PIN works for any address.
 3. In the application's advanced settings, turn on [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/) and allow the redirect URI `https://claude.ai/api/mcp/auth_callback`. Allow loopback clients too if you use Claude Code.
-4. Describe both in `~/.personal-capital/cloudflare.json`:
+4. Describe both in `~/.personal-capital/cloudflare.json`, with mode `0600`:
 
     ```json
     {
@@ -60,7 +60,9 @@ On Linux or WSL, install the package and the [user unit](https://github.com/pedr
 
 ```shell
 uv tool install "personal-capital-py[mcp]"
-cp contrib/systemd/personal-capital-mcp.service ~/.config/systemd/user/
+mkdir -p ~/.config/systemd/user
+curl -fsSL -o ~/.config/systemd/user/personal-capital-mcp.service \
+  https://raw.githubusercontent.com/pedropaulovc/personal-capital/main/contrib/systemd/personal-capital-mcp.service
 systemctl --user daemon-reload
 systemctl --user enable --now personal-capital-mcp
 loginctl enable-linger

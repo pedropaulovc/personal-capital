@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from http.client import IncompleteRead
 from typing import TYPE_CHECKING, Any
 
 import jwt
@@ -102,6 +103,8 @@ def test_remote_app_serves_only_the_access_identity(tmp_path: Path) -> None:
         assert _post(client, _token(email="other@example.com")).status_code == 403
         assert _post(client, _token(email=None)).status_code == 403
         assert _post(client, _token(), Host="evil.example").status_code == 421
+        twice = [("Cf-Access-Jwt-Assertion", _token())] * 2
+        assert client.post("/mcp", json=LIST_TOOLS, headers=twice).status_code == 401
         assert _post(client, _token(email="Owner@Example.com")).status_code == 200
         listed = _post(client, _token())
     assert listed.status_code == 200
@@ -109,21 +112,44 @@ def test_remote_app_serves_only_the_access_identity(tmp_path: Path) -> None:
     assert "discover_spa_routes" not in listed.text
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        jwt.PyJWKClientConnectionError("offline"),
+        json.JSONDecodeError("html error page", "<html>", 0),
+        IncompleteRead(b""),
+        ConnectionResetError(),
+    ],
+)
 def test_unreachable_signing_keys_are_not_reported_as_bad_credentials(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
 ) -> None:
     def fetch_data(_self: jwt.PyJWKClient) -> Any:
-        raise jwt.PyJWKClientConnectionError("offline")
+        raise error
 
     monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", fetch_data)
     with TestClient(_app(tmp_path), base_url=f"https://{HOST}") as client:
         assert _post(client, _token()).status_code == 503
 
 
-@pytest.mark.parametrize("name", list(CONFIG))
-def test_incomplete_config_names_the_bad_field(tmp_path: Path, name: str) -> None:
+def _write_config(tmp_path: Path) -> Path:
     path = tmp_path / "cloudflare.json"
     path.write_text(json.dumps(CONFIG), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_config_that_others_can_edit_is_rejected(tmp_path: Path) -> None:
+    path = _write_config(tmp_path)
+    path.chmod(0o620)
+    with pytest.raises(EmpowerConfigurationError, match="chmod 600"):
+        mcp_cloudflare.load_cloudflare_config(path)
+
+
+@pytest.mark.parametrize("name", list(CONFIG))
+def test_incomplete_config_names_the_bad_field(tmp_path: Path, name: str) -> None:
+    path = _write_config(tmp_path)
     assert mcp_cloudflare.load_cloudflare_config(path).hostname == HOST
     path.write_text(json.dumps(CONFIG | {name: ""}), encoding="utf-8")
     with pytest.raises(EmpowerConfigurationError, match=f"`{name}`"):
@@ -135,6 +161,7 @@ def test_unreadable_config_is_reported(tmp_path: Path) -> None:
     with pytest.raises(EmpowerConfigurationError, match="Cannot read"):
         mcp_cloudflare.load_cloudflare_config(path)
     path.write_text("{", encoding="utf-8")
+    path.chmod(0o600)
     with pytest.raises(EmpowerConfigurationError, match="Cannot read"):
         mcp_cloudflare.load_cloudflare_config(path)
 
@@ -152,8 +179,7 @@ def test_default_policy_depends_on_transport(monkeypatch: pytest.MonkeyPatch) ->
 def _run_with_fake_tunnel(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tunnel: Any) -> None:
     monkeypatch.setattr(mcp_cloudflare, "find_cloudflared", lambda: "cloudflared")
     monkeypatch.setattr(mcp_cloudflare.subprocess, "Popen", tunnel)
-    config_path = tmp_path / "cloudflare.json"
-    config_path.write_text(json.dumps(CONFIG), encoding="utf-8")
+    config_path = _write_config(tmp_path)
     server = create_mcp_server(
         session_path=tmp_path / "session.json", circuit_state_path=tmp_path / "cb.json"
     )
