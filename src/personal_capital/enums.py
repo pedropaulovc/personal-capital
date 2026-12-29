@@ -91,7 +91,7 @@ class McpTransport(StrEnum):
     """How `personal-capital-mcp` is exposed to MCP clients."""
 
     STDIO = "stdio"
-    TAILSCALE = "tailscale"
+    CLOUDFLARE = "cloudflare"
 
 
 class MutationPolicy(StrEnum):
