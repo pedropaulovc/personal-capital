@@ -132,7 +132,7 @@ Run the MCP server over stdio (capped at `dry_run` by default unless `--mutation
 personal-capital-mcp --mutation-policy dry_run
 ```
 
-For cloud clients such as claude.ai connectors, `--transport tailscale` publishes the server at a token-protected public HTTPS URL with Tailscale Funnel, with live dashboard writes enabled by default. See [MCP server](https://github.com/pedropaulovc/personal-capital/blob/main/docs/mcp.md#remote-clients-over-tailscale).
+For cloud clients such as claude.ai connectors, `--transport cloudflare` publishes the server on your own domain with Cloudflare Tunnel, behind a Cloudflare Access sign-in, with live dashboard writes enabled by default. See [MCP server](https://github.com/pedropaulovc/personal-capital/blob/main/docs/mcp.md#remote-clients-over-cloudflare).
 
 ## License
 

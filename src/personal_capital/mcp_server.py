@@ -53,7 +53,7 @@ from personal_capital.exceptions import (
     EmpowerError,
     MutationBlockedError,
 )
-from personal_capital.mcp_tailscale import run_over_tailscale
+from personal_capital.mcp_cloudflare import run_over_cloudflare
 from personal_capital.otel import (
     CollectorProbe,
     FirstExportFailureOnly,
@@ -1100,8 +1100,8 @@ def build_mcp_arg_parser() -> argparse.ArgumentParser:
         choices=[t.value for t in McpTransport],
         default=McpTransport.STDIO.value,
         help=(
-            "stdio for local clients, or tailscale to publish token-protected HTTPS "
-            "on the public internet with Tailscale Funnel (default: stdio)"
+            "stdio for local clients, or cloudflare to publish HTTPS on the public internet "
+            "with Cloudflare Tunnel, protected by Cloudflare Access (default: stdio)"
         ),
     )
     parser.add_argument(
@@ -1110,7 +1110,7 @@ def build_mcp_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Maximum mutation policy permitted by MCP write tools "
-            "(default: dry_run over stdio, live_write over tailscale)"
+            "(default: dry_run over stdio, live_write over cloudflare)"
         ),
     )
     parser.add_argument(
@@ -1143,7 +1143,7 @@ def resolve_mcp_cli_policy(
     if cli_policy is not None:
         return parse_enum_string(cli_policy, MutationPolicy, field_name="--mutation-policy")
     raw_env = os.environ.get("EMPOWER_MCP_MUTATION_POLICY", "").strip()
-    if not raw_env and transport == McpTransport.TAILSCALE:
+    if not raw_env and transport == McpTransport.CLOUDFLARE:
         return MutationPolicy.LIVE_WRITE
     if not raw_env:
         return MutationPolicy.DRY_RUN
@@ -1173,7 +1173,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         server.run()
         return
     try:
-        run_over_tailscale(server)
+        run_over_cloudflare(server)
     except EmpowerConfigurationError as exc:
         parser.exit(1, f"{parser.prog}: error: {exc}\n")
     except KeyboardInterrupt:

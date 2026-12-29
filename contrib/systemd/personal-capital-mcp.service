@@ -1,0 +1,20 @@
+[Unit]
+Description=Personal Capital MCP server over Cloudflare Tunnel
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Optional EMPOWER_USERNAME and EMPOWER_PASSWORD for automatic sign-in.
+EnvironmentFile=-%h/.config/personal-capital/mcp.env
+ExecStart=%h/.local/bin/personal-capital-mcp --transport cloudflare
+# The server stops cloudflared itself, while it still holds the port.
+KillMode=mixed
+TimeoutStopSec=20
+Restart=always
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
